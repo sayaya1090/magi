@@ -431,16 +431,28 @@ class MagiToolWindow : ToolWindowFactory, com.intellij.openapi.project.DumbAware
         private data class PaintedRow(val row: Row, val open: Boolean, val rich: Boolean, val session: String?, val user: String?, val panel: JBPanel<JBPanel<*>>)
         private var paintedRows = emptyList<PaintedRow>()
         private fun richRenderKey(r: Row) = followedSid.orEmpty() + ":" + RowText.richKey(r) + ":" + (r.outputSeq?.toString() ?: r.text.hashCode().toString())
-        // A replay is drawn once, when it ends. Rows are folded from every event, so the log must be
-        // read from its start, but nothing is on screen for the rows it passes through. A daemon too
-        // old to say caughtUp gets the grace period instead, then draws frame by frame as it used to.
+        // A modern stream explicitly marks the history/live boundary. For a legacy stream,
+        // measure silence after a frame, not time since opening a potentially slow socket.
         @Volatile private var replaying = false
-        private val replayGrace = javax.swing.Timer(1500) { finishReplay() }.apply { isRepeats = false }
-        private fun beginReplay() { replaying = true; replayGrace.restart() }
+        // Every released daemon from 0.42.0 publishes the marker, including for empty sessions.
+        @Volatile private var expectsReplayMarker = false
+        @Volatile private var lastReplayFrame = 0L
+        private val replayGrace = javax.swing.Timer(500) {
+            val last = lastReplayFrame
+            if (!expectsReplayMarker && last != 0L && System.nanoTime() - last >= 1_500_000_000L) finishReplay()
+        }
+        private fun beginReplay() {
+            lastReplayFrame = System.nanoTime()
+            replaying = true
+            if (expectsReplayMarker) replayGrace.stop() else replayGrace.restart()
+        }
         private fun finishReplay() {
             replayGrace.stop()
             if (replaying) {
-                replaying = false; redrawLog()
+                replaying = false
+                refreshDisk()
+                refresh()
+                redrawLog()
                 val restoreGeneration = TranscriptCoordinator.of(scroll).generation
                 SwingUtilities.invokeLater {
                     restoreReading?.takeIf { TranscriptCoordinator.of(scroll).generation == restoreGeneration }?.let { saved ->
@@ -717,6 +729,7 @@ class MagiToolWindow : ToolWindowFactory, com.intellij.openapi.project.DumbAware
                     // 갓 비운 판에 옛 행이 서고 lastSeq 가 옛 seq 로 오염되면 다음 재접속이
                     // 그 사이를 조용히 건너뛴다.
                     if (e.session.isNotBlank() && e.session != followedSid) return
+                    if (replaying && !expectsReplayMarker) lastReplayFrame = System.nanoTime()
                     if (e.type == "tool.progress") {
                         val data = e.data as? kotlinx.serialization.json.JsonObject
                         val until = (data?.get("retryUntil") as? kotlinx.serialization.json.JsonPrimitive)?.content?.toLongOrNull()
@@ -757,7 +770,7 @@ class MagiToolWindow : ToolWindowFactory, com.intellij.openapi.project.DumbAware
                     if (replaying) foldAsked = shaper.foldMarks else askFoldContext()
                     // 턴이 끝나거나 사람이 호출을 판정하면 복구 상태가 바뀔 수 있다. 재생 중에는 묻지 않는다 - 끝에서 한 번 묻는다.
                     if (!replaying && (e.type == "turn.finished" || e.type == "tool.resolved")) askRecovery()
-                    refreshDisk() // 컴패니언이 수정한 디스크 변경사항을 IDE VFS에 동기화(사유: Rows.drainDisk)
+                    if (!replaying) refreshDisk() // 컴패니언이 수정한 디스크 변경사항을 IDE VFS에 동기화(사유: Rows.drainDisk)
                     if (e.seq > lastSeq) lastSeq = e.seq // 영속 사실 이벤트만 커서로 추적(과도기 전이 이벤트는 seq == 0)
                     authors.feed(e)
                     // 프롬프트 및 승인 상태 갱신 신호 처리:
@@ -767,16 +780,19 @@ class MagiToolWindow : ToolWindowFactory, com.intellij.openapi.project.DumbAware
                     // **이벤트 페이로드(`e`)를 직접 뷰에 투영하지 않습니다.**
                     // `permission.decided`와 같은 영속 사실 이벤트는 재생(Replay) 시에도 재수신됩니다.
                     // 이벤트를 갱신 트리거 신호로만 사용하고 실제 표시 데이터는 데몬에 새로 질의(refresh)하여, 재생 시 과거 질문이 최신 질문으로 잘못 렌더링되는 문제를 방지합니다.
-                    if (Transcript.movesPrompt(e)) refresh()
+                    if ((!replaying || e.seq == 0L) && Transcript.movesPrompt(e)) refresh()
                 }
                 // 데몬 측의 커서 재동기화 통보(이벤트 스트림보다 먼저 전달되는 사전 알림):
                 // 이미 렌더링된 내용을 초기화해야 하므로 명시적으로 처리합니다. 무시할 경우 UI에 불일치한 상태가 잔류하게 됩니다.
                 override fun note(why: String) {
                     // 데몬이 클라이언트의 커서(lastSeq)를 신뢰할 수 없을 때 발생하는 통보입니다.
                     // 계약에 따라 기존 렌더링 버퍼를 클리어하고 전체 로그를 재생받는 상태로 전환합니다.
+                    // If the daemon could not read its log head it explicitly omits the marker.
+                    if (why.contains("cannot say where the replay stops")) expectsReplayMarker = false
+                    beginReplay()
                     lastSeq = 0
                     authors.forget()
-                        shaper.clear()
+                    shaper.clear()
                         // ↻ 글리프는 '재연결 중' 상태를 의미하므로, 소켓은 연결되어 있으나 커서만 거절된 현재 상태에서는
                     // 연결 상태(●)에 경고 색상(Look.warn)과 사유를 표기하여 의미적 정확성을 유지합니다(코드 리뷰 지적 사항 반영).
                     mood(Look.warn, "●", why, Phase.Connected)
@@ -1234,8 +1250,8 @@ class MagiToolWindow : ToolWindowFactory, com.intellij.openapi.project.DumbAware
             // 잠그지 않으면 동시 follow 둘이 각자 스트림을 열고 진 쪽이 안 닫힌 채 같은 sink 에
             // 계속 먹인다 — clear 와 재생이 뒤섞여 행이 두 벌 선다.
             val sock = socket() ?: return Attach.NoWorkspace
-            val sid = pinned
-                ?: (runCatching { Published.of(sock)?.session }.getOrNull() ?: return Attach.NoSession)
+            val published = runCatching { Published.of(sock) }.getOrNull()
+            val sid = pinned ?: published?.session ?: return Attach.NoSession
             following?.let { runCatching { it.close() } }
             // 던진 것을 **그대로** 싣는다. `getOrNull` 로 버리고 여기서 문장을 지으면 「데몬이
             // 이렇게 말했다」 자리에 내가 만든 낱말이 앉는다 — 접어 두던 때와 같은 거짓이고,
@@ -1256,6 +1272,10 @@ class MagiToolWindow : ToolWindowFactory, com.intellij.openapi.project.DumbAware
                 }
                 lastSeq = 0 // 옛 커서를 새 대화로 들고 가면 앞을 못 본다
             }
+            val release = published?.version?.removePrefix("v")?.substringBefore('-')?.split('.').orEmpty()
+            val major = release.getOrNull(0)?.toIntOrNull() ?: 0
+            val minor = release.getOrNull(1)?.toIntOrNull() ?: 0
+            expectsReplayMarker = major > 0 || minor >= 42
             val since = lastSeq.takeIf { it > 0 }
             if (since == null) {
                 // 전량 재생이 온다 — 두 벌이 안 쌓이게 비우고 받는다. 커서가 서면 증분이라 비울
@@ -1620,11 +1640,11 @@ class MagiToolWindow : ToolWindowFactory, com.intellij.openapi.project.DumbAware
         }
 
         private fun redrawLog() {
-            if (closing.get() || project.isDisposed) return
+            if (replaying || closing.get() || project.isDisposed) return
             if (!dirty.compareAndSet(false, true)) return
             SwingUtilities.invokeLater {
                 dirty.set(false)
-                if (closing.get() || project.isDisposed) return@invokeLater
+                if (replaying || closing.get() || project.isDisposed) return@invokeLater
                 // 무거운 렌더는 **최근 답 몇 장**에만. 리스트 앞에서부터 캡을 먹으면 방금 온
                 // 답이 부분집합으로 떨어진다(실측) — 살릴 열쇠를 먼저 정하고 행을 짓는다.
                 val allRows = foldCouncils(shaper.list())

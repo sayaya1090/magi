@@ -85,6 +85,44 @@ class TranscriptHistoryTest : BasePlatformTestCase() {
         } finally { view.dispose() }
     }
 
+    fun testSlowReplayKeepsHistoryHiddenUntilCaughtUpAndAcceptsTheNextFrame() {
+        val view = MagiToolWindow.View(project, sendSession = { "s1" }, sendConnection = { _, _, _ -> })
+        try {
+            UIUtil.dispatchAllInvocationEvents()
+            beginReplay(view)
+            val column = field(view, "column") as JComponent
+            repeat(10) {
+                view.sink.frame(said(it))
+                Thread.sleep(200)
+                UIUtil.dispatchAllInvocationEvents()
+                assertTrue("history flashed before the live marker", ids(column).isEmpty())
+            }
+            view.sink.caughtUp()
+            view.sink.frame(said(10))
+            UIUtil.dispatchAllInvocationEvents()
+            assertTrue("first live message lost after replay", "history-10" in ids(column))
+        } finally { view.dispose() }
+    }
+
+    fun testMarkerAwareReplayIgnoresQuietGapsAndViewportRedraws() {
+        val view = MagiToolWindow.View(project, sendSession = { "s1" }, sendConnection = { _, _, _ -> })
+        try {
+            UIUtil.dispatchAllInvocationEvents()
+            view.javaClass.getDeclaredField("expectsReplayMarker").apply { isAccessible = true }.setBoolean(view, true)
+            beginReplay(view)
+            view.sink.frame(said(0))
+            Thread.sleep(1700)
+            view.javaClass.getDeclaredMethod("redrawLog").apply { isAccessible = true }.invoke(view)
+            UIUtil.dispatchAllInvocationEvents()
+            val column = field(view, "column") as JComponent
+            assertTrue(ids(column).isEmpty())
+            view.sink.frame(said(1))
+            view.sink.caughtUp()
+            UIUtil.dispatchAllInvocationEvents()
+            assertTrue("history-1" in ids(column))
+        } finally { view.dispose() }
+    }
+
     fun testReplayFromADaemonThatNeverSaysCaughtUpStillDraws() {
         val view = MagiToolWindow.View(project, sendSession = { "s1" }, sendConnection = { _, _, _ -> })
         try {
