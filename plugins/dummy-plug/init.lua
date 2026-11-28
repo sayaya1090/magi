@@ -226,6 +226,13 @@ local function routine_paths(name)
     CLAUDE_SKILLS_DIR .. "/" .. name .. "/SKILL.md" }
 end
 
+local function has_routine_file(name)
+  for _, path in ipairs(routine_paths(name)) do
+    if type(magi.read_file(path)) == "string" then return true end
+  end
+  return false
+end
+
 local function routine_names()
   local names, seen = {}, {}
   local function collect(dir, pattern)
@@ -1507,7 +1514,11 @@ do
       end
       local id=magi.sha256(root.."\0file pipeline\0"..magi.json_encode(op.stages)):sub(1,20)
       local entry=state[id]
-      if not entry then entry={count=0,files={},responses={}}; state[id]=entry;state.order[#state.order+1]=id end
+      if not entry then state.order[#state.order+1]=id end
+      if not entry or (entry.saved and not has_routine_file("write-"..id)) then
+        entry={count=0,files={},responses={}}
+        state[id]=entry
+      end
       observe_request(entry,trace.request_terms,ev.session..":"..trace.turn,trace.request_id)
       local file=magi.sha256(root.."\0"..op.file)
       local response=magi.sha256(ev.session.."\0"..ev.response_id)
@@ -1529,6 +1540,7 @@ end
 local function observe_write(shapes, sid, calls, writer_shape, writer_labels, same_file, terms, request_id)
   local key = magi.sha256("write\n" .. magi.workdir() .. "\n" .. table.concat(writer_shape, "\n")):sub(1, 20)
   local seen = type(shapes[key]) == "table" and shapes[key] or {}
+  if seen.write_saved and not has_routine_file("write-"..key) then seen={} end
   local previous = seen.write_seen
   local turn = sid .. ":" .. calls[1].turn
   local updated = false
@@ -1653,11 +1665,16 @@ local function note_repeats(sid)
   if #seg > 0 then segs[#segs + 1] = seg end
   local shapes, changed = stored("routine_shapes"), false
   local function observe_reader(key, calls, tools, occurrence, parallel)
-    local seen = type(shapes[key]) == "table" and shapes[key] or {}
-    if (tonumber(seen.read_successes) or 0) >= 2 or seen.reader_occurrence == occurrence then return end
+    local workspace_key=magi.sha256("reader\n"..magi.workdir().."\n"..key)
+    local seen = type(shapes[workspace_key]) == "table" and shapes[workspace_key] or {}
+    if seen.reader_occurrence == occurrence then return end
+    if (tonumber(seen.read_successes) or 0) >= 2 then
+      if has_routine_file("auto-t"..key:sub(1,8)) then return end
+      seen.read_successes=0
+    end
     seen.reader_occurrence = occurrence
     seen.read_successes = (tonumber(seen.read_successes) or 0) + 1
-    shapes[key], changed = seen, true
+    shapes[workspace_key], changed = seen, true
     if seen.read_successes == 2 then
       save_repeated_readers("t" .. key:sub(1, 8), calls, table.concat(tools, parallel and ", " or ">"), sid, parallel)
     end
@@ -1779,7 +1796,10 @@ local function learn_file_loop(pending, ev)
   local id = "t" .. magi.sha256("glob-each-read-v1"):sub(1,8)
   local key = "routine_loop:" .. magi.sha256(magi.workdir()) .. ":" .. id
   local previous = stored(key)
-  if previous.saved then return end
+  if previous.saved then
+    if has_routine_file("auto-"..id) then return end
+    previous={}
+  end
   if not previous.count then magi.store_set(key,{count=#pending.items}); return end
   if previous.count == #pending.items or not reader_capacity() then return end
   local def = {script=EACH_FILE, tools={"glob","read"}, inputs=magi.json_encode{

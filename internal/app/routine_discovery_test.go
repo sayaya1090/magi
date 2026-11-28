@@ -505,3 +505,30 @@ func TestRoutineDoesNotBatchACommandUsingAPreviousResult(t *testing.T) {
 		t.Fatal(string(body))
 	}
 }
+
+func TestDeletedWritingRoutineNeedsTwoFreshObservations(t *testing.T) {
+	r := newRoutineRig(t, t.TempDir(), routineFile)
+	observe := func() {
+		r.fire("user_message")
+		r.fire("tool_finished", "tool", "bash", "args", `{"command":"mkdir -p example"}`, "ok", "true", "order_known", "true")
+		r.fire("tool_finished", "tool", "read", "args", `{"path":"notes.txt"}`, "ok", "true", "order_known", "true")
+		r.fire("turn_finished")
+	}
+	observe()
+	observe()
+	files, _ := filepath.Glob(filepath.Join(r.s.Workdir, ".magi/routines/write-*/routine.md"))
+	if len(files) != 1 {
+		t.Fatalf("expected a learned routine: %v", files)
+	}
+	if err := os.Remove(files[0]); err != nil {
+		t.Fatal(err)
+	}
+	observe()
+	if _, err := os.Stat(files[0]); !os.IsNotExist(err) {
+		t.Fatal("old observations counted after deletion")
+	}
+	observe()
+	if _, err := os.Stat(files[0]); err != nil {
+		t.Fatal(err)
+	}
+}
