@@ -66,6 +66,7 @@ func installBridge(p *plugin) {
 	L.SetField(t, "script_features", scriptFeatures)
 	L.SetField(t, "approve", L.NewFunction(p.bridgeApprove))
 	L.SetField(t, "bind_shell_operand", L.NewFunction(bindShellOperand))
+	L.SetField(t, "shell_file_operations", L.NewFunction(shellFileOperations))
 	L.SetField(t, "shell_shape", L.NewFunction(bridgeShellShape))
 	L.SetField(t, "sha256", L.NewFunction(func(L *lua.LState) int {
 		sum := sha256.Sum256([]byte(L.CheckString(1)))

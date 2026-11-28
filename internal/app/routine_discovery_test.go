@@ -442,3 +442,66 @@ func TestRoutineTraceLinksIssuedJobAcrossTurns(t *testing.T) {
 		t.Fatalf("unexpected job references: %s", trace)
 	}
 }
+
+func TestFilePipelineFromEmbeddedStatements(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires a POSIX shell")
+	}
+	r := newRoutineRig(t, t.TempDir(), routineFile)
+	r.a.plat = platform.OS{}
+	r.fire("user_message", "text", "check selected files")
+	for i, name := range []string{"secret-a.log", "secret-b.log", "secret-c.log"} {
+		raw, _ := json.Marshal(map[string]string{"command": fmt.Sprintf("echo setup; grep -E 'private pattern' %s | cut -c1-%d; echo teardown", name, 20+i)})
+		r.fire("tool_finished", "tool", "bash", "args", string(raw), "ok", "true", "response_id", fmt.Sprint(i), "order_known", "true")
+	}
+	paths, _ := filepath.Glob(filepath.Join(r.s.Workdir, ".magi/routines/*/routine.md"))
+	var routine string
+	for _, p := range paths {
+		b, _ := os.ReadFile(p)
+		s := string(b)
+		if strings.Contains(s, "Process each supplied file") {
+			if routine != "" || strings.Contains(s, "secret-") || strings.Contains(s, "private pattern") || strings.Contains(s, "echo setup") {
+				t.Fatal("duplicate or copied original values")
+			}
+			routine = filepath.Base(filepath.Dir(p))
+		}
+	}
+	if routine == "" {
+		t.Fatal("no batch learned")
+	}
+	r.file(t, "first.txt", "hello first\n")
+	r.file(t, "second file.txt", "hello two\n")
+	items := []map[string]string{{"file": "first.txt", "arg1": "hello"}, {"file": "second file.txt", "arg1": "two"}}
+	args := map[string]any{"name": routine, "args": map[string]any{"items": items, "limit2_2": 20}}
+	out, _, bad := r.call(t, "run", "run_routine", args, "allow")
+	if bad || !strings.Contains(out, "hello first") || !strings.Contains(out, "hello two") {
+		t.Fatal(out)
+	}
+	items[1]["arg1"] = "-x"
+	out, asks, bad := r.call(t, "invalid", "run_routine", args, "allow")
+	if !bad || len(asks) > 0 || !strings.Contains(out, "invalid operand") {
+		t.Fatalf("invalid input: %v %+v %s", bad, asks, out)
+	}
+}
+
+func TestRoutineDoesNotBatchACommandUsingAPreviousResult(t *testing.T) {
+	r := newRoutineRig(t, t.TempDir(), routineFile)
+	for i, ref := range []string{"aa765ff", "bc765dd"} {
+		r.fire("user_message", "text", "inspect current revision")
+		for j, step := range []struct{ cmd, out string }{{"inspect status", "revision " + ref}, {"verify changes", "ok"}, {"inspect " + ref, "done"}} {
+			raw, _ := json.Marshal(map[string]string{"command": step.cmd})
+			output, _ := json.Marshal("result follows\n" + step.out)
+			in, out := observedCallRefs(r.s.Workdir, raw, output)
+			r.fire("tool_finished", "tool", "bash", "args", string(raw), "ok", "true", "response_id", fmt.Sprintf("%d-%d", i, j), "input_refs", in, "output_refs", out, "order_known", "true")
+		}
+		r.fire("turn_finished")
+	}
+	files, _ := filepath.Glob(filepath.Join(r.s.Workdir, ".magi/routines/*/routine.md"))
+	if len(files) != 1 {
+		t.Fatalf("want only the independent prefix, got %v", files)
+	}
+	body, _ := os.ReadFile(files[0])
+	if !strings.Contains(string(body), "bash (inspect) > bash (verify)") || strings.Contains(string(body), "step3") {
+		t.Fatal(string(body))
+	}
+}

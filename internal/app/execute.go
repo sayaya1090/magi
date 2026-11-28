@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime/debug"
 	"sort"
 	"strconv"
@@ -240,13 +241,36 @@ type ToolObservation struct {
 	ResponseID                       string // the model response that wrote this call, shared by all of its calls
 	ResponseTokens                   int    // that response's output usage, zero when unknown
 
-	JobRef        string // daemon-scoped digest of a job issued by bash or referenced by a consumer
-	GlobItems     string // JSON array of workspace-salted path digests, only for a bounded successful glob
-	CallID        string
-	ParallelBatch string
-	ParallelSize  int
-	OrderKnown    bool
-	Background    bool // this result acknowledges launch; the work may still be running
+	InputRefs, OutputRefs string // digests of opaque identifiers for in-turn dataflow
+	JobRef                string // daemon-scoped digest of a job issued by bash or referenced by a consumer
+	GlobItems             string // JSON array of workspace-salted path digests, only for a bounded successful glob
+	CallID                string
+	ParallelBatch         string
+	ParallelSize          int
+	OrderKnown            bool
+	Background            bool // this result acknowledges launch; the work may still be running
+}
+
+var observedRef = regexp.MustCompile(`\b[[:xdigit:]]{7,64}\b`)
+
+// Keep only bounded, workspace-scoped digests. A reference already supplied in
+// this call is not evidence that a later consumer learned it from this output.
+func observedCallRefs(workdir string, args, output json.RawMessage) (string, string) {
+	seen := map[string]bool{}
+	collect := func(text string) string {
+		var ids []string
+		for _, v := range observedRef.FindAllString(text[:min(len(text), 32768)], 96) {
+			if seen[v] {
+				continue
+			}
+			seen[v] = true
+			digest := sha256.Sum256([]byte(workdir + "\x00result reference\x00" + v))
+			ids = append(ids, fmt.Sprintf("%x", digest[:10]))
+		}
+		return strings.Join(ids, " ")
+	}
+	inputs := collect(string(args))
+	return inputs, collect(resultText(output))
 }
 
 // Background job numbers restart with the daemon.
@@ -959,6 +983,9 @@ func (a *App) executeTool(ctx context.Context, s session.Session, agent AgentSpe
 	if to, ok := a.cfg.Observer.(interface {
 		ToolFinishedWithDispatch(sid, tool, args string, ok bool, dispatch ToolObservation)
 	}); ok {
+		if tc.Name == "bash" && !res.IsError && !res.Background {
+			observation.InputRefs, observation.OutputRefs = observedCallRefs(s.Workdir, tc.Args, res.Content)
+		}
 		observation.JobRef = observedJobRef(tc.Name, tc.Args, res)
 		if tc.Name == "glob" {
 			observation.GlobItems = observedGlobItems(s.Workdir, res)

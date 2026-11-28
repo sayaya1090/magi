@@ -662,6 +662,30 @@ local function routine_usage(description, schema, source)
     usage.output="Matching paths and their read results in glob order. Zero matches produce no file output."
     usage.errors=usage.errors.." More than 64 matches or a path outside the approved scope stops the run."
   end
+  if (source or ""):match("^repeated file pipeline ") then
+    local layout=description:match("^Process each supplied file with (.+)") or description
+    local filter=layout:match("^grep %-([nE]+) {arg1}")
+    if filter and filter:find("E",1,true) then
+      local label=filter:find("n",1,true) and "Find matching lines and their line numbers" or "Find lines matching an extended regular expression"
+      if layout:find(" %-A{") then label=label.." with following context" end
+      if layout:find(" | cut %-c1%-") then label=label.." and limit the output width" end
+      if layout:match(" | head$") then label=label.." and keep the first ten lines" end
+      usage.when=label.." in each supplied file."
+    else
+      usage.when=description..". Supply the paths and operands for all files up front."
+    end
+    usage.output="One Bash result per file in input order, labelled with the file path."
+    usage.errors="Supply 2 to 16 files. Empty or option-like operands are rejected before running. Each Bash call follows the current permission policy."
+    local item=schema.properties.items.items
+    local example={}
+    for i=1,2 do
+      local row={file="file"..i..".txt"}
+      for k,v in pairs(item.properties) do if k~="file" then row[k]="<"..v.description..">" end end
+      example[i]=row
+    end
+    usage.example={items=example}
+    for k in pairs(schema.properties) do if k~="items" then usage.example[k]=80 end end
+  end
   if variable then
     roles.items="1 to 32 literal operands after --, in order"
     roles.tail="Optional array of argv arrays matching an observed output pipeline. Omit for the core output."
@@ -1404,6 +1428,104 @@ local function request_terms(text)
   return terms, request_id
 end
 
+-- Learn a reusable pipeline on several files, even when setup or unrelated work
+-- surrounds each observation. A saved routine runs only the selected pipeline.
+do
+  local function save(id, op)
+    local name = "write-" .. id
+    local existing = magi.read_file(routine_paths(name)[1])
+    if existing then return true end
+    local n = 0
+    for _, v in ipairs(routine_names()) do if v:match("^write%-%x+$") then n=n+1 end end
+    if n >= 100 then return end
+    local stages, example, expected = {}, {}, {}
+    local options = {}
+    local props = {file={type="string",description="Path of the current file"}}
+    local required = {"file"}
+    for _,stage in ipairs(op.stages) do
+      local words = {}
+      for j,slot in ipairs(stage) do
+        if type(slot) == "number" then
+          local k = slot == 0 and "file" or "arg"..slot
+          if not props[k] then
+            props[k]={type="string",description="Operand "..(j-1).." of "..stage[1]}
+            required[#required+1]=k
+          end
+          words[j]="{"..k.."}"
+        elseif type(slot)=="table" then
+          words[j]=slot.prefix.."{"..slot.field.."}"
+          options[slot.field]={type="integer",description="Numeric suffix for "..stage[1].." "..slot.prefix.." (1 to 1000000)"}
+        else words[j]=slot end
+      end
+      stages[#stages+1]=table.concat(words," ")
+    end
+    local layout = table.concat(stages," | ")
+    local schema = {type="object",properties={items={type="array",description="One entry per file, in execution order",
+      items={type="object",properties=props,required=required}}},required={"items"}}
+    local sample={items=example}
+    for k,v in pairs(options) do schema.properties[k]=v;schema.required[#schema.required+1]=k;sample[k]=80 end
+    local script = "run_file_pipeline_v1(json_decode("..string.format("%q",magi.json_encode(op.stages)).."), input)"
+    local fixtures = {}
+    for i=1,2 do
+      local item={file="file"..i..".txt"}
+      for k in pairs(props) do if k~="file" then item[k]=k end end
+      example[i]=item
+      local pipeline={}
+      for _,stage in ipairs(op.stages) do
+        local words={}
+        for _,s in ipairs(stage) do
+          local value=type(s)=="table" and s.prefix..sample[s.field] or type(s)=="number" and item[s==0 and "file" or "arg"..s] or s
+          words[#words+1]="'"..value.."'"
+        end
+        pipeline[#pipeline+1]=table.concat(words," ")
+      end
+      fixtures["step"..i]={command=table.concat(pipeline," | ")}
+      expected[i]={tool="bash"}
+    end
+    local dry,pass=dry_check(script,magi.json_encode(sample),{"bash"},expected,fixtures)
+    if not pass then return end
+    local path,_,digest=save_routine(name,"Process each supplied file with "..layout,
+      {inputs=magi.json_encode(schema),tools={"bash"},script=script},"repeated file pipeline "..id,dry,false,false,true)
+    if path then magi.store_set("routine_learned_write:"..id,{digest=digest,workspace=magi.workdir()});return true end
+  end
+  function RV.observe_file_operations(ev,trace)
+    if not magi.shell_file_operations or magi.platform()=="windows" or (ev.response_id or "")=="" then return end
+    local ok,args=pcall(magi.json_decode,ev.args or "")
+    if not ok or type(args)~="table" or type(args.command)~="string" then return end
+    local ops=magi.shell_file_operations(args.command)
+    if not ops or #ops==0 then return end
+    local root=magi.workdir()
+    local key="routine_file_pipelines:"..magi.sha256(root)
+    local state=stored(key)
+    state.order=state.order or {}
+    for _,op in ipairs(ops) do
+      for i,stage in ipairs(op.stages) do
+        for j,slot in ipairs(stage) do
+          local prefix=type(slot)=="string" and (slot:match("^(%-%a%d+%-)%d+$") or slot:match("^(%-%a)%d+$"))
+          if prefix then stage[j]={prefix=prefix,field="limit"..i.."_"..j} end
+        end
+      end
+      local id=magi.sha256(root.."\0file pipeline\0"..magi.json_encode(op.stages)):sub(1,20)
+      local entry=state[id]
+      if not entry then entry={count=0,files={},responses={}}; state[id]=entry;state.order[#state.order+1]=id end
+      observe_request(entry,trace.request_terms,ev.session..":"..trace.turn,trace.request_id)
+      local file=magi.sha256(root.."\0"..op.file)
+      local response=magi.sha256(ev.session.."\0"..ev.response_id)
+      local turn=ev.session..":"..trace.turn
+      if entry.turn==turn and entry.response~=response and entry.file~=file then entry.batch=true end
+      entry.turn,entry.response,entry.file=turn,response,file
+      if not entry.saved and not entry.files[file] and not entry.responses[response] then
+        if entry.count<2 then
+          entry.count=entry.count+1;entry.files[file]=true
+          entry.responses[response]=true
+        elseif entry.batch and save(id,op) then entry.saved=true;entry.files=nil;entry.responses=nil end
+      end
+    end
+    while #state.order>128 do state[table.remove(state.order,1)]=nil end
+    magi.store_set(key,state)
+  end
+end
+
 local function observe_write(shapes, sid, calls, writer_shape, writer_labels, same_file, terms, request_id)
   local key = magi.sha256("write\n" .. magi.workdir() .. "\n" .. table.concat(writer_shape, "\n")):sub(1, 20)
   local seen = type(shapes[key]) == "table" and shapes[key] or {}
@@ -1480,6 +1602,7 @@ local function learn_completed_writes(sid, trace)
     local c = trace.calls[i]
     if c.turn ~= last.turn or not c.ok or not c.order_known or JUDGE[c.tool] or not CALLABLE[c.tool]
       or (c.tool == "bash" and (not c.shell_pattern or c.pipe_graphs)) then break end
+    if c.result_source then break end
     table.insert(calls, 1, c)
     table.insert(tokens, 1, c.tool .. ":" .. (c.shell_pattern or ""))
     table.insert(labels, 1, c.shell_verb and (c.tool .. " (" .. c.shell_verb .. ")") or c.tool)
@@ -1939,6 +2062,7 @@ magi.on("tool_finished", function(ev)
   local glob_source, complete = observe_file_loop(t, ev, file_digest)
   if complete then learn_file_loop(complete, ev) end
   if ev.tool == "bash" and ev.ok == "true" and ev.background ~= "true" then
+    RV.observe_file_operations(ev,t)
     local pipelines
     pattern, verb, dependencies, pipelines, pipe_graphs = shell_pattern(ev.args)
     local inventory=ev.inventory_items and ev.inventory_items~="" and magi.json_decode(ev.inventory_items)
@@ -1985,7 +2109,21 @@ magi.on("tool_finished", function(ev)
       end
     end
   end
+  local source
+  if (ev.input_refs or "")~="" then
+    local inputs={}
+    for id in ev.input_refs:gmatch("%S+") do inputs[id]=true end
+    for i=#t.calls,math.max(1,#t.calls-11),-1 do
+      local c=t.calls[i]
+      if c.turn~=t.turn then break end
+      if c.response~=ev.response_id then
+        for id in (c.output_refs or ""):gmatch("%S+") do if inputs[id] then source=c.n;break end end
+      end
+      if source then break end
+    end
+  end
   t.calls[#t.calls + 1] = { n = t.next, turn = t.turn, tool = ev.tool, ok = ev.ok == "true",
+    result_source=source, output_refs=ev.output_refs,
     pipe_graphs=pipe_graphs and #pipe_graphs>0 and pipe_graphs or nil, shell_pattern = pattern, shell_verb = verb, file_digest = file_digest, glob_source = glob_source,
     inventory_read = ev.inventory_read ~= "" and ev.inventory_read or nil, inventory_produced = ev.inventory_produced ~= "" and ev.inventory_produced or nil,
     issued_job = issued_job, job_source = job_source,
@@ -2040,6 +2178,14 @@ magi.register_tool{
       for id,entry in pairs(stored("routine_shapes")) do
         local score=request_overlap(entry,terms,request_id)
         if entry.write_saved and score>=2 then associated["write-"..id]=score end
+      end
+    end
+    if next(terms) then
+      local families=stored("routine_file_pipelines:"..magi.sha256(magi.workdir()))
+      for _,id in ipairs(families.order or {}) do
+        local family=families[id]
+        local score=request_overlap(family,terms,request_id)
+        if family and family.saved and score>=2 then associated["write-"..id]=score end
       end
     end
     local routines = {}
@@ -2140,6 +2286,7 @@ local function catalog_provide(query)
     end
     if #candidates < 3 then
       local writing_matches = {}
+      local batches=stored("routine_file_pipelines:"..magi.sha256(magi.workdir()))
       for _, name in ipairs(routine_names()) do
         if name:match("^write%-%x+$") then
           local ok, r = pcall(load_routine, name)
@@ -2153,6 +2300,16 @@ local function catalog_provide(query)
           end
           if ok and r and r.status=="learned-write" and not lifecycle_state(state[name],r) and measured_shell_match(name,r,request_id,query.model) then
             writing_matches[#writing_matches+1]={name=name,description=r.description,overlap=50,ready=true}
+          elseif ok and r and (r.source or ""):match("^repeated file pipeline ") and not lifecycle_state(state[name],r) then
+            local first=r.description:match("^Process each supplied file with ([%w_.%-]+)")
+            local second=r.description:match(" | ([%w_.%-]+)")
+            local family=batches[name:sub(7)]
+            local score=request_overlap(family,terms,request_id)
+            if (command_words[first] and command_words[second]) or score>=2 then
+              local usage=routine_usage(r.description,r.inputs,r.source)
+              writing_matches[#writing_matches+1]={name=name,description=usage.when,overlap=score}
+
+            end
           elseif ok and r and r.status == "learned-write" and (r.inputs.properties or {}).step2
             and not r.description:find("^Conditional shell workflow:") and not r.description:find("^Shell pipeline:")
             and (overlap >= 2 or matches_shell or (writing and not shell and not r.description:find("bash", 1, true)
@@ -2246,7 +2403,12 @@ local function routine_index(count)
     if not hidden then keep[#keep + 1] = a end
   end
   rows = keep
+  local function needs_commands(row)
+    return (row.e.runs or 0)==0 and row.r.status=="learned-write" and
+      row.r.description:match("^Writing sequence: bash")~=nil and row.r.inputs.properties.step2~=nil
+  end
   table.sort(rows, function(a, b)
+    if needs_commands(a)~=needs_commands(b) then return needs_commands(b) end
     if a.value ~= b.value then return a.value > b.value end
     return a.name < b.name
   end)

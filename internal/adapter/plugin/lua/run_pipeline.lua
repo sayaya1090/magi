@@ -57,3 +57,35 @@ function run_pipeline_v1(spec, input)
   if not out then error(tostring(err)) end
   return out
 end
+
+-- Execute only the file pipeline named by the skill, once per input.
+function run_file_pipeline_v1(stages,input)
+  local items = input.items
+  if not array(items,2,16) then error("expected 2 to 16 files") end
+  local commands = {}
+  for i,item in ipairs(items) do
+    local pipeline = {}
+    for _,stage in ipairs(stages) do
+      local words = {}
+      for _,slot in ipairs(stage) do
+        local v = slot
+        if type(slot)=="table" then
+          local n=input[slot.field]
+          if type(n)~="number" or n~=math.floor(n) or n<1 or n>1000000 then error("invalid "..slot.field) end
+          v=slot.prefix..tostring(n)
+        elseif type(slot) == "number" then
+          v = item[slot == 0 and "file" or "arg"..slot]
+          if type(v) ~= "string" or v == "" or v:sub(1,1) == "-" or v:find("%z") then error("invalid operand for item "..i) end
+        end
+        words[#words+1] = "'" .. v:gsub("'", "'\\''") .. "'"
+      end
+      pipeline[#pipeline+1] = table.concat(words," ")
+    end
+    commands[i] = table.concat(pipeline," | ")
+  end
+  for i,command in ipairs(commands) do
+    local result,err = call_tool("bash",{command=command})
+    if result == nil then error("item "..i..": "..tostring(err)) end
+    print(items[i].file,result)
+  end
+end
