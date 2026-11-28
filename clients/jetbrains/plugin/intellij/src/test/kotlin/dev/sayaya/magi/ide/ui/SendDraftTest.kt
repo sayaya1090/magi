@@ -99,6 +99,25 @@ class SendDraftTest : BasePlatformTestCase() {
     }
     private fun noticeText(h: Harness): String = h.field<javax.swing.JLabel>("notice").text
 
+    // 2026-11-28 idea.log: the key reached the input but its binding was back to caret-up
+    // (bound=caret-up), so recall never ran. Recall must survive that: the full key path
+    // (listeners, then bindings) still recalls after the binding is lost.
+    fun testUpKeyStillRecallsAfterItsBindingIsLost() = check { h ->
+        val recall = h.field<dev.sayaya.magi.ide.usecase.PromptRecall>("recall")
+        recall.load(listOf("previous prompt"))
+        h.input.text = ""
+        val up = javax.swing.KeyStroke.getKeyStroke("UP")
+        h.input.getInputMap(javax.swing.JComponent.WHEN_FOCUSED).put(up, "lost-binding") // a name with no action: the key does nothing unless recall restores itself
+        h.input.actionMap.remove("magi.recallOlder")
+        val ev = java.awt.event.KeyEvent(h.input, java.awt.event.KeyEvent.KEY_PRESSED,
+            System.currentTimeMillis(), 0, java.awt.event.KeyEvent.VK_UP, java.awt.event.KeyEvent.CHAR_UNDEFINED)
+        val m = javax.swing.JComponent::class.java.getDeclaredMethod("processKeyEvent", java.awt.event.KeyEvent::class.java)
+            .apply { isAccessible = true }
+        m.invoke(h.input, ev)
+        assertEquals("previous prompt", h.input.text)
+        assertEquals("magi.recallOlder", h.input.getInputMap(javax.swing.JComponent.WHEN_FOCUSED).get(up))
+    }
+
     fun testAKnownPluginCommandRunsInsteadOfReachingTheModel() = check { h ->
         commands(h, Response(ok = false, error = "call #8 has no verified sequential order"))
         h.submit("/routine-draft probe 8-9"); h.finish()

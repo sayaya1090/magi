@@ -963,6 +963,9 @@ class MagiToolWindow : ToolWindowFactory, com.intellij.openapi.project.DumbAware
                 }
                 override fun caretPositionChanged(e: java.awt.event.InputMethodEvent) {}
             })
+            // ↑/↓ 되불러오기 바인딩(recallKey 가 채운다). 실행 중 입력 맵 항목이 caret-up 으로 돌아간 일이 있어
+            // (2026-11-28 idea.log bound=caret-up), 키 리스너가 바인딩 단계 전에 확인하고 되돌린다.
+            val recallBindings = HashMap<javax.swing.KeyStroke, Pair<String, javax.swing.Action>>()
             input.addKeyListener(object : java.awt.event.KeyAdapter() {
                 override fun keyPressed(e: java.awt.event.KeyEvent) {
                     // ↑/↓ 가 입력란에 닿는지(2026-11-24: 되불러오기가 멎었는데 "recall miss" 가 0건이었다 —
@@ -971,6 +974,16 @@ class MagiToolWindow : ToolWindowFactory, com.intellij.openapi.project.DumbAware
                         com.intellij.openapi.diagnostic.Logger.getInstance(javaClass).info(
                             "magi: arrow key reached input code=${e.keyCode} consumed=${e.isConsumed} mods=${e.modifiersEx} " +
                                 "bound=${input.getInputMap(javax.swing.JComponent.WHEN_FOCUSED).get(javax.swing.KeyStroke.getKeyStrokeForEvent(e))}")
+                    recallBindings[javax.swing.KeyStroke.getKeyStrokeForEvent(e)]?.let { (name, action) ->
+                        val im = input.getInputMap(javax.swing.JComponent.WHEN_FOCUSED)
+                        val key = javax.swing.KeyStroke.getKeyStrokeForEvent(e)
+                        if (im.get(key) != name || input.actionMap.get(name) !== action) {
+                            com.intellij.openapi.diagnostic.Logger.getInstance(javaClass).info(
+                                "magi: recall binding lost key=$name was=${im.get(key)}; restoring")
+                            im.put(key, name)
+                            input.actionMap.put(name, action)
+                        }
+                    }
                     inputGate.onKeyPressed(e.keyCode == java.awt.event.KeyEvent.VK_ENTER)
                 }
                 override fun keyReleased(e: java.awt.event.KeyEvent) {
@@ -1010,7 +1023,7 @@ class MagiToolWindow : ToolWindowFactory, com.intellij.openapi.project.DumbAware
                 val key = javax.swing.KeyStroke.getKeyStroke(stroke)
                 val fallback = im.get(key)?.let { input.actionMap.get(it) }
                 im.put(key, name)
-                input.actionMap.put(name, object : javax.swing.AbstractAction() {
+                val action = object : javax.swing.AbstractAction() {
                     override fun actionPerformed(e: java.awt.event.ActionEvent) {
                         val list = slashList
                         if (slashPopup?.isVisible == true && list != null && list.model.size > 0) {
@@ -1038,7 +1051,9 @@ class MagiToolWindow : ToolWindowFactory, com.intellij.openapi.project.DumbAware
                         input.text = got
                         input.caretPosition = got.length
                     }
-                })
+                }
+                input.actionMap.put(name, action)
+                recallBindings[key] = name to action
             }
             recallKey("UP", "magi.recallOlder", older = true)
             recallKey("DOWN", "magi.recallNewer", older = false)
