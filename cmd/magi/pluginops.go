@@ -275,13 +275,6 @@ func (o *pluginObserver) InventoryRoutine(workdir, inventory, consumer string) s
 	return ""
 }
 
-func (o *pluginObserver) InventorySuggestion(workdir, inventory, prompt string) string {
-	if h := o.host.Load(); h != nil {
-		return h.InventorySuggestion(workdir, inventory, prompt)
-	}
-	return ""
-}
-
 func (o *pluginObserver) UserMessage(sid, text string) {
 	if h := o.host.Load(); h != nil {
 		if os.Getenv("MAGI_DEBUG") != "" {

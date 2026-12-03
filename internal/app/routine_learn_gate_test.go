@@ -48,7 +48,7 @@ func TestOutputShapeVariantsOfAnInventoryConsumerAreOneRoutine(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX pipeline")
 	}
-	r := newRoutineRig(t, t.TempDir(), routineFile)
+	r := newRoutineRig(t, t.TempDir(), routineFile, "auto_run_inventory")
 	r.a.plat = platform.OS{}
 	rawArgs, _ := json.Marshal(map[string]string{"command": "git show --format='--- %h' --stat HEAD"})
 	var last string
@@ -93,7 +93,7 @@ func TestHeadCountVariantsOfAnInventoryConsumerAreOneRoutine(t *testing.T) {
 		{"numeric-regex", "grep -e 404", "grep -e 500", "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r := newRoutineRig(t, t.TempDir(), routineFile)
+			r := newRoutineRig(t, t.TempDir(), routineFile, "auto_run_inventory")
 			r.a.plat = platform.OS{}
 			rawArgs, _ := json.Marshal(map[string]string{"command": "git show --format='--- %h' --stat HEAD"})
 			var last string

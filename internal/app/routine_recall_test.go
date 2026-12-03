@@ -20,7 +20,7 @@ func TestRoutineKeepsSingleCallFollowupsQuiet(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("requires POSIX shell routines")
 	}
-	r := newRoutineRig(t, t.TempDir(), routineFile)
+	r := newRoutineRig(t, t.TempDir(), routineFile, "suggest_on_request")
 	suggested := func(prompt string, sid session.SessionID) bool {
 		t.Helper()
 		hints, err := r.a.contextProviders[0].Provide(context.Background(), port.ContextQuery{
@@ -118,7 +118,7 @@ func TestRoutineReplaysAPipelineWithTheNewRequestsFile(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("requires a POSIX pipeline")
 	}
-	r := newRoutineRig(t, t.TempDir(), routineFile)
+	r := newRoutineRig(t, t.TempDir(), routineFile, "suggest_on_request")
 	r.a.plat = platform.OS{}
 	for i := range 2 {
 		r.fire("tool_finished", "tool", "bash", "ok", "true", "background", "true",
@@ -154,7 +154,7 @@ func TestRoutineReplaysAPipelineWithTheNewRequestsFile(t *testing.T) {
 }
 
 func TestRoutineKeepsSingleShellFileFlowQuiet(t *testing.T) {
-	r := newRoutineRig(t, t.TempDir(), routineFile)
+	r := newRoutineRig(t, t.TempDir(), routineFile, "suggest_on_request")
 	r.fire("user_message")
 	for _, command := range []string{
 		"producer > /tmp/private-a; unrelated; checker < /tmp/private-a > /tmp/private-b; summarize < /tmp/private-b",
@@ -179,7 +179,7 @@ func TestRoutineFindsLineFiltersByPurpose(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("requires a POSIX pipeline")
 	}
-	r := newRoutineRig(t, t.TempDir(), routineFile)
+	r := newRoutineRig(t, t.TempDir(), routineFile, "suggest_on_request")
 	r.a.plat = platform.OS{}
 	for _, file := range []string{"a.txt", "b.txt"} {
 		r.fire("user_message", "text", "inspect files")
@@ -210,7 +210,7 @@ func TestRoutineRecallsBoundShellAfterMeasuredSavings(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX shell pipeline")
 	}
-	r := newRoutineRig(t, t.TempDir(), routineFile)
+	r := newRoutineRig(t, t.TempDir(), routineFile, "suggest_on_request")
 	const request = "summarize sorted records"
 	fire := func(tool, args string, tokens int, id string) {
 		r.fire("user_message", "text", request)

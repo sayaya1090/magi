@@ -73,7 +73,7 @@ func TestPipelineRecommendationBeforeHeldOutCall(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX pipeline")
 	}
-	r := newRoutineRig(t, t.TempDir(), routineFile)
+	r := newRoutineRig(t, t.TempDir(), routineFile, "auto_run_inventory")
 	r.a.plat = platform.OS{}
 	observe := func(id, cmd string) {
 		raw, _ := json.Marshal(map[string]string{"command": cmd})
@@ -275,7 +275,7 @@ func TestInventoryLearnsUnknownConsumerFromActualCalls(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX shell")
 	}
-	r := newRoutineRigWith(t, t.TempDir(), routineFile, Config{Permission: "allow"})
+	r := newRoutineRigWith(t, t.TempDir(), routineFile, Config{Permission: "allow"}, "auto_run_inventory")
 	r.a.cfg.Observer = &reviewPlannerObserver{Host: r.host}
 	r.a.plat = platform.OS{}
 	dir := t.TempDir()
@@ -353,7 +353,7 @@ func TestInventoryEdgeRequiresCompleteUniqueBindings(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX shell")
 	}
-	r := newRoutineRig(t, t.TempDir(), routineFile)
+	r := newRoutineRig(t, t.TempDir(), routineFile, "auto_run_inventory")
 	feed := func(items []string, consumer string) string {
 		raw, _ := json.Marshal(map[string]any{"rows": items, "field": "constant"})
 		inventory := resultInventory("custom-index", json.RawMessage(`{"view":"open"}`), session.ToolResult{Content: raw})
@@ -424,7 +424,7 @@ func TestRoutineTraceSeparatesPipeStagesFromTheirBashCall(t *testing.T) {
 }
 
 func TestDependencyGraphRecallsSharedInputsAcrossDifferentPipelineTails(t *testing.T) {
-	r := newRoutineRig(t, t.TempDir(), routineFile)
+	r := newRoutineRig(t, t.TempDir(), routineFile, "suggest_on_request")
 	const prompt = "inspect selected artifacts"
 	observe := func(item, later, tail string) {
 		t.Helper()

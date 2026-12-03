@@ -396,6 +396,44 @@ func TestRoutineSkillExplainsWhereTheNextInputComesFrom(t *testing.T) {
 	}
 }
 
+func TestLearnedSkillCanBeOpenedWithoutPromptingTheModelToUseIt(t *testing.T) {
+	for _, tc := range []struct{ tool, args, want string }{
+		{"", "", "Observed during commit review."},
+		{"label", `{"labels":["invoice-reconciliation","/private-path"]}`, "Observed during work labelled invoice-reconciliation."},
+		{"skill", `{"name":"translation-memory"}`, "Observed during work using the translation-memory skill."},
+	} {
+		t.Run(tc.want, func(t *testing.T) {
+			r := newRoutineRig(t, t.TempDir(), routineFile)
+			if len(r.a.contextProviders) != 0 {
+				t.Fatal("routine suggestions registered by default")
+			}
+			for i := 0; i < 2; i++ {
+				r.fire("user_message", "text", "커밋 검토 ticket-private-143")
+				if tc.tool != "" {
+					r.fire("tool_finished", "tool", tc.tool, "ok", "true", "args", tc.args, "order_known", "true")
+				}
+				r.fire("tool_finished", "tool", "grep", "ok", "true", "args", `{"path":"notes.txt","pattern":"private-needle"}`, "order_known", "true", "response_id", fmt.Sprint(i, "a"))
+				r.fire("tool_finished", "tool", "read", "ok", "true", "args", `{"path":"notes.txt"}`, "order_known", "true", "response_id", fmt.Sprint(i, "b"))
+				r.fire("turn_finished")
+			}
+			r.fire("user_message", "text", "other work")
+			var name string
+			for _, sk := range r.a.availableSkills(r.s.Workdir) {
+				if strings.HasSuffix(sk.Name, ".routine") && strings.Contains(oneLineHint(sk.Description), tc.want) {
+					name = sk.Name
+				}
+			}
+			if name == "" {
+				t.Fatal("observed purpose missing from skill list")
+			}
+			body, _, bad := r.call(t, "load-case", "skill", map[string]any{"name": name}, "allow")
+			if bad || !strings.Contains(body, "**Learning context.**") || !strings.Contains(body, "grep>read") || strings.Contains(body, "private-") || strings.Contains(body, "ticket-private") {
+				t.Fatal(body)
+			}
+		})
+	}
+}
+
 func TestBashSequenceSkillExplainsTheRequiredCommands(t *testing.T) {
 	r := newRoutineRig(t, t.TempDir(), routineFile)
 	def := strings.Replace(string(routineDoc("Writing sequence: bash (cd && tool-a) > bash (cd && tool-b)")), "tools: read", `status: learned-write

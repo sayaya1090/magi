@@ -38,24 +38,28 @@ type routineRig struct {
 	logs *logBuf
 }
 
-func newRoutineRig(t *testing.T, dataDir, routine string) *routineRig {
+func newRoutineRig(t *testing.T, dataDir, routine string, settings ...string) *routineRig {
 	t.Helper()
-	return newRoutineRigWith(t, dataDir, routine, Config{Permission: "ask", Interactive: true, AnswerWait: 5 * time.Second})
+	return newRoutineRigWith(t, dataDir, routine, Config{Permission: "ask", Interactive: true, AnswerWait: 5 * time.Second}, settings...)
 }
 
-func newRoutineRigWith(t *testing.T, dataDir, routine string, cfg Config) *routineRig {
+func newRoutineRigWith(t *testing.T, dataDir, routine string, cfg Config, settings ...string) *routineRig {
 	t.Helper()
-	return newRoutineRigAnalyzing(t, dataDir, routine, cfg, nil)
+	return newRoutineRigAnalyzing(t, dataDir, routine, cfg, nil, settings...)
 }
 
 // newRoutineRigAnalyzing is newRoutineRigWith with a sidecar analyzer for magi.analyze (nil: none).
-func newRoutineRigAnalyzing(t *testing.T, dataDir, routine string, cfg Config, an luaplugin.Analyzer) *routineRig {
+func newRoutineRigAnalyzing(t *testing.T, dataDir, routine string, cfg Config, an luaplugin.Analyzer, settings ...string) *routineRig {
 	t.Helper()
 	a, sid, _ := newWorkflowApp(t, nil, &scriptPlatform{}, cfg)
 	ctx := context.Background()
 	s := a.sessionInfo(ctx, sid)
 	logs := &logBuf{}
-	host := luaplugin.NewHostWithConfig(luaplugin.HostConfig{ToolSink: a.tools.(luaplugin.ToolSink), DataDir: dataDir,
+	options := map[string]any{}
+	for _, key := range settings {
+		options[key] = true
+	}
+	host := luaplugin.NewHostWithConfig(luaplugin.HostConfig{PluginConfigs: map[string]map[string]any{"dummy-plug": options}, ToolSink: a.tools.(luaplugin.ToolSink), DataDir: dataDir,
 		Runtime: luaplugin.RuntimeInfo{Workdir: s.Workdir}, Logf: logs.add, Analyzer: an, ContextReg: a, Notify: a.PluginNote})
 	if _, err := host.Load(ctx, filepath.Join("..", "..", "plugins", "dummy-plug")); err != nil {
 		t.Fatal(err)

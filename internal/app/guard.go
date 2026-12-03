@@ -14,7 +14,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"unicode/utf8"
 
 	"github.com/sayaya1090/magi/internal/adapter/tool/builtin"
@@ -61,9 +60,7 @@ const (
 // loop if nothing changed between calls — so re-running a test after editing the file
 // under test (the correct thing to do) is allowed, instead of being blocked blind.
 type runGuard struct {
-	previousInventory   string // transient producer result for the next top-level model call
-	inventoryHintSent   atomic.Bool
-	inventoryHint       atomic.Pointer[string]
+	previousInventory   string   // transient producer result for the next top-level model call
 	reviewedInventories sync.Map // avoid repeating the same dependent read in a turn
 	experience          *turnExperience
 	mu                  sync.Mutex

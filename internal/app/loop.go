@@ -1094,11 +1094,6 @@ func (a *App) buildStepRequest(ctx context.Context, tc turnCtx, evs []event.Even
 	// did. Taken ONCE per step (the one-shot is consumed) and re-attached on every vol
 	// recompute below, so a compaction refresh doesn't drop it.
 	note := a.takeInterjectNotes(sid)
-	if tc.guard != nil {
-		if hint := tc.guard.inventoryHint.Swap(nil); hint != nil && available["run_routine"] {
-			note = strings.TrimSpace(note + "\n\n[Optional next step] " + *hint)
-		}
-	}
 	withNote := func(v string) string {
 		if note == "" {
 			return v

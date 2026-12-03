@@ -118,7 +118,7 @@ func TestAStretchOfTheTraceBecomesARoutineDraftCheckedDry(t *testing.T) {
 
 func TestARepeatedStretchOfTheTraceIsOfferedThroughTheSameDraftPath(t *testing.T) {
 	dataDir := t.TempDir()
-	r := newRoutineRig(t, dataDir, routineFile)
+	r := newRoutineRig(t, dataDir, routineFile, "suggest_on_request")
 	r.file(t, "a1b2c3d4.txt", "a\n")
 	r.file(t, "f9e8d7c6.txt", "f\n")
 	turn := func(file string) {

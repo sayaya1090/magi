@@ -723,6 +723,23 @@ local function usage_markdown(u)
   return table.concat(lines,"\n").."\n"
 end
 
+-- Describe only cues actually present in the request. Never retain its text,
+-- filenames or command operands. These labels affect prose only, not discovery.
+local function request_activity(text)
+  if type(text) ~= "string" then return end
+  text = text:sub(1,4096):lower()
+  local function mentions(en, ko)
+    return text:match("%f[%a]" .. en .. "%f[%A]") or text:find(ko, 1, true)
+  end
+  if mentions("commits?", "커밋") and mentions("review", "검토") then return "commit review" end
+  if mentions("tests?", "테스트") and mentions("failures?", "실패") then return "test failure investigation" end
+  if mentions("documentation", "문서") and mentions("update", "갱신") then return "documentation update" end
+end
+
+local function context_key(name)
+  return "routine_case:" .. magi.sha256(magi.workdir() .. "\0" .. name)
+end
+
 -- save_routine writes the routine file. Saving is choosing what to keep; running it is approved
 -- separately, by its first run_routine. A draft (status: draft) is refused by run_routine until the
 -- person has reviewed it and deleted that line.
@@ -754,7 +771,12 @@ local function save_routine(name, description, d, source, dry, draft, automatic,
   local body = table.concat(fm, "\n") .. "\n" .. note .. "\n```lua\n" .. d.script .. "\n```\n"
   local ok, err = magi.write_file(path, body)
   if not ok then return nil, "could not write " .. path .. ": " .. tostring(err) end
-  return path, nil, magi.sha256(body)
+  local digest = magi.sha256(body)
+  if automatic or learned_write then
+    local case = (d.context or d.preceding) and {digest=digest, context=d.context, preceding=d.preceding}
+    magi.store_set(context_key(name), case)
+  end
+  return path, nil, digest
 end
 
 local function reader_capacity()
@@ -772,7 +794,7 @@ local function reader_capacity()
   return active < AUTO_ROUTINE_LIMIT and total < 100
 end
 
-local function save_repeated_readers(id, calls, sequence, sid, parallel)
+local function save_repeated_readers(id, calls, sequence, sid, parallel, task_context)
   if not reader_capacity() then return end
   local d = draft_from_calls(calls, true, parallel)
   if not d then return end
@@ -781,6 +803,7 @@ local function save_repeated_readers(id, calls, sequence, sid, parallel)
   local name = "auto-" .. id
   local description = (parallel and "Parallel readers: " or "Read-only sequence: ") .. sequence
   local check = parallel and " (synthetic arguments; unordered dispatch group)" or " (synthetic arguments; observed completion order)"
+  d.context, d.preceding = task_context, calls[1].preceding
   local path = save_routine(name, description, d, "repeated stretch " .. id, dry .. check, false, true)
   if path then RV.record(name, calls, parallel and 1 or #calls) end
   if path then
@@ -1298,6 +1321,7 @@ magi.on("inventory_routine",function(ev)
     return
   end
   if not edge or edge.ambiguous or not edge.name or (edge.fixed_width and edge.fixed_width~=#target.items) then return end
+  if magi.store_get("auto_run_inventory") ~= true then return end
   local r=load_routine(edge.name)
   if not r then edges[target.source]=nil; magi.store_set(store_key,edges); return end
   local receipt=stored("routine_learned_write:"..edge.name:sub(7))
@@ -1438,7 +1462,7 @@ end
 -- Learn a reusable pipeline on several files, even when setup or unrelated work
 -- surrounds each observation. A saved routine runs only the selected pipeline.
 do
-  local function save(id, op)
+  local function save(id, op, task_context)
     local name = "write-" .. id
     local existing = magi.read_file(routine_paths(name)[1])
     if existing then return true end
@@ -1492,37 +1516,9 @@ do
     local dry,pass=dry_check(script,magi.json_encode(sample),{"bash"},expected,fixtures)
     if not pass then return end
     local path,_,digest=save_routine(name,"Process each supplied file with "..layout,
-      {inputs=magi.json_encode(schema),tools={"bash"},script=script},"repeated file pipeline "..id,dry,false,false,true)
+      {inputs=magi.json_encode(schema),tools={"bash"},script=script,context=task_context},"repeated file pipeline "..id,dry,false,false,true)
     if path then magi.store_set("routine_learned_write:"..id,{digest=digest,workspace=magi.workdir()});return true end
   end
-  -- Only the consumer is suggested. The glob already supplied every file slot.
-  pcall(magi.on, "inventory_suggestion", function(ev)
-    local target = magi.json_decode(ev.inventory)
-    if #target.items < 2 or #target.items > 16 then return end
-    for _, path in ipairs(target.items) do
-      if path:sub(1,1) == "-" or path:find("[%c]") then return end
-    end
-    local terms, request_id = request_terms(ev.prompt)
-    local state = stored("routine_file_pipelines:" .. magi.sha256(magi.workdir()))
-    local hint
-    for _, id in ipairs(state.order or {}) do
-      local entry = state[id]
-      if entry and entry.saved and request_overlap(entry, terms, request_id) >= 2 then
-        local name = "write-" .. id
-        local ok, r = pcall(load_routine, name)
-        local receipt = stored("routine_learned_write:" .. id)
-        if ok and r and receipt.workspace == magi.workdir() and receipt.digest == r.file_sha256
-          and not lifecycle_state(stored(lifecycle_key())[name], r)
-          and #r.inputs.required == 1 and #r.inputs.properties.items.items.required == 1 then
-          if hint then return end
-          hint = r.description .. ". If this operation fits the task, call run_routine with name " .. name ..
-            " and args.items containing one {\"file\": path} object for each returned path in order. Use the current glob results directly."
-        end
-      end
-    end
-    return hint
-  end)
-
   function RV.observe_file_operations(ev,trace)
     if not magi.shell_file_operations or magi.platform()=="windows" or (ev.response_id or "")=="" then return end
     local ok,args=pcall(magi.json_decode,ev.args or "")
@@ -1557,7 +1553,7 @@ do
         if entry.count<2 then
           entry.count=entry.count+1;entry.files[file]=true
           entry.responses[response]=true
-        elseif entry.batch and save(id,op) then entry.saved=true;entry.files=nil;entry.responses=nil end
+        elseif entry.batch and save(id,op,trace.task_label or trace.task_context) then entry.saved=true;entry.files=nil;entry.responses=nil end
       end
     end
     while #state.order>128 do state[table.remove(state.order,1)]=nil end
@@ -1604,6 +1600,7 @@ end
           local description = same_file and "Write and read the same file: " or "Writing sequence: "
           description = description .. table.concat(writer_labels, " > ")
           if same_file then description = description .. " (supply step1; read reuses its path)" end
+          d.context, d.preceding = calls[1].task_context, calls[1].preceding
           path, _, digest = save_routine(name, description,
             d, "repeated stretch " .. key, dry .. " (synthetic arguments; observed completion order)", false, false, true)
           if path then RV.record(name, calls, #calls) end
@@ -1704,7 +1701,7 @@ local function note_repeats(sid)
     seen.read_successes = (tonumber(seen.read_successes) or 0) + 1
     shapes[workspace_key], changed = seen, true
     if seen.read_successes == 2 then
-      save_repeated_readers("t" .. key:sub(1, 8), calls, table.concat(tools, parallel and ", " or ">"), sid, parallel)
+      save_repeated_readers("t" .. key:sub(1, 8), calls, table.concat(tools, parallel and ", " or ">"), sid, parallel, calls[1].task_context)
     end
   end
   for _, batch_id in ipairs(batch_order) do
@@ -1790,7 +1787,7 @@ local function observe_file_loop(t, ev, digest)
     local ok, items = pcall(magi.json_decode, ev.glob_items)
     if ok and type(items) == "table" and #items >= 2 and #items <= 64 then
       -- Even an unordered result can make attribution to an older search ambiguous.
-      sources[#sources + 1] = {n=t.next, turn=t.turn, items=items, index=1, ordered=ordered}
+      sources[#sources + 1] = {n=t.next, turn=t.turn, task_context=t.task_label or t.task_context, items=items, index=1, ordered=ordered}
       if #sources > 16 then table.remove(sources, 1) end
     end
     return
@@ -1830,7 +1827,7 @@ local function learn_file_loop(pending, ev)
   end
   if not previous.count then magi.store_set(key,{count=#pending.items}); return end
   if previous.count == #pending.items or not reader_capacity() then return end
-  local def = {script=EACH_FILE, tools={"glob","read"}, inputs=magi.json_encode{
+  local def = {script=EACH_FILE, context=pending.task_context, tools={"glob","read"}, inputs=magi.json_encode{
     type="object", properties={search={type="object",description="glob arguments including a subdirectory path and pattern"}},required={"search"}}}
   local _, err, replay = magi.run_script('local input={search={path="docs",pattern="*"}}\n' .. EACH_FILE,
     {dry=true, tools=def.tools, fixtures={{tool="glob", text='["docs/a","docs/b"]'}}})
@@ -2080,6 +2077,7 @@ magi.on("user_message", function(ev)
   if type(ev) ~= "table" or type(ev.session) ~= "string" or ev.session == "" then return end
   local t = load_trace(ev.session)
   t.turn = t.turn + 1
+  t.task_context, t.task_label = request_activity(ev.text), nil
   t.request_terms, t.request_id = request_terms(ev.text)
   t.suggestion_prompt = type(ev.text) == "string" and magi.sha256(magi.workdir() .. "\0suggestion\0" .. ev.text) or nil
   magi.store_set(trace_key(ev.session), t)
@@ -2089,6 +2087,26 @@ end)
 magi.on("tool_finished", function(ev)
   if type(ev) ~= "table" or type(ev.session) ~= "string" or ev.session == "" or type(ev.tool) ~= "string" then return end
   local t = load_trace(ev.session)
+  if ev.tool == "label" and ev.ok == "true" and ev.order_known == "true" then
+    -- Reuse a short topic already published on the session board. Ignore free
+    -- prose, paths and punctuation rather than copying arbitrary tool arguments.
+    local ok, args = pcall(magi.json_decode, ev.args or "")
+    local labels = {}
+    for _, raw in ipairs(ok and type(args) == "table" and type(args.labels) == "table" and args.labels or {}) do
+      if type(raw) == "string" and #raw <= 32 and raw:match("^[%w_%-\128-\255]+$") then
+        labels[#labels+1] = raw
+        if #labels == 2 then break end
+      end
+    end
+    t.task_label = #labels > 0 and ("work labelled " .. table.concat(labels, ", ")) or nil
+  end
+  if ev.tool == "skill" and ev.ok == "true" and ev.order_known == "true" then
+    local ok, args = pcall(magi.json_decode, ev.args or "")
+    local name = ok and type(args) == "table" and args.name
+    if type(name) == "string" and #name <= 64 and name:match("^[%w_%-]+$") then
+      t.task_context = "work using the " .. name .. " skill"
+    end
+  end
   local pattern, verb, dependencies, pipe_graphs
   local file_digest
   if ev.tool == "read" or ev.tool == "write" or ev.tool == "edit" or ev.tool == "multiedit" then
@@ -2170,7 +2188,13 @@ magi.on("tool_finished", function(ev)
       if source then break end
     end
   end
-  t.calls[#t.calls + 1] = { n = t.next, turn = t.turn, tool = ev.tool, ok = ev.ok == "true",
+  local previous = t.calls[#t.calls]
+  local preceding
+  if previous and previous.turn == t.turn and previous.ok and previous.order_known and CALLABLE[previous.tool]
+    and ev.order_known == "true" and (ev.parallel_batch or "") == "" then
+    preceding = previous.tool
+  end
+  t.calls[#t.calls + 1] = { preceding = preceding, n = t.next, turn = t.turn, task_context = t.task_label or t.task_context, tool = ev.tool, ok = ev.ok == "true",
     result_source=source, output_refs=ev.output_refs,
     pipe_graphs=pipe_graphs and #pipe_graphs>0 and pipe_graphs or nil, shell_pattern = pattern, shell_verb = verb, file_digest = file_digest, glob_source = glob_source,
     inventory_read = ev.inventory_read ~= "" and ev.inventory_read or nil, inventory_produced = ev.inventory_produced ~= "" and ev.inventory_produced or nil,
@@ -2192,7 +2216,7 @@ magi.on("turn_finished", function(ev)
 end)
 
 local ROUTINE_USE = [[
-Run a saved code-mode routine by name. A matching harness suggestion can supply the complete call. Otherwise use routine_catalog for use cases, inputs, results and errors. For a routine discovered from a tool sequence, use it only if you can supply every step's arguments from the current request and known context. If a later step needs an earlier result to determine its arguments, use ordinary tools instead. Learned writing routines use the normal tool permissions. Other routines ask for approval on first run and when changed.]]
+Run a saved code-mode routine by name. The available skill list describes matching situations. Load the routine skill for its observed context, inputs and limits when needed, or search routine_catalog. For a routine discovered from a tool sequence, use it only if you can supply every step's arguments from the current request and known context. If a later step needs an earlier result to determine its arguments, use ordinary tools instead. Learned writing routines use the normal tool permissions. Other routines ask for approval on first run and when changed.]]
 
 magi.register_tool{
   name = "routine_catalog",
@@ -2766,6 +2790,18 @@ local function routine_skill_text(row)
     benefit = basis .. ", this saves " .. row.sv.saved .. " model call" .. (row.sv.saved == 1 and "" or "s") .. " per run."
   end
   local structure = skill_structure(r)
+  local case = stored(context_key(row.name))
+  local activity = case.digest == r.file_sha256 and case.context
+  local cue = activity and ("Observed during " .. activity .. ". ") or ""
+  local evidence = ""
+  if structure then
+    local origin = (r.source or ""):match("^glob result consumed in order at lengths (%d+ and %d+)$")
+    local observation = origin and ("The search returned " .. origin .. " files in two runs; every match was read in order.")
+      or ("Observed operations: " .. (r.description or "") .. ".")
+    local before = case.digest == r.file_sha256 and case.preceding
+    local lead = before and ("A successful `" .. before .. "` call preceded this sequence. ") or ""
+    evidence = "**Learning context.** " .. cue .. lead .. observation .. "\n\n"
+  end
   local shapes = {}
   if r.status == "learned-write" and (r.description or ""):match("^Writing sequence: bash ") then
     for shape in r.description:gmatch("bash %(([^()]*)%)") do
@@ -2774,7 +2810,7 @@ local function routine_skill_text(row)
   end
   if #shapes > 0 and r.description == "Writing sequence: bash (" .. table.concat(shapes, ") > bash (") .. ")" then
     local count = #shapes
-    local summary = "Run " .. count .. " Bash commands in order with one run_routine call when every command is known up front."
+    local summary = cue .. "Run " .. count .. " Bash commands in order with one run_routine call when every command is known up front."
     summary = summary .. " " .. (benefit ~= "" and benefit or "Get all step results without waiting between calls.")
     local args = {}
     local schema = magi.json_decode(magi.json_encode(r.inputs))
@@ -2784,7 +2820,7 @@ local function routine_skill_text(row)
       schema.properties[key] = {type = "object", required = {"command"}, properties = {command = {type = "string"}}}
     end
     return "---\ndescription: " .. summary .. "\n" .. SKILL_MARK .. "\n---\n\n" ..
-      "Supply the current task's commands in `step1` through `step" .. count .. "`. The routine fixes their order and returns labelled results for each command. " ..
+      evidence .. "Supply the current task's commands in `step1` through `step" .. count .. "`. The routine fixes their order and returns labelled results for each command. " ..
       "Use separate calls if you need to inspect an earlier result before choosing the next command.\n\n" ..
       "**Example.** Call `run_routine` with these arguments to print one label per step.\n\n```json\n" ..
       magi.json_encode({name = row.name, args = args}) .. "\n```\n\n" ..
@@ -2799,7 +2835,7 @@ local function routine_skill_text(row)
     call = "Call run_routine with name " .. row.name .. " and args as described below."
     guide = "\n**Argument schema for `args`**\n\n```json\n" .. magi.json_encode(r.inputs) .. "\n```\n"
   end
-  local summary = usage.when:gsub("%s+", " ")
+  local summary = cue .. usage.when:gsub("%s+", " ")
   -- Keep the task visible even for long generated command descriptions.
   local detail = table.concat({structure or "", benefit}, " "):match("^%s*(.-)%s*$")
   local limit = 240 - #detail - 1
@@ -2807,7 +2843,7 @@ local function routine_skill_text(row)
   if detail ~= "" then summary = summary .. " " .. detail end
   local headline = guide and summary or (summary .. " " .. call)
   return "---\ndescription: " .. headline .. "\n" .. SKILL_MARK .. "\n---\n\n" ..
-    usage_markdown(usage) .. (structure and ("\n**Why use this routine?** " .. structure .. "\n") or "") .. "\n" .. call .. "\n" .. (guide or "")
+    evidence .. usage_markdown(usage) .. (structure and ("\n**Why use this routine?** " .. structure .. "\n") or "") .. "\n" .. call .. "\n" .. (guide or "")
 end
 local function is_routine_skill(text)
   local fm = type(text) == "string" and frontmatter(text)
@@ -2854,7 +2890,9 @@ magi.register_command{
   end,
 }
 
-pcall(magi.register_context_provider, { name = "automatic-routine-catalog", provide = catalog_provide })
+if magi.store_get("suggest_on_request") == true then
+  pcall(magi.register_context_provider, { name = "automatic-routine-catalog", provide = catalog_provide })
+end
 end
 
 local observe_routine_result
