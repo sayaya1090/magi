@@ -139,6 +139,9 @@ func TestRoutineIndexStatesTheModelCallsARoutineSaves(t *testing.T) {
 	if idx := routineIndex(t, r, "anything"); !strings.Contains(idx, "- "+name+":") || !strings.Contains(idx, "saves 1 model call per run)") {
 		t.Fatalf("two responses, one run: want one saved call listed:\n%s", idx)
 	}
+	if desc := routineSkill(r, name+".routine"); !strings.Contains(desc, "Compared with observed direct use, this saves 1 model call per run.") || !strings.Contains(desc, "saved tool order") {
+		t.Fatal(desc)
+	}
 }
 
 // The same stretch written in one response saved nothing: the model already did it in one step. The
@@ -169,6 +172,9 @@ func TestRoutineValueOfAChangedVersionIsTheIncrementOverTheOriginal(t *testing.T
 	r.put(t, path, []byte(body[:i]+"call_tool(\"read\", {path=\"notes.txt\"})\n"+body[i:]))
 	if idx := routineIndex(t, r, "anything"); !strings.Contains(idx, "saves 2 model calls per run, estimated") {
 		t.Fatalf("changed version: want the increment as an estimate:\n%s", idx)
+	}
+	if desc := routineSkill(r, name+".routine"); !strings.Contains(desc, "Estimated from the workflow, this saves 2 model calls per run.") {
+		t.Fatal(desc)
 	}
 }
 
@@ -371,6 +377,25 @@ func TestSavedRoutinesReachTheModelAsSkills(t *testing.T) {
 	}
 }
 
+func TestRoutineSkillExplainsWhereTheNextInputComesFrom(t *testing.T) {
+	for _, tc := range []struct{ desc, source, want string }{
+		{"Read every file returned by glob", "glob result consumed in order at lengths 3 and 5", "need not enumerate files"},
+		{"Value from a result: grep then read", "result value reused v2 abc", "extracts the saved field"},
+		{"Write and read the same file: write > read", "repeated stretch abc", "Supply the target path once"},
+		{"Parallel readers: read, grep", "repeated stretch abc", "dispatches them in parallel"},
+	} {
+		t.Run(tc.desc, func(t *testing.T) {
+			r := newRoutineRig(t, t.TempDir(), routineFile)
+			def := strings.Replace(string(routineDoc(tc.desc)), "tools: read", "source: "+tc.source+"\ntools: read", 1)
+			r.put(t, filepath.Join(".magi", "routines", "workflow", "routine.md"), []byte(def))
+			r.fire("user_message", "text", "hello")
+			if desc := routineSkill(r, "workflow.routine"); !strings.Contains(desc, tc.want) {
+				t.Fatal(desc)
+			}
+		})
+	}
+}
+
 func TestBashSequenceSkillExplainsTheRequiredCommands(t *testing.T) {
 	r := newRoutineRig(t, t.TempDir(), routineFile)
 	def := strings.Replace(string(routineDoc("Writing sequence: bash (cd && tool-a) > bash (cd && tool-b)")), "tools: read", `status: learned-write
@@ -379,14 +404,14 @@ inputs: {"type":"object","properties":{"step1":{"type":"object"},"step2":{"type"
 	r.put(t, filepath.Join(".magi", "routines", "batch", "routine.md"), []byte(def))
 	r.fire("user_message", "text", "hello")
 	desc := routineSkill(r, "batch.routine")
-	if !strings.Contains(desc, "Batch 2 Bash commands") || !strings.Contains(desc, "known before the first runs") {
+	if !strings.Contains(desc, "Run 2 Bash commands") || !strings.Contains(desc, "known up front") || !strings.Contains(desc, "without waiting between calls") || strings.Contains(desc, "tool-a") {
 		t.Fatal(desc)
 	}
 	body, err := os.ReadFile(filepath.Join(r.s.Workdir, ".magi", "skills", "batch.routine.md"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"cd && tool-a", "cd && tool-b", "current command for step 2", "**Output.**", "**Errors.**", "run_routine with name batch"} {
+	for _, want := range []string{`"step2":{"command":"echo step-2"}`, `"required":["command"]`, "**Output.**", "**Errors.**", `"name":"batch"`} {
 		if !strings.Contains(string(body), want) {
 			t.Errorf("skill missing %q", want)
 		}

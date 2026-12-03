@@ -844,6 +844,14 @@ func (a *App) executeTool(ctx context.Context, s session.Session, agent AgentSpe
 					return a.callInner(ctx, s, agent, depth, actor, tc, guard, turnTask, &innerCalls, innerSlots, "run_routine", plan)
 				})
 			}
+			// A parallel read-only batch can offer a continuation too. Only the
+			// sequential path above may automatically execute a learned consumer.
+			if tc.Name == "glob" && (eligible || dispatch.parallelBatch != "" && ctx.Err() == nil) {
+				if dispatch.parallelBatch != "" {
+					inventory = resultInventory(tc.Name, tc.Args, res)
+				}
+				queueInventorySuggestion(planner, guard, workdir, inventory, turnTask, tc.CallID)
+			}
 		}
 	}
 	// Cap a single tool result so one giant output (e.g. reading a 500KB file) can't blow

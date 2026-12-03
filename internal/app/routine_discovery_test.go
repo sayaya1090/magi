@@ -6,12 +6,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sayaya1090/magi/internal/adapter/platform"
+	"github.com/sayaya1090/magi/internal/core/event"
 	"github.com/sayaya1090/magi/internal/core/session"
 	"github.com/sayaya1090/magi/internal/port"
 )
@@ -469,6 +470,10 @@ func TestFilePipelineFromEmbeddedStatements(t *testing.T) {
 	if routine == "" {
 		t.Fatal("no batch learned")
 	}
+	// A glob provides paths, but this routine still needs a regex and numeric limit.
+	if hint := r.host.InventorySuggestion(r.s.Workdir, `{"items":["first.txt","second file.txt"]}`, "check selected files"); hint != "" {
+		t.Fatalf("offered a routine with unbound arguments: %s", hint)
+	}
 	r.file(t, "first.txt", "hello first\n")
 	r.file(t, "second file.txt", "hello two\n")
 	items := []map[string]string{{"file": "first.txt", "arg1": "hello"}, {"file": "second file.txt", "arg1": "two"}}
@@ -530,5 +535,58 @@ func TestDeletedWritingRoutineNeedsTwoFreshObservations(t *testing.T) {
 	observe()
 	if _, err := os.Stat(files[0]); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestGlobResultOffersOnlyTheRemainingFilePipeline(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires a POSIX shell")
+	}
+	r := newRoutineRig(t, t.TempDir(), routineFile)
+	const prompt = "measure source files"
+	r.fire("user_message", "text", prompt)
+	for i, file := range []string{"a.log", "b.log", "c.log"} {
+		args, _ := json.Marshal(map[string]string{"command": "wc -l " + file + " | head"})
+		r.fire("tool_finished", "tool", "bash", "args", string(args), "ok", "true", "response_id", fmt.Sprint(i), "order_known", "true")
+	}
+	content := json.RawMessage(`["new-a.log","new-b.log"]`)
+	inventory := resultInventory("glob", json.RawMessage(`{"pattern":"*.log"}`), session.ToolResult{Content: content})
+	guard := &runGuard{}
+	offer := func(task string) string {
+		queueInventorySuggestion(r.host, guard, r.s.Workdir, inventory, task, "files")
+		if hint := guard.inventoryHint.Swap(nil); hint != nil {
+			return *hint
+		}
+		return ""
+	}
+	if got := offer("unrelated task"); got != "" {
+		t.Fatal(got)
+	}
+	if got := offer(prompt); !strings.Contains(got, "call run_routine with name write-") || !strings.Contains(got, "wc -l") {
+		t.Fatal(got)
+	}
+	if got := offer(prompt); got != "" {
+		t.Fatal(got)
+	}
+	// Run the real glob and assemble the next provider request with the same turn guard.
+	r.a.cfg.Observer = &reviewPlannerObserver{Host: r.host}
+	r.a.SetPermission("allow")
+	r.file(t, "new-a.log", "a")
+	r.file(t, "new-b.log", "b")
+	ctx := context.Background()
+	tc := turnCtx{s: r.s, agent: AgentSpec{Name: "coder"}, actor: event.Actor{Kind: event.ActorAgent, ID: "coder"}, guard: newRunGuard(nil), runStart: time.Now()}
+	glob := &session.ToolCall{CallID: "find-logs", Name: "glob", Args: json.RawMessage(`{"pattern":"*.log"}`)}
+	dispatch := toolDispatch{call: glob, grouped: true, parallelBatch: "read-batch", parallelSize: 2}
+	r.a.executeTool(context.WithValue(ctx, toolDispatchKey{}, dispatch), r.s, tc.agent, 0, tc.actor, glob, tc.guard, prompt)
+	evs, _ := r.a.store.Read(ctx, r.sid, 0)
+	req, _ := r.a.buildStepRequest(ctx, tc, evs, 1, 0)
+	raw, _ := json.Marshal(req.Messages)
+	if !strings.Contains(string(raw), "[Optional next step]") || !strings.Contains(string(raw), "new-a.log") {
+		t.Fatalf("next request missing result or hint: %.2000s", raw)
+	}
+	req, _ = r.a.buildStepRequest(ctx, tc, evs, 2, 0)
+	raw, _ = json.Marshal(req.Messages)
+	if strings.Contains(string(raw), "[Optional next step]") {
+		t.Fatal("hint leaked to later step")
 	}
 }

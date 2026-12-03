@@ -211,6 +211,26 @@ type inventoryRoutinePlanner interface {
 	InventoryRoutine(workdir, inventory, consumer string) string
 }
 
+type inventorySuggester interface {
+	InventorySuggestion(workdir, inventory, prompt string) string
+}
+
+func queueInventorySuggestion(planner inventoryRoutinePlanner, guard *runGuard, workdir, inventory, prompt, callID string) {
+	hints, ok := planner.(inventorySuggester)
+	if !ok || inventory == "" || prompt == "" || guard.inventoryHintSent.Load() {
+		return
+	}
+	if _, ran := guard.reviewedInventories.Load(inventory); ran {
+		return
+	}
+	hint := hints.InventorySuggestion(workdir, inventory, prompt)
+	if hint == "" || !guard.inventoryHintSent.CompareAndSwap(false, true) {
+		return
+	}
+	hint = fmt.Sprintf("For glob result %q: %s", callID, hint)
+	guard.inventoryHint.Store(&hint)
+}
+
 func appendInventoryResult(content json.RawMessage, planner inventoryRoutinePlanner, guard *runGuard, workdir, inventory string, run func(json.RawMessage) (session.ToolResult, error)) json.RawMessage {
 	plan := planner.InventoryRoutine(workdir, inventory, "")
 	if plan == "" || !json.Valid([]byte(plan)) {

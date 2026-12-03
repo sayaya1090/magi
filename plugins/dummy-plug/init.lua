@@ -1495,6 +1495,34 @@ do
       {inputs=magi.json_encode(schema),tools={"bash"},script=script},"repeated file pipeline "..id,dry,false,false,true)
     if path then magi.store_set("routine_learned_write:"..id,{digest=digest,workspace=magi.workdir()});return true end
   end
+  -- Only the consumer is suggested. The glob already supplied every file slot.
+  pcall(magi.on, "inventory_suggestion", function(ev)
+    local target = magi.json_decode(ev.inventory)
+    if #target.items < 2 or #target.items > 16 then return end
+    for _, path in ipairs(target.items) do
+      if path:sub(1,1) == "-" or path:find("[%c]") then return end
+    end
+    local terms, request_id = request_terms(ev.prompt)
+    local state = stored("routine_file_pipelines:" .. magi.sha256(magi.workdir()))
+    local hint
+    for _, id in ipairs(state.order or {}) do
+      local entry = state[id]
+      if entry and entry.saved and request_overlap(entry, terms, request_id) >= 2 then
+        local name = "write-" .. id
+        local ok, r = pcall(load_routine, name)
+        local receipt = stored("routine_learned_write:" .. id)
+        if ok and r and receipt.workspace == magi.workdir() and receipt.digest == r.file_sha256
+          and not lifecycle_state(stored(lifecycle_key())[name], r)
+          and #r.inputs.required == 1 and #r.inputs.properties.items.items.required == 1 then
+          if hint then return end
+          hint = r.description .. ". If this operation fits the task, call run_routine with name " .. name ..
+            " and args.items containing one {\"file\": path} object for each returned path in order. Use the current glob results directly."
+        end
+      end
+    end
+    return hint
+  end)
+
   function RV.observe_file_operations(ev,trace)
     if not magi.shell_file_operations or magi.platform()=="windows" or (ev.response_id or "")=="" then return end
     local ok,args=pcall(magi.json_decode,ev.args or "")
@@ -2706,30 +2734,64 @@ end
 end
 
 local SKILL_MARK = "source: routine-skill"
+-- Describe the contract of the saved template. Tool names alone cannot tell us
+-- whether a second call needs a fresh argument or a value from the first result.
+local function skill_structure(r)
+  local source, desc = r.source or "", r.description or ""
+  if source:match("^glob result consumed in order ") then
+    return "Supply one glob. The routine reads each returned path, so you need not enumerate files or choose the loop count."
+  elseif source:match("^result value reused v2 ") then
+    return "The routine extracts the saved field from the first result and supplies it to the next tool in the same call."
+  elseif source:match("^repeated file pipeline ") then
+    return "Supply the file list once. The routine applies the saved pipeline to each item and labels each result."
+  elseif source:match("^repeated shell graph ") or source:match("^repeated variable%-width pipeline ") then
+    return "Supply the current operands. The template assembles the shell stages and their connections."
+  elseif source:match("^repeated stretch ") then
+    if desc:match("^Write and read the same file:") then
+      return "Supply the target path once. The read reuses the write path and returns the file contents."
+    elseif desc:match("^Parallel readers:") then
+      return "Supply independent read requests together. The routine dispatches them in parallel and returns their results in step order."
+    elseif desc:match("^Writing sequence:") or desc:match("^Read%-only sequence:") then
+      return "Supply each step's arguments up front. One call runs the saved tool order and collects the results."
+    end
+  end
+end
+
 local function routine_skill_text(row)
   local r = row.r
   local usage = routine_usage(r.description or "", r.inputs, r.source)
-  local shapes, groups = {}, {}
+  local benefit = ""
+  if row.sv and row.sv.saved > 0 then
+    local basis = row.sv.basis == "observed" and "Compared with observed direct use" or "Estimated from the workflow"
+    benefit = basis .. ", this saves " .. row.sv.saved .. " model call" .. (row.sv.saved == 1 and "" or "s") .. " per run."
+  end
+  local structure = skill_structure(r)
+  local shapes = {}
   if r.status == "learned-write" and (r.description or ""):match("^Writing sequence: bash ") then
     for shape in r.description:gmatch("bash %(([^()]*)%)") do
-      local names, seen = {}, {}
-      for command in shape:gmatch("[%w_./%-]+") do
-        if not seen[command] then names[#names + 1], seen[command] = command, true end
-      end
       shapes[#shapes + 1] = shape
-      groups[#groups + 1] = table.concat(names, "/")
     end
   end
   if #shapes > 0 and r.description == "Writing sequence: bash (" .. table.concat(shapes, ") > bash (") .. ")" then
-    usage.when = "Batch " .. #shapes .. " Bash commands in order (" .. table.concat(groups, " then ") ..
-      ") when every command is known before the first runs."
-    usage.example = {}
-    for i, shape in ipairs(shapes) do
-      usage.example["step" .. i] = {command = "<current command for step " .. i .. ">"}
-      usage.parameters["step" .. i] = "Bash arguments with a required command string. Observed command order: " .. shape
+    local count = #shapes
+    local summary = "Run " .. count .. " Bash commands in order with one run_routine call when every command is known up front."
+    summary = summary .. " " .. (benefit ~= "" and benefit or "Get all step results without waiting between calls.")
+    local args = {}
+    local schema = magi.json_decode(magi.json_encode(r.inputs))
+    for i = 1, count do
+      local key = "step" .. i
+      args[key] = {command = "echo step-" .. i}
+      schema.properties[key] = {type = "object", required = {"command"}, properties = {command = {type = "string"}}}
     end
-    usage.output = "Each step prints its Bash result in order, followed by the completed step count."
-    usage.errors = usage.errors .. " A tool error stops the sequence at that step. Use separate calls when a later command depends on earlier output."
+    return "---\ndescription: " .. summary .. "\n" .. SKILL_MARK .. "\n---\n\n" ..
+      "Supply the current task's commands in `step1` through `step" .. count .. "`. The routine fixes their order and returns labelled results for each command. " ..
+      "Use separate calls if you need to inspect an earlier result before choosing the next command.\n\n" ..
+      "**Example.** Call `run_routine` with these arguments to print one label per step.\n\n```json\n" ..
+      magi.json_encode({name = row.name, args = args}) .. "\n```\n\n" ..
+      "**Output.** Each Bash result is printed in order, followed by `done: " .. count .. "`.\n\n" ..
+      "**Errors.** Each command uses the current Bash permission policy. A tool error stops the sequence at that step. " ..
+      "Earlier commands may already have taken effect.\n\n**Argument schema for `args`**\n\n```json\n" ..
+      magi.json_encode(schema) .. "\n```\n"
   end
   local call = "run_routine " .. magi.json_encode({name = row.name})
   local guide
@@ -2738,10 +2800,14 @@ local function routine_skill_text(row)
     guide = "\n**Argument schema for `args`**\n\n```json\n" .. magi.json_encode(r.inputs) .. "\n```\n"
   end
   local summary = usage.when:gsub("%s+", " ")
-  if #summary > 240 then summary = summary:sub(1, 237):gsub("[\192-\255][\128-\191]*$", "") .. "..." end
+  -- Keep the task visible even for long generated command descriptions.
+  local detail = table.concat({structure or "", benefit}, " "):match("^%s*(.-)%s*$")
+  local limit = 240 - #detail - 1
+  if #summary > limit then summary = summary:sub(1, limit - 3):gsub("[\192-\255][\128-\191]*$", "") .. "..." end
+  if detail ~= "" then summary = summary .. " " .. detail end
   local headline = guide and summary or (summary .. " " .. call)
   return "---\ndescription: " .. headline .. "\n" .. SKILL_MARK .. "\n---\n\n" ..
-    usage_markdown(usage) .. "\n" .. call .. "\n" .. (guide or "")
+    usage_markdown(usage) .. (structure and ("\n**Why use this routine?** " .. structure .. "\n") or "") .. "\n" .. call .. "\n" .. (guide or "")
 end
 local function is_routine_skill(text)
   local fm = type(text) == "string" and frontmatter(text)

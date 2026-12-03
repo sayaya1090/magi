@@ -725,26 +725,34 @@ func (h *Host) unregister(p *plugin) {
 // InventoryRoutine asks the dummy plug for a receipt-backed invocation. Release the
 // Lua lock before executing the routine, which re-enters the same plugin.
 func (h *Host) InventoryRoutine(workdir, inventory, consumer string) string {
+	return h.inventoryHook(workdir, "inventory_routine", inventory, "consumer", consumer)
+}
+
+func (h *Host) InventorySuggestion(workdir, inventory, prompt string) string {
+	return h.inventoryHook(workdir, "inventory_suggestion", inventory, "prompt", prompt)
+}
+
+func (h *Host) inventoryHook(workdir, hook, inventory, field, value string) string {
 	for _, p := range h.snapshot() {
 		if p.name != "dummy-plug" {
 			continue
 		}
 		p.mu.Lock()
 		defer p.mu.Unlock()
-		if p.L == nil || p.env.Workdir != workdir || len(p.hooks["inventory_routine"]) != 1 {
+		if p.L == nil || p.env.Workdir != workdir || len(p.hooks[hook]) != 1 {
 			return ""
 		}
 		L := p.L
 		payload := L.NewTable()
-		L.SetField(payload, "consumer", lua.LString(consumer))
+		L.SetField(payload, field, lua.LString(value))
 		L.SetField(payload, "inventory", lua.LString(inventory))
-		if err := L.CallByParam(lua.P{Fn: p.hooks["inventory_routine"][0], NRet: 1, Protect: true}, payload); err != nil {
+		if err := L.CallByParam(lua.P{Fn: p.hooks[hook][0], NRet: 1, Protect: true}, payload); err != nil {
 			h.logf(fmt.Sprintf("[dummy-plug] inventory routine: %v", err))
 			return ""
 		}
-		value, _ := L.Get(-1).(lua.LString)
+		answer, _ := L.Get(-1).(lua.LString)
 		L.Pop(1)
-		return string(value)
+		return string(answer)
 	}
 	return ""
 }
