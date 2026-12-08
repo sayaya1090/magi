@@ -1,0 +1,244 @@
+{
+  "ContentTypeNotSupportedError": {
+    "error": {
+      "code": -32005,
+      "data": [
+        {
+          "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+          "domain": "a2a-protocol.org",
+          "reason": "CONTENT_TYPE_NOT_SUPPORTED"
+        }
+      ],
+      "message": "message.parts[0] is not text — a companion is handed words"
+    },
+    "id": 7,
+    "jsonrpc": "2.0"
+  },
+  "ExtendedAgentCardNotConfiguredError": {
+    "error": {
+      "code": -32007,
+      "data": [
+        {
+          "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+          "domain": "a2a-protocol.org",
+          "reason": "EXTENDED_AGENT_CARD_NOT_CONFIGURED"
+        }
+      ],
+      "message": "this companion has no extended agent card"
+    },
+    "id": 7,
+    "jsonrpc": "2.0"
+  },
+  "ExtensionSupportRequiredError": {
+    "error": {
+      "code": -32008,
+      "data": [
+        {
+          "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+          "domain": "a2a-protocol.org",
+          "metadata": {
+            "extension": "https://github.com/sayaya1090/magi/a2a/ext/looking/v1"
+          },
+          "reason": "EXTENSION_SUPPORT_REQUIRED"
+        }
+      ],
+      "message": "this companion needs to know whether it is being asked a question or handed work — activate https://github.com/sayaya1090/magi/a2a/ext/looking/v1 in A2A-Extensions"
+    },
+    "id": 7,
+    "jsonrpc": "2.0"
+  },
+  "InternalError": {
+    "error": {
+      "code": -32603,
+      "message": "Internal error"
+    },
+    "id": 7,
+    "jsonrpc": "2.0"
+  },
+  "InvalidAgentResponseError": {
+    "error": {
+      "code": -32006,
+      "data": [
+        {
+          "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+          "domain": "a2a-protocol.org",
+          "reason": "INVALID_AGENT_RESPONSE"
+        }
+      ],
+      "message": "the companion answered with something that is not a task"
+    },
+    "id": 7,
+    "jsonrpc": "2.0"
+  },
+  "InvalidParamsError": {
+    "error": {
+      "code": -32602,
+      "message": "message.messageId is required"
+    },
+    "id": 7,
+    "jsonrpc": "2.0"
+  },
+  "InvalidRequestError": {
+    "error": {
+      "code": -32600,
+      "message": "Request payload validation error"
+    },
+    "id": 7,
+    "jsonrpc": "2.0"
+  },
+  "JSONParseError": {
+    "error": {
+      "code": -32700,
+      "message": "Invalid JSON payload"
+    },
+    "id": 7,
+    "jsonrpc": "2.0"
+  },
+  "MagiCompanionRefused": {
+    "error": {
+      "code": -32004,
+      "data": [
+        {
+          "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+          "domain": "magi",
+          "reason": "MAGI_COMPANION_REFUSED"
+        }
+      ],
+      "message": "this companion already has 4 pieces of work waiting and does one at a time. Ask somebody else — a queue this long is not an answer coming later, it is an answer that would come too late to be one"
+    },
+    "id": 7,
+    "jsonrpc": "2.0"
+  },
+  "MagiRestartRequired": {
+    "error": {
+      "code": -32603,
+      "data": [
+        {
+          "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+          "domain": "magi",
+          "metadata": {
+            "companion": "ppt"
+          },
+          "reason": "MAGI_RESTART_REQUIRED"
+        }
+      ],
+      "message": "companion \"ppt\" is running a magi older than this machine's door and cannot take A2A work until it is restarted — restart it"
+    },
+    "id": 7,
+    "jsonrpc": "2.0"
+  },
+  "MagiUpgradeRequired": {
+    "error": {
+      "code": -32601,
+      "data": [
+        {
+          "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+          "domain": "magi",
+          "metadata": {
+            "method": "hand"
+          },
+          "reason": "MAGI_UPGRADE_REQUIRED"
+        }
+      ],
+      "message": "\"hand\" is how magi handed work over before A2A; this machine takes A2A 1.0 only — upgrade magi on the machine that sent it"
+    },
+    "id": 7,
+    "jsonrpc": "2.0"
+  },
+  "MethodNotFoundError": {
+    "error": {
+      "code": -32601,
+      "message": "Method not found"
+    },
+    "id": 7,
+    "jsonrpc": "2.0"
+  },
+  "PushNotificationNotSupportedError": {
+    "error": {
+      "code": -32003,
+      "data": [
+        {
+          "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+          "domain": "a2a-protocol.org",
+          "reason": "PUSH_NOTIFICATION_NOT_SUPPORTED"
+        }
+      ],
+      "message": "this companion does not send push notifications — subscribe or poll"
+    },
+    "id": 7,
+    "jsonrpc": "2.0"
+  },
+  "TaskNotCancelableError": {
+    "error": {
+      "code": -32002,
+      "data": [
+        {
+          "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+          "domain": "a2a-protocol.org",
+          "metadata": {
+            "state": "TASK_STATE_COMPLETED"
+          },
+          "reason": "TASK_NOT_CANCELABLE"
+        }
+      ],
+      "message": "this work has already ended"
+    },
+    "id": 7,
+    "jsonrpc": "2.0"
+  },
+  "TaskNotFoundError": {
+    "error": {
+      "code": -32001,
+      "data": [
+        {
+          "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+          "domain": "a2a-protocol.org",
+          "metadata": {
+            "taskId": "r-404"
+          },
+          "reason": "TASK_NOT_FOUND"
+        }
+      ],
+      "message": "no handover here with that receipt — it was never made here, or this companion has restarted since, or it has expired"
+    },
+    "id": 7,
+    "jsonrpc": "2.0"
+  },
+  "UnsupportedOperationError": {
+    "error": {
+      "code": -32004,
+      "data": [
+        {
+          "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+          "domain": "a2a-protocol.org",
+          "metadata": {
+            "state": "TASK_STATE_COMPLETED"
+          },
+          "reason": "UNSUPPORTED_OPERATION"
+        }
+      ],
+      "message": "this work has already ended, so there is nothing to subscribe to — GetTask says how it ended"
+    },
+    "id": 7,
+    "jsonrpc": "2.0"
+  },
+  "VersionNotSupportedError": {
+    "error": {
+      "code": -32009,
+      "data": [
+        {
+          "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+          "domain": "a2a-protocol.org",
+          "metadata": {
+            "requested": "",
+            "supported": "1.0"
+          },
+          "reason": "VERSION_NOT_SUPPORTED"
+        }
+      ],
+      "message": "this companion speaks A2A 1.0 only; the request's A2A-Version was none (which A2A reads as 0.3)"
+    },
+    "id": 7,
+    "jsonrpc": "2.0"
+  }
+}

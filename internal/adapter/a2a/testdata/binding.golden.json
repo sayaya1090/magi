@@ -1,0 +1,124 @@
+{
+  "errorInfoType": "type.googleapis.com/google.rpc.ErrorInfo",
+  "errors": [
+    {
+      "code": -32700,
+      "name": "JSONParseError"
+    },
+    {
+      "code": -32600,
+      "name": "InvalidRequestError"
+    },
+    {
+      "code": -32601,
+      "name": "MethodNotFoundError"
+    },
+    {
+      "code": -32602,
+      "name": "InvalidParamsError"
+    },
+    {
+      "code": -32603,
+      "name": "InternalError"
+    },
+    {
+      "code": -32001,
+      "domain": "a2a-protocol.org",
+      "name": "TaskNotFoundError",
+      "reason": "TASK_NOT_FOUND"
+    },
+    {
+      "code": -32002,
+      "domain": "a2a-protocol.org",
+      "name": "TaskNotCancelableError",
+      "reason": "TASK_NOT_CANCELABLE"
+    },
+    {
+      "code": -32003,
+      "domain": "a2a-protocol.org",
+      "name": "PushNotificationNotSupportedError",
+      "reason": "PUSH_NOTIFICATION_NOT_SUPPORTED"
+    },
+    {
+      "code": -32004,
+      "domain": "a2a-protocol.org",
+      "name": "UnsupportedOperationError",
+      "reason": "UNSUPPORTED_OPERATION"
+    },
+    {
+      "code": -32005,
+      "domain": "a2a-protocol.org",
+      "name": "ContentTypeNotSupportedError",
+      "reason": "CONTENT_TYPE_NOT_SUPPORTED"
+    },
+    {
+      "code": -32006,
+      "domain": "a2a-protocol.org",
+      "name": "InvalidAgentResponseError",
+      "reason": "INVALID_AGENT_RESPONSE"
+    },
+    {
+      "code": -32007,
+      "domain": "a2a-protocol.org",
+      "name": "ExtendedAgentCardNotConfiguredError",
+      "reason": "EXTENDED_AGENT_CARD_NOT_CONFIGURED"
+    },
+    {
+      "code": -32008,
+      "domain": "a2a-protocol.org",
+      "name": "ExtensionSupportRequiredError",
+      "reason": "EXTENSION_SUPPORT_REQUIRED"
+    },
+    {
+      "code": -32009,
+      "domain": "a2a-protocol.org",
+      "name": "VersionNotSupportedError",
+      "reason": "VERSION_NOT_SUPPORTED"
+    },
+    {
+      "code": -32004,
+      "domain": "magi",
+      "name": "MagiCompanionRefused",
+      "reason": "MAGI_COMPANION_REFUSED"
+    },
+    {
+      "code": -32601,
+      "domain": "magi",
+      "name": "MagiUpgradeRequired",
+      "reason": "MAGI_UPGRADE_REQUIRED"
+    },
+    {
+      "code": -32603,
+      "domain": "magi",
+      "name": "MagiRestartRequired",
+      "reason": "MAGI_RESTART_REQUIRED"
+    }
+  ],
+  "extensions": {
+    "capability": {
+      "method": "magi/capabilityCall",
+      "uri": "https://github.com/sayaya1090/magi/a2a/ext/capability/v1"
+    },
+    "looking": {
+      "required": true,
+      "uri": "https://github.com/sayaya1090/magi/a2a/ext/looking/v1"
+    }
+  },
+  "headers": [
+    "A2A-Version",
+    "A2A-Extensions"
+  ],
+  "labelKey": "magiLabel",
+  "methods": [
+    "SendMessage",
+    "SendStreamingMessage",
+    "GetTask",
+    "ListTasks",
+    "CancelTask",
+    "SubscribeToTask",
+    "GetExtendedAgentCard"
+  ],
+  "protocolBinding": "JSONRPC",
+  "protocolVersion": "1.0",
+  "streamContentType": "text/event-stream"
+}

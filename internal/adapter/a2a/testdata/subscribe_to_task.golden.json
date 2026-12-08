@@ -1,0 +1,102 @@
+{
+  "events": [
+    {
+      "id": 4,
+      "jsonrpc": "2.0",
+      "result": {
+        "task": {
+          "contextId": "ctx-1",
+          "id": "r-1",
+          "status": {
+            "state": "TASK_STATE_WORKING",
+            "timestamp": "2026-12-08T09:00:00.000Z"
+          }
+        }
+      }
+    },
+    {
+      "id": 4,
+      "jsonrpc": "2.0",
+      "result": {
+        "statusUpdate": {
+          "contextId": "ctx-1",
+          "status": {
+            "message": {
+              "contextId": "ctx-1",
+              "messageId": "r-1-3ef6d58cdf02",
+              "parts": [
+                {
+                  "text": "waiting for a person to approve a command"
+                }
+              ],
+              "role": "ROLE_AGENT",
+              "taskId": "r-1"
+            },
+            "state": "TASK_STATE_WORKING",
+            "timestamp": "2026-12-08T09:00:00.000Z"
+          },
+          "taskId": "r-1"
+        }
+      }
+    },
+    {
+      "id": 4,
+      "jsonrpc": "2.0",
+      "result": {
+        "statusUpdate": {
+          "contextId": "ctx-1",
+          "status": {
+            "state": "TASK_STATE_WORKING",
+            "timestamp": "2026-12-08T09:00:00.000Z"
+          },
+          "taskId": "r-1"
+        }
+      }
+    },
+    {
+      "id": 4,
+      "jsonrpc": "2.0",
+      "result": {
+        "artifactUpdate": {
+          "artifact": {
+            "artifactId": "r-1-answer",
+            "name": "answer",
+            "parts": [
+              {
+                "text": "the build is green"
+              }
+            ]
+          },
+          "contextId": "ctx-1",
+          "lastChunk": true,
+          "taskId": "r-1"
+        }
+      }
+    },
+    {
+      "id": 4,
+      "jsonrpc": "2.0",
+      "result": {
+        "statusUpdate": {
+          "contextId": "ctx-1",
+          "status": {
+            "state": "TASK_STATE_COMPLETED",
+            "timestamp": "2026-12-08T09:00:00.000Z"
+          },
+          "taskId": "r-1"
+        }
+      }
+    }
+  ],
+  "headers": {
+    "A2A-Version": "1.0"
+  },
+  "request": {
+    "id": 4,
+    "jsonrpc": "2.0",
+    "method": "SubscribeToTask",
+    "params": {
+      "id": "r-1"
+    }
+  }
+}

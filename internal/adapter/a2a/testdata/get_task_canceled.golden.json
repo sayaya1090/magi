@@ -1,0 +1,25 @@
+{
+  "headers": {
+    "A2A-Version": "1.0"
+  },
+  "request": {
+    "id": 3,
+    "jsonrpc": "2.0",
+    "method": "GetTask",
+    "params": {
+      "id": "r-1"
+    }
+  },
+  "response": {
+    "id": 3,
+    "jsonrpc": "2.0",
+    "result": {
+      "contextId": "ctx-1",
+      "id": "r-1",
+      "status": {
+        "state": "TASK_STATE_CANCELED",
+        "timestamp": "2026-12-08T09:00:00.000Z"
+      }
+    }
+  }
+}

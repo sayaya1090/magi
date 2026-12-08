@@ -1,0 +1,36 @@
+{
+  "headers": {
+    "A2A-Version": "1.0"
+  },
+  "request": {
+    "id": 3,
+    "jsonrpc": "2.0",
+    "method": "GetTask",
+    "params": {
+      "id": "r-1"
+    }
+  },
+  "response": {
+    "id": 3,
+    "jsonrpc": "2.0",
+    "result": {
+      "contextId": "ctx-1",
+      "id": "r-1",
+      "status": {
+        "message": {
+          "contextId": "ctx-1",
+          "messageId": "r-1-55b5bbf89097",
+          "parts": [
+            {
+              "text": "this companion was stopped before it finished"
+            }
+          ],
+          "role": "ROLE_AGENT",
+          "taskId": "r-1"
+        },
+        "state": "TASK_STATE_FAILED",
+        "timestamp": "2026-12-08T09:00:00.000Z"
+      }
+    }
+  }
+}

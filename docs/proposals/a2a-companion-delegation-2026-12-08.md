@@ -2,7 +2,8 @@
 
 [↑ 아키텍처](../ARCHITECTURE.ko.md) · [머신 사이의 경계](fleet-boundary-2026-08-12.md)
 
-> **상태: 설계 제안, 아무것도 구현하지 않음.** 대상 명세는 A2A(Agent2Agent) Protocol **v1.0.0**
+> **상태: 설계 제안. 0단계 게이트 확인과 1단계(변환 계층·A2A 골든)까지 구현(CASE-81, 결과는 §5.3). 2–5단계는 미구현.**
+> 대상 명세는 A2A(Agent2Agent) Protocol **v1.0.0**
 > (<https://a2a-protocol.org/latest/specification/>, 2026-12-08 열람)이다.
 >
 > **채택안: (다) 전면 교체** (사용자 결정, CASE-75). `hand`·`hand-state`·`watch`를 걷어내고
@@ -173,7 +174,7 @@ ssh 문 쪽 승인은 `authorized_keys`의 `command="magi --fleet-door",restrict
 | A2A 연산 (§5.3 JSON-RPC 이름) | 현행 대응 | (다)에서의 확정 동작 |
 |---|---|---|
 | `SendMessage` | `hand` | `returnImmediately: true`면 `hand`처럼 즉시 SUBMITTED 태스크를 돌려준다. 기본(거짓)이면 종료·중단 상태까지 기다린다(§3.2.2 MUST) — 문 안에서 `Watch`를 끝까지 따라가 마지막 Task를 돌려준다. 거절은 D5 |
-| `SendStreamingMessage` | `hand` 직후 `watch` (두 호출) | 문 안에서 한 호출로 합친다. 스트림 첫 이벤트는 Task 스냅숏(§3.1.2). JSON-RPC 바인딩의 스트림 전송이 SSE라는 것은 사용자 결정에 따른 전제이고 해당 명세 절은 **(미검증)** |
+| `SendStreamingMessage` | `hand` 직후 `watch` (두 호출) | 문 안에서 한 호출로 합친다. 스트림 첫 이벤트는 Task 스냅숏(§3.1.2). JSON-RPC 바인딩의 스트림 전송은 SSE(`text/event-stream`, `data:` 한 줄이 JSON-RPC 응답 하나이고 `result`가 StreamResponse)다 — §9.1, §9.4.2에서 확인(CASE-81) |
 | `GetTask` | `hand-state` | `Handover` → `Task` 변환(§3.2). 모르는 영수증·다른 호출자의 영수증 → `TaskNotFoundError`(-32001) |
 | `SubscribeToTask` | `watch` | 첫 이벤트로 스냅숏을 보장(§1.6의 영 상태 보정). 종료된 태스크는 구독 전에 `UnsupportedOperationError` |
 | `CancelTask` | **없음** | D8: 큐 대기분만 취소. 진행 중은 `TaskNotCancelableError` |
@@ -183,7 +184,7 @@ ssh 문 쪽 승인은 `authorized_keys`의 `command="magi --fleet-door",restrict
 
 `Taker.Handed` 주석이 "이 영수증을 모름"과 "이 메서드를 모름"을 구분하는데, JSON-RPC에서도
 `TaskNotFoundError`(-32001)와 `MethodNotFound`(-32601)로 그대로 갈린다. 구버전 상대가 보내는 `hand` 같은 이름은
--32601이 아니라 D4의 안내 오류로 답한다.
+같은 -32601에 `ErrorInfo.reason` `MAGI_UPGRADE_REQUIRED`를 실은 D4 안내 오류로 답한다(§5.3 (c)). 그 밖의 모르는 메서드는 `data` 없는 -32601이다.
 
 ### 3.2 데이터 대응: `Handover` ↔ `Task`
 
@@ -225,7 +226,8 @@ Agent Card의 `supportedInterfaces`에는 JSON-RPC 바인딩 하나와 엔드포
 
 | 항목 | 값 |
 |---|---|
-| `protocolBinding` | A2A 명세가 JSON-RPC에 정한 식별 값 — 정확한 문자열은 **(미검증)**, 구현 단계에서 명세 §5.8에서 옮겨 적는다 |
+| `protocolBinding` | `JSONRPC` (§4.4.6: 핵심 바인딩 식별 값은 `JSONRPC`·`GRPC`·`HTTP+JSON`). §5.8의 URI 식별은 사용자 정의 바인딩용이라 해당하지 않는다(CASE-81 확인) |
+| `protocolVersion` | `1.0` (§3.6: Major.Minor만, 패치 번호는 쓰지 않는다) |
 | `url` (원격) | `https://<host>:<port>/a2a/<컴패니언>` **(제안 이름: 경로 `/a2a`)** |
 | `url` (로컬) | `https://127.0.0.1:<port>/a2a/<컴패니언>` (D1) |
 | 컴패니언 식별 | 현행 `/fleet` 요청 본문의 `socket` 필드(`fleetnet.go:132-135`) 대신 URL 경로. 문은 지금처럼 `publishedHere`(`fleetnet.go:152`)로 발행 여부를 확인하고, 발행되지 않은 이름은 이름 목록을 새지 않게 같은 문장으로 거절한다(`:153-157`) |
@@ -278,12 +280,12 @@ Agent Card의 `supportedInterfaces`에는 JSON-RPC 바인딩 하나와 엔드포
 | # | 결정 사항 | 확정 | 근거와 남은 위험 |
 |---|---|---|---|
 | D1 | **포트** | 바인딩은 `--fleet-listen` 리스너 하나. **로컬 루프백 리스너는 항상 켠다**: 주소 기본값 `127.0.0.1:0`(OS가 고른 포트), 실제 주소는 설정 디렉터리의 파일 **(제안 이름: `fleet-listen.addr`)** 과 발행 레코드 `daemon.Info`의 새 필드 **(제안 이름: `a2a`)** 로 알린다. 비루프백 주소는 지금처럼 `--fleet-listen <addr>`/`MAGI_FLEET_LISTEN`으로만 연다. 계정·머신당 리스너 하나 | 현행 `--fleet-listen`은 별도 실행 모드라(`run_dispatch.go:42`) 누군가 띄워야 한다. 첫 데몬이 없으면 띄우는 방식과 서비스로 상주시키는 방식 중 무엇으로 "항상"을 보장할지는 구현 단계 결정 **(미검증: 여러 데몬이 동시에 기동할 때의 경합)**. 공개 well-known 카드는 제공하지 않는다 |
-| D2 | **인증** | 로컬·원격 모두 mTLS + 지문 고정(현행 `VerifyAdmitted`, `admitted.go:142`). 로컬 호출자는 **이 머신의 신원 인증서**를 제시하고, 문은 자기 지문을 승인된 것으로 본다 **(제안)**. Agent Card `securitySchemes`에는 `mtlsSecurityScheme`(§4.5.6)만 싣는다. §13.1 호출자 범위 단위는 **상대 지문**: `SendMessage` 때 태스크에 호출자 지문을 묶고, 다른 지문의 `GetTask`·`SubscribeToTask`·`CancelTask`는 `TaskNotFoundError`, `ListTasks`는 자기 지문 것만 | 현행 영수증에는 요청자 결속이 없으므로(§1.6) 새로 생기는 보호다. 한계: 한 머신의 모든 로컬 호출자(Go 툴, 편집기)가 같은 지문을 쓰므로 로컬 안에서는 서로의 태스크가 보인다 — 현행(영수증만 알면 누구나)보다 좁지만 프로세스 단위는 아니다. JVM·Node.js의 TLS 1.3 클라이언트가 ed25519 인증서를 제시할 수 있는지 **(미검증)** — 안 되면 편집기 클라이언트 인증 방식을 다시 정해야 한다(§5 0단계의 게이트) |
-| D3 | **버전 협상** | A2A 쪽은 `A2A-Version` HTTP 헤더(§3.6). `1.0`만 받는다. 헤더가 비어 있으면 명세상 0.3으로 해석해야 하므로(§3.6.2) `VersionNotSupportedError`로 거절한다. magi 쪽 `ProtoVersion`(`protocol.go:1157`)은 **2로 올린다** — 이 값은 유닉스 소켓 UI 프로토콜의 `about` 핸드셰이크에 실리므로, 위임 메서드가 사라졌다는 사실을 UI 클라이언트가 알 수 있다. `caps`에서 위임 관련 이름은 빼고 A2A 엔드포인트 존재는 caps가 아니라 발행 레코드(D1)로 알린다 | `caps`에 지금 어떤 이름들이 있는지와 위임 관련 이름이 있는지는 **(미검증)** — `capsOf`(`doors.go:1031`) 본문을 대조하지 않았다 |
+| D2 | **인증** | 로컬·원격 모두 mTLS + 지문 고정(현행 `VerifyAdmitted`, `admitted.go:142`). 로컬 호출자는 **이 머신의 신원 인증서**를 제시하고, 문은 자기 지문을 승인된 것으로 본다 **(제안)**. Agent Card `securitySchemes`에는 `mtlsSecurityScheme`(§4.5.6)만 싣는다. §13.1 호출자 범위 단위는 **상대 지문**: `SendMessage` 때 태스크에 호출자 지문을 묶고, 다른 지문의 `GetTask`·`SubscribeToTask`·`CancelTask`는 `TaskNotFoundError`, `ListTasks`는 자기 지문 것만 | 현행 영수증에는 요청자 결속이 없으므로(§1.6) 새로 생기는 보호다. 한계: 한 머신의 모든 로컬 호출자(Go 툴, 편집기)가 같은 지문을 쓰므로 로컬 안에서는 서로의 태스크가 보인다 — 현행(영수증만 알면 누구나)보다 좁지만 프로세스 단위는 아니다. JVM·Node.js의 TLS 1.3 ed25519 클라이언트 인증서는 **시제품으로 확인했다**(§5.3 (a)): JBR·JDK 17/21/25·시스템 Node.js는 그대로 된다. **VS Code 내장 Electron(BoringSSL)은 기본 ClientHello에 ed25519 서명 알고리즘을 싣지 않아 인증서와 무관하게 핸드셰이크가 실패**하므로, VS Code 클라이언트는 TLS 옵션 `sigalgs`에 `ed25519`(소문자)를 반드시 명시한다 — 3단계 구현 제약 |
+| D3 | **버전 협상** | A2A 쪽은 `A2A-Version` HTTP 헤더(§3.6). 명세는 같은 값을 요청 파라미터로 주는 것도 허용하므로(§3.6.1 MAY) 둘 다 읽는다. `1.0`만 받는다. 헤더가 비어 있으면 명세상 0.3으로 해석해야 하므로(§3.6.2) `VersionNotSupportedError`(-32009)로 거절한다. magi 쪽 `ProtoVersion`(`protocol.go:1157`)은 **2로 올린다** — 이 값은 유닉스 소켓 UI 프로토콜의 `about` 핸드셰이크에 실리므로, 위임 메서드가 사라졌다는 사실을 UI 클라이언트가 알 수 있다. `caps`에서 위임 관련 이름은 빼고 A2A 엔드포인트 존재는 caps가 아니라 발행 레코드(D1)로 알린다 | `caps`에 지금 어떤 이름들이 있는지와 위임 관련 이름이 있는지는 **(미검증)** — `capsOf`(`doors.go:1031`) 본문을 대조하지 않았다 |
 | D4 | **혼합 버전** | 상호운용하지 않는다. **모든 단절 지점에서 "상대가 구버전/신버전이니 magi를 올려라"를 상대가 읽을 수 있는 형식으로 말한다.** 구 클라이언트에게는 구 형식(`Response{Err: …}`)으로, 신 클라이언트에게는 JSON-RPC 오류로. 경우별 동작은 §5.2 표 | 구 형식으로 안내하려면 신 바이너리가 `/fleet` 경로와 `--fleet-door` 모드를 **거절 전용 묘비**로 남겨야 한다(§5 4단계). 묘비 제거 시점은 범위 밖 |
-| D5 | **거절 표현** | `Hand` 거절은 **JSON-RPC 오류**로 낸다. `REJECTED` 태스크로 만들지 않는다. 오류의 `data`에 A2A `ErrorInfo`를 싣고 **(미검증: JSON-RPC 바인딩에서 `ErrorInfo`를 싣는 자리는 명세 절을 대조하지 않았다)** `reason`은 **(제안 이름)** `MAGI_COMPANION_REFUSED`, 메시지는 현행 거절 문장 그대로 | 거절은 영수증이 발급되기 전에 일어난다(`doors.go:739`에서 `Hand`가 오류를 돌려주면 id가 없다). 태스크 id 없이 `REJECTED` 태스크를 만들면 조회할 수 없는 태스크가 생긴다. 현행 주석의 "거절도 답이며 문장을 담는 곳은 하나"(`protocol.go:1185-1186`)와도 맞는다. 정확한 A2A 오류 코드 값 선택은 **(미검증)** |
-| D6 | **`looking` 확장** | `required: true`. 확장을 선언하지 않은 클라이언트의 요청은 `ExtensionSupportRequiredError`로 거절 **(미검증: 오류 이름은 §3.3.4 목록에서 구현 시 재대조)** | `required: false`면 확장을 모르는 외부 클라이언트의 "질문"이 **일로** 실행된다(§4.6.3). 쓰기 턴이 질문으로 위장되는 것보다, 외부 SDK가 헤더 하나를 더 보내야 하는 쪽이 싸다. magi끼리는 모두 신버전이므로(D4) 상호운용 비용이 없다 |
-| D7 | **발행 연산** | `capabilities`·`capability`는 Agent Card `skills`로 옮긴다(설명은 카드에). `capability-call`은 A2A 확장 **(제안 이름: `https://github.com/sayaya1090/magi/a2a/ext/capability/v1`)** 아래의 JSON-RPC 메서드 **(제안 이름: `magi/capabilityCall`)** 로 둔다 | 단일 바인딩 원칙상 구 메서드로 남길 수 없다. A2A 확장이 새 RPC 메서드를 정의해도 되는지는 §4.6에서 **(미검증)** — 허용되지 않으면 `capability-call`을 `SendMessage`의 `DataPart`로 실어 보내는 안으로 바꾼다. |
+| D5 | **거절 표현** | `Hand` 거절은 **JSON-RPC 오류**로 낸다. `REJECTED` 태스크로 만들지 않는다. 오류의 `data`(§9.5: `@type`을 가진 객체의 배열)에 `type.googleapis.com/google.rpc.ErrorInfo`를 싣는다. `domain`은 `magi`, `reason`은 **(제안 이름)** `MAGI_COMPANION_REFUSED`, 메시지는 현행 거절 문장 그대로. **코드는 -32004**(`UnsupportedOperationError`와 같은 코드, CASE-81 사용자 결정, §5.3 (c)) | 거절은 영수증이 발급되기 전에 일어난다(`doors.go:739`에서 `Hand`가 오류를 돌려주면 id가 없다). 태스크 id 없이 `REJECTED` 태스크를 만들면 조회할 수 없는 태스크가 생긴다. 현행 주석의 "거절도 답이며 문장을 담는 곳은 하나"(`protocol.go:1185-1186`)와도 맞는다. A2A 오류 9종(§5.4) 중 거절과 정확히 같은 것은 없어, 가장 가까운 표준 코드를 다시 쓰고 `reason`으로 구분한다 — §5.3 (c) |
+| D6 | **`looking` 확장** | `required: true`. 확장을 선언하지 않은 클라이언트의 요청은 `ExtensionSupportRequiredError`(-32008)로 거절(§3.3.4에서 이름·코드 확인, CASE-81). 활성화는 `A2A-Extensions` 요청 헤더, 값은 `Message.metadata`의 확장 URI 키 아래 `{"looking": true}` | `required: false`면 확장을 모르는 외부 클라이언트의 "질문"이 **일로** 실행된다(§4.6.3). 쓰기 턴이 질문으로 위장되는 것보다, 외부 SDK가 헤더 하나를 더 보내야 하는 쪽이 싸다. magi끼리는 모두 신버전이므로(D4) 상호운용 비용이 없다 |
+| D7 | **발행 연산** | `capabilities`·`capability`는 Agent Card `skills`로 옮긴다(설명은 카드에). `capability-call`은 A2A 확장 **(제안 이름: `https://github.com/sayaya1090/magi/a2a/ext/capability/v1`)** 아래의 JSON-RPC 메서드 **(제안 이름: `magi/capabilityCall`)** 로 둔다 | 단일 바인딩 원칙상 구 메서드로 남길 수 없다. A2A 확장이 새 RPC 메서드를 정의하는 것은 **허용된다**(§5.3 (b), 확장 문서의 "Method Extensions"). 조건: 새 메서드도 핵심 메서드와 같은 인증·인가를 지나야 한다(MUST) — 지문 결속(D2)을 그대로 적용한다 |
 | D8 | **취소 의미론** | `CancelTask`는 **큐 대기분만** 취소(`TASK_STATE_CANCELED`). 진행 중 턴은 `TaskNotCancelableError` | 진행 중 턴은 수신자 워크스페이스에 쓰는 중일 수 있고, 원격에서 턴을 끊는 경로는 지금 없다(`Taker`에 취소 메서드 없음, `protocol.go:1183-1208`; 요청 측 `cancel`은 로컬 context일 뿐, `across.go:79-80`, `:240`). 진행 중 취소는 별도 제안으로 넘긴다. 큐에서 빼는 내부 연산 이름은 **(제안 이름: `Taker.Withdraw`)** |
 
 ### 4.5 와이어 추가 전용 계약의 처리: 폐기가 아니라 **범위 축소 + 새 계약**
@@ -380,6 +382,111 @@ flowchart TD
 - 구 쪽은 실제 구 바이너리(`99d5346cd` 빌드) 또는 현행 `wire_invariant_test.go`의 `handshakeEngine`(`:73`)처럼
   구 응답을 흉내 내는 가짜로 만든다. 묘비 문장이 구 클라이언트에서 실제로 사람에게 보이는지는 가짜가 아니라
   **구 바이너리로** 한 번은 확인한다.
+
+### 5.3 0단계 게이트 결과 (CASE-81, 2026-12-08)
+
+세 게이트 모두 통과했다. 바뀐 D는 없고, D2에 클라이언트 구현 제약 하나, D5에 코드 값 하나가 더해졌다.
+
+**(a) ed25519 mTLS (D2).** 시제품: `fleetServe`(`cmd/magi/fleetnet.go:77-90`)와 같은 서버 설정(TLS 1.3 최소,
+`RequireAnyClientCert`, `VerifyPeerCertificate`로 SPKI SHA-256 지문 고정)에 `identity.create`와 같은 템플릿의 ed25519
+자체서명 인증서를 둔 Go 서버. 클라이언트는 magi가 쓰는 PEM(PKCS#8)을 그대로 읽고, 서버도 지문으로 고정한다.
+음성 대조 두 개(승인되지 않은 ed25519 인증서, 인증서 없음)를 같이 돌렸다.
+
+| 런타임 | 승인된 인증서 | 미승인 인증서 / 인증서 없음 |
+|---|---|---|
+| Node.js v24.4.1 (OpenSSL 3) | 통과 — 서버가 `TLS1.3`, `Ed25519`, 해당 지문을 봄 | 거절(alert 42 / 116) |
+| JetBrains Runtime 25.0.4+1-b508.27 (IntelliJ 내장) | 통과 | 거절 |
+| OpenJDK 17.0.17, 21.0.9 (Microsoft), GraalVM CE 25.0.2 | 통과 | 거절 |
+| **VS Code 내장 Electron 43.8.3 (Node v24.22.1, BoringSSL)**, 기본 설정 | **실패** — 서버 로그 `peer doesn't support any of the certificate's signature algorithms`, 클라이언트 alert 40. 인증서를 안 보낸 경우도 같은 실패 | — |
+| 같은 Electron, TLS 옵션 `sigalgs: 'ed25519:ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256'` | 통과 | 거절(alert 42 / 116) |
+
+- JVM 쪽 방법: `KeyFactory.getInstance("Ed25519")`로 PKCS#8 키를 읽어 메모리 PKCS12 키스토어에 넣고, `java.net.http.HttpClient` +
+  지문만 보는 `X509ExtendedTrustManager`. 키스토어 파일을 따로 만들 필요는 없다.
+- **3단계 제약**: VS Code 클라이언트는 `sigalgs`에 `ed25519`를 명시한다. 값은 소문자여야 한다(`Ed25519`는 BoringSSL이
+  `INVALID_SIGNATURE_ALGORITHM`으로 거부). 이 실패는 클라이언트 인증서 이전, **서버 인증서**의 서명 알고리즘 협상에서
+  난다 — 즉 Electron은 기본값으로는 magi의 어떤 TLS 문에도 닿지 못한다.
+
+**(b) 확장의 새 RPC 메서드 (D7).** 허용된다. A2A 확장 문서(<https://a2a-protocol.org/latest/topics/extensions/>)가
+"Extensions allow for extending the A2A protocol with new data, requirements, RPC methods, and state machines"라고 적고,
+"Method Extensions (Extended Skills): Adding entirely new RPC methods beyond the core set"을 예로 든다. 같은 문서의 조건:
+
+- 확장이 더한 메서드도 핵심 메서드와 같은 인증·인가 검사를 받아야 한다(MUST). → D2의 지문 결속을 그대로 건다.
+- 확장은 핵심 데이터 구조에 필드를 더하거나 enum 값을 늘릴 수 없다. → `Queued`(제안 이름)를 새 상태가 아니라 기존
+  `TASK_STATE_SUBMITTED`로 내보내는 §3.2 방침, `looking`·라벨을 `metadata`에 싣는 §3.3 방침과 맞는다.
+- 명세 본문 §4.6은 메서드 추가를 언급하지 않는다(확장 지점으로 Message·Artifact만 예시). 허용 근거는 확장 문서 쪽이다.
+
+**(c) JSON-RPC 바인딩 식별·오류 코드 (D3·D5·D6).** 명세에서 옮긴 값:
+
+| 항목 | 값 | 명세 |
+|---|---|---|
+| `AgentInterface.protocolBinding` | `JSONRPC` | §4.4.6 |
+| `AgentInterface.protocolVersion` | `1.0` | §3.6, §4.4.6 |
+| 요청 `Content-Type` | `application/json` | §9.1 |
+| 메서드 이름 | `SendMessage`, `SendStreamingMessage`, `GetTask`, `ListTasks`, `CancelTask`, `SubscribeToTask`, `GetExtendedAgentCard`, 푸시 4종 | §5.3, §9.4 |
+| 스트림 | `text/event-stream`, 이벤트마다 `data: {"jsonrpc":"2.0","id":…,"result":{StreamResponse}}` | §9.4.2 |
+| 서비스 파라미터 | HTTP 헤더 `A2A-Version`, `A2A-Extensions`(쉼표 구분) | §3.2.6, §9.2 |
+| enum 직렬화 | ProtoJSON 문자열(`TASK_STATE_WORKING`, `ROLE_AGENT`) | §5.5 |
+| 오류 세부 | `error.data`는 `@type`을 가진 객체의 배열, `type.googleapis.com/google.rpc.ErrorInfo` 권장, A2A 오류는 `domain: "a2a-protocol.org"`, `reason`은 오류 이름의 UPPER_SNAKE_CASE에서 `Error`를 뺀 것 | §9.5, §10.6 |
+
+| 오류 | JSON-RPC 코드 | `ErrorInfo.reason` |
+|---|---|---|
+| JSONParseError | -32700 | — |
+| InvalidRequestError | -32600 | — |
+| MethodNotFoundError | -32601 | — |
+| InvalidParamsError | -32602 | — |
+| InternalError | -32603 | — |
+| TaskNotFoundError | -32001 | `TASK_NOT_FOUND` |
+| TaskNotCancelableError | -32002 | `TASK_NOT_CANCELABLE` |
+| PushNotificationNotSupportedError | -32003 | `PUSH_NOTIFICATION_NOT_SUPPORTED` |
+| UnsupportedOperationError | -32004 | `UNSUPPORTED_OPERATION` |
+| ContentTypeNotSupportedError | -32005 | `CONTENT_TYPE_NOT_SUPPORTED` |
+| InvalidAgentResponseError | -32006 | `INVALID_AGENT_RESPONSE` |
+| ExtendedAgentCardNotConfiguredError | -32007 | `EXTENDED_AGENT_CARD_NOT_CONFIGURED` |
+| ExtensionSupportRequiredError | -32008 | `EXTENSION_SUPPORT_REQUIRED` |
+| VersionNotSupportedError | -32009 | `VERSION_NOT_SUPPORTED` |
+| magi 거절 (D5) | **-32004** | `MAGI_COMPANION_REFUSED`, `domain: "magi"` |
+| magi 업그레이드 안내 (D4: 구 메서드 `hand`·`hand-state`·`watch`가 JSON-RPC로 옴) | **-32601** | `MAGI_UPGRADE_REQUIRED`, `domain: "magi"` |
+| magi 재시작 안내 (D4: 신 문 + 구 데몬) | **-32603** | `MAGI_RESTART_REQUIRED`, `domain: "magi"` |
+
+- A2A 전용 오류의 `reason` 문자열은 명세가 표로 주지 않는다. §10.6의 규칙(이름을 UPPER_SNAKE_CASE로, `Error` 접미사 제거)과
+  §9.5의 예시(`TASK_NOT_FOUND`)로 만들었다.
+- **magi 오류에 가장 가까운 표준 코드를 다시 쓰는 이유.** 거절·업그레이드·재시작과 정확히 같은 A2A 유형은 없다.
+  코드는 가장 가까운 표준 코드를 다시 쓴다: 거절은 이 컴패니언이 지금 받지 않는 연산이라 -32004, 구 메서드 이름은 이쪽에
+  없는 메서드라 -32601, 문 뒤의 데몬이 너무 낡아 중계하지 못하는 것은 이쪽 내부 실패라 -32603. 코드만 읽는 기성
+  클라이언트도 대략 맞는 쪽으로 행동하고, magi는 `ErrorInfo`(`domain: "magi"`)의 `reason`으로 구분하며, 사람이 읽을
+  안내는 `message`로 한다. (코드, `reason`) 쌍은 모든 오류 유형에서 서로 다르다(`TestErrorKindsAreDistinct`). CASE-81에서
+  응용 정의 코드 하나(-31001)와 비교해 사용자가 이 안을 골랐다. 알려진 비용: 거절을 `reason`을 읽지 않는 클라이언트가
+  "영구 미지원"으로 오분류할 수 있다. 4단계 컷오버 전까지는 골든만 고치면 바꿀 수 있다.
+- 스트림 도중 오류의 SSE 표현은 명세가 따로 적지 않는다. 1단계 골든은 스트림을 열기 **전** 오류(일반 JSON-RPC 응답)만
+  고정한다.
+
+### 5.4 1단계 구현 메모 (CASE-81)
+
+`internal/adapter/a2a`에 순수 변환과 와이어 타입만 두었다. 아무것도 리스너에 연결하지 않고 데몬·문·클라이언트에서
+가져다 쓰지 않으므로 사용자에게 보이는 변화는 없다. `hand`·`hand-state`·`watch` 경로와 `wire_invariant_test.go`는
+건드리지 않았다.
+
+| 제안 이름 | 구현 | 그대로인가, 바꾼 이유 |
+|---|---|---|
+| 패키지 `internal/adapter/a2a`, 골든 `testdata/*.golden.json` | 같음 | 그대로 |
+| `Queued` | `a2a.Progress.Queued` | 이름은 그대로. 자리는 `daemon.Handover`가 아니라 변환 계층의 입력 `Progress`(= `daemon.Handover` + `Queued` + `Canceled`). `Handover`는 컷오버 전까지 와이어 타입이고, 그것을 채우는 `hand.go`의 `state`는 이번 범위에서 바꾸지 않기로 했으므로 2단계의 문이 대기열에서 직접 채운다 |
+| (신규) 취소됨 | `a2a.Progress.Canceled` | D8의 `TASK_STATE_CANCELED`를 낼 입력. 제안서에 이름이 없어 새로 붙였다 |
+| looking 확장 URI, `magiLabel`, 발행 연산 확장 URI, `magi/capabilityCall` | 상수 `LookingExtension`, `LabelKey`, `CapabilityExtension`, `MethodCapabilityCall` | 값 그대로 |
+| `MAGI_COMPANION_REFUSED` | `ErrorInfo.reason` 그대로 | 그대로. D4 안내용 `MAGI_UPGRADE_REQUIRED`·`MAGI_RESTART_REQUIRED`는 새 이름 |
+| `Taker.Withdraw`, `a2a.Client`, `a2a-relay`, `/a2a/<컴패니언>`, `MAGI_A2A`, `fleet-listen.addr`, `daemon.Info.a2a`, `retiredFields` | 없음 | 2단계 이후 범위 |
+
+제안서에 없던 결정 셋:
+
+- **`contextId`.** 명세가 서버 쪽 상태 갱신·메시지에 `contextId`를 요구하므로(4.2.1, 4.1.4) 변환은 `Ref{TaskID, ContextID}`를
+  받는다. 어떤 값을 넣을지(태스크 id 자체, 또는 같은 요청자의 다음 요청이 이어지는 곁가지 세션)는 문(2단계)이 정한다.
+- **결과는 Artifact 하나.** 완료 태스크는 `answer`를 `artifactId: <태스크>-answer`, `name: answer`인 text 아티팩트로만 싣고
+  상태 메시지에는 싣지 않는다(명세 3.7). 스트림에서는 그 아티팩트를 COMPLETED 상태 갱신 **앞에** 보낸다.
+- **메시지 id는 내용의 함수.** 상태 메시지의 `messageId`는 태스크 id·상태·문장의 해시다. 변환이 카운터 없는 순수 함수여야
+  골든이 같은 바이트를 붙들 수 있고, 내용이 다른 두 메시지는 다른 id를 갖는다.
+
+`SendMessage` 수신 쪽 검사(`ReadSendMessage`): looking 확장 미활성 → -32008, `messageId` 없음·역할이 `ROLE_USER` 아님·part 없음
+→ -32602, text가 아닌 part → -32005, 기존 `taskId`로 이어 보내기 → -32004(magi에는 이어 갈 턴이 없다). 버전은 `1.0`만
+받고 패치 번호는 무시한다. 구 문 메서드 일곱 개(`about` 포함)가 JSON-RPC로 오면 -32601 대신 D4의 업그레이드 안내다.
 
 ---
 

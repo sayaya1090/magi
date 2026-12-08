@@ -1,0 +1,31 @@
+{
+  "headers": {
+    "A2A-Version": "1.0"
+  },
+  "request": {
+    "id": 6,
+    "jsonrpc": "2.0",
+    "method": "CancelTask",
+    "params": {
+      "id": "r-1"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32002,
+      "data": [
+        {
+          "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+          "domain": "a2a-protocol.org",
+          "metadata": {
+            "state": "TASK_STATE_WORKING"
+          },
+          "reason": "TASK_NOT_CANCELABLE"
+        }
+      ],
+      "message": "this companion has already started on this work, and a turn in progress is not stopped from outside — only work still waiting in the queue can be canceled"
+    },
+    "id": 6,
+    "jsonrpc": "2.0"
+  }
+}
