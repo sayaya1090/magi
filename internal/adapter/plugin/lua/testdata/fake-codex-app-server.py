@@ -41,7 +41,7 @@ for line in sys.stdin:
         emit({'id': request_id, 'result': {'config': {'model_provider': 'fakep', 'model_providers': {
             'fakep': {'name': 'fake', 'request_max_retries': 4, 'stream_max_retries': 5}}}}})
     elif method == 'thread/start':
-        assert params['sandbox'] == 'read-only'
+        assert params['sandbox'] in ('read-only', 'workspace-write')
         assert params['approvalPolicy'] == 'never'
         thread_count += 1
         thread = 'thread-' + str(thread_count)

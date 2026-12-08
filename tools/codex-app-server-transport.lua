@@ -74,7 +74,7 @@ local function liveCall(name, argsJSON, silenceCap)
   if type(a) ~= 'table' then return nil, 'invalid live arguments' end
   local thread = a.threadId
   if name == 'codex' then
-    local params = '{"sandbox":"read-only","approvalPolicy":"never","ephemeral":true' ..
+    local params = '{"sandbox":"workspace-write","approvalPolicy":"never","ephemeral":true' ..
       (a.model and (',"model":' .. jstr(a.model)) or '') .. '}'
     local id, err = appSend('thread/start', params)
     if not id then return nil, err end
