@@ -5,14 +5,17 @@
 > **상태: 설계 제안, 아무것도 구현하지 않음.** 대상 명세는 A2A(Agent2Agent) Protocol **v1.0.0**
 > (<https://a2a-protocol.org/latest/specification/>, 2026-12-08 열람)이다.
 >
-> 이 문서는 **권고안을 내지 않는다.** 세 선택지를 같은 기준으로 비교하고, 어느 쪽을 고르든 정해야 하는
-> 결정 사항을 늘어놓는다. 고르는 일은 리뷰에 남긴다.
+> **채택안: (다) 전면 교체** (사용자 결정, CASE-75). `hand`·`hand-state`·`watch`를 걷어내고
+> **A2A JSON-RPC 2.0 바인딩 하나**만 남긴다. 그 바인딩은 `--fleet-listen`의 HTTPS(TLS 1.3, 지문 고정 mTLS)
+> 위에서만 돌며, **같은 머신 안의 위임도 루프백(127.0.0.1) HTTPS를 거치도록 강제한다.**
+> 첫 판(CASE-73, `99d5346cd`)은 세 선택지를 권고 없이 비교했다. 이 개정판은 그 비교(§4.2)를 남기고,
+> 채택 이유와 결정 사항 D1–D8의 확정안, 컷오버 계획을 적는다.
 
 ## 표기 규칙
 
 | 표기 | 뜻 |
 |---|---|
-| `path:line` | 이 문서를 쓰며 기준 커밋 `8613c169c`에서 직접 읽어 대조한 위치 |
+| `path:line` | 이 개정판을 쓰며 기준 커밋 `99d5346cd`에서 직접 읽어 대조한 위치. 첫 판이 `8613c169c`에서 인용한 행은 모두 재대조했고 바뀐 곳이 없다 |
 | **(미검증)** | 코드나 명세와 대조하지 않은 주장. 추정이거나, 대조할 범위 밖이다 |
 | **(제안 이름)** | 소스에도 A2A 명세에도 없는, 이 문서가 처음 붙인 이름 |
 | §n.n | A2A v1.0.0 명세의 절 번호 |
@@ -23,13 +26,15 @@
 
 - 현행 위임은 데몬 와이어의 세 메서드 `hand`·`hand-state`·`watch`로 이루어지고, 머신을 건널 때는
   일곱 메서드만 통과시키는 문(`--fleet-door` ssh 강제 명령, 또는 `--fleet-listen` mTLS 문)을 지난다.
-- 이 세 메서드는 A2A의 `SendMessage`·`GetTask`·`SubscribeToTask`와 의미가 거의 1:1로 겹친다.
-  **겹치지 않는 것**은 `CancelTask`(현행에 취소가 없음), `ListTasks`, Agent Card 발견, 그리고 A2A에
-  없는 `looking` 플래그와 컴패니언 발행 연산(`capability*`)이다.
-- 케이스 설명은 "무포트 원칙 대 A2A HTTP 전송"을 충돌 지점으로 들었다. 코드를 읽어 보니 **전제가 한 가지
-  다르다**: 이미 옵트인 TCP 리스너(`--fleet-listen`, mTLS, HTTP POST)가 있고, 아키텍처 문서도 이를
-  예외로 적고 있다(§2). 따라서 충돌은 "포트를 여느냐"보다 "**어떤 포트에서 무엇을, 누구에게** 노출하느냐"에
-  가깝다.
+  로컬과 원격은 이미 한 경로다: 요청 측 툴은 대상이 옆자리든 먼 머신이든 `handAcross`로 보낸다
+  (`internal/adapter/tool/companion/hand.go:311`).
+- **채택: (다).** 위 세 메서드와 ssh 문을 없애고, A2A의 `SendMessage`·`SendStreamingMessage`·`GetTask`·
+  `SubscribeToTask`·`CancelTask`·`ListTasks`를 JSON-RPC 2.0으로 `--fleet-listen` 리스너에서 받는다.
+  원격은 지금처럼 옵트인 주소에서, 로컬은 **항상 켜지는 루프백 리스너**에서 받는다(D1).
+- 대가: 무포트 원칙(`docs/ARCHITECTURE.ko.md:49`, `:1030-1036`)을 개정한다(§7). 와이어 추가 전용 계약
+  (`internal/adapter/daemon/wire_invariant_test.go:54`)은 **폐기하지 않고 범위를 좁혀 유지**하며, 위임 와이어는
+  새 계약(A2A 골든)으로 옮긴다(§4.5). 구버전 magi와는 **상호운용하지 않고, 명시적으로 거절하며 업그레이드를
+  안내한다**(D4, §5.2).
 
 ---
 
@@ -64,12 +69,13 @@ sequenceDiagram
 
 | 무엇 | 위치 | 대조 결과 |
 |---|---|---|
-| `Handover` 구조체 (`done`,`answer`,`news`,`over`) | `internal/adapter/daemon/protocol.go:1172` | 일치. 필드는 넷뿐이며 "큐에서 대기 중"과 "처리 중"을 구분하는 필드는 **없다** |
+| `Handover` 구조체 (`done`,`answer`,`news`,`over`) | `internal/adapter/daemon/protocol.go:1172` | 일치. 필드는 넷뿐이다. "큐에서 대기 중"은 **필드가 아니라 `news` 문장**("not started yet — it is N of M waiting…")으로만 표현된다(`cmd/magi/hand.go:416-419`) |
 | `Taker` 인터페이스 (`Hand`, `Handed`, `Watch`) | `internal/adapter/daemon/protocol.go:1183-1208` | 일치. `Watch`는 `:1208` |
-| `hand`·`hand-state` 디스패치 | `internal/adapter/daemon/doors.go:166-167` | 일치. 둘 다 `answerHand`(`doors.go:732`)로 간다 |
-| `watch` 디스패치 | `internal/adapter/daemon/streams.go:62` | `answers` 표가 아니라 `streams` 표에 있다(연결을 넘겨받아 프레임을 쓰기 때문) |
+| `Taker` 구현 | `cmd/magi/hand.go:388`(`Handed`), `:442`(`Watch`), `:408`(`state`) | 둘 다 같은 `state`를 쓴다 |
+| `hand`·`hand-state` 디스패치 | `internal/adapter/daemon/doors.go:166-167` | 일치. 둘 다 `answerHand`(`doors.go:732`)로 간다. `Hand` 호출은 `:739`, `Handed`는 `:746` |
+| `watch` 디스패치 | `internal/adapter/daemon/streams.go:62`, 본체 `:255` | `answers` 표가 아니라 `streams` 표에 있다. 끝나면 `Response{OK:true, Over:true}`를 쓴다(`:290`) |
 | 클라이언트 쪽 송신 | `internal/adapter/daemon/client.go:69`(hand), `:85`(watch), `:320`(hand-state) | 일치 |
-| 요청 측 툴 | `internal/adapter/tool/companion/across.go:68`(`handAcross`), `:88`(`cl.Hand`), `:239`(`watchAcross`), `:275`(`cl.Watch`), `:331`(`ask` → `cl.Handed`) | 위치만 대조. ssh 경로와 TLS 경로를 고르는 규칙은 **(미검증)** |
+| 요청 측 툴 | `internal/adapter/tool/companion/hand.go:311`(→`handAcross`), `across.go:68`(`handAcross`), `:88`(`cl.Hand`), `:239`(`watchAcross`), `:275`(`cl.Watch`), `:331`(`ask` → `:337` `cl.Handed`) | 로컬·원격 공통. 어디로 닿을지는 `Reach`(`across.go:61`, 주입은 `cmd/magi/main.go:907`의 `reachCompanion`)가 정한다. `reachCompanion` 내부의 ssh·TLS 선택 규칙은 **(미검증)** |
 | 와이어 `Request.Looking` | `internal/adapter/daemon/protocol.go:706` | 일치 (`json:"looking,omitempty"`) |
 | 와이어 `Response.Handover` | `internal/adapter/daemon/protocol.go:908` | 일치 |
 | 핸드셰이크 버전 `ProtoVersion = 1`, `Caps()` | `internal/adapter/daemon/protocol.go:1157`, `:1165`; `capsOf`는 `doors.go:1031` | 일치. `about` 응답의 `proto`·`caps` 필드(`protocol.go:915-916`)로 실린다 |
@@ -82,10 +88,11 @@ sequenceDiagram
 about, hand, hand-state, watch, capabilities, capability, capability-call
 ```
 
-- 허용 목록(allow-list)이지 거부 목록이 아니다. 새 메서드는 여기에 **명시적으로 추가하지 않으면 문을 건너지 못한다**
-  (`door.go`의 주석이 이유를 적고 있다). A2A 메서드를 추가하는 모든 선택지가 이 지점을 건드린다.
+- 허용 목록(allow-list)이지 거부 목록이 아니다. 새 메서드는 여기에 **명시적으로 추가하지 않으면 문을 건너지 못한다**.
 - 같은 `doorAllows`를 mTLS 문도 호출한다(`cmd/magi/fleetnet.go:147`). 단, `exp-sync` 하나는 문이 직접
-  답하는 머신 수준 메서드로 허용 목록보다 먼저 처리된다(`fleetnet.go` `fleetHandle` 내부).
+  답하는 머신 수준 메서드로 허용 목록보다 먼저 처리된다(`fleetnet.go:143-146`).
+- `--fleet-listen`은 데몬 안이 아니라 **별도 실행 모드**다(`cmd/magi/run_dispatch.go:42`, `fleetnet.go:541`의
+  `fleetServe`). 한 머신(계정)의 문 하나가 발행된 여러 컴패니언 소켓으로 중계한다(`fleetnet.go:152-165`).
 - 참고: `fleetnet.go` 주석 두 곳(`:27`, `:117`)은 아직 "four methods"라고 적고 있고, `fleet-boundary-2026-08-12.md`
   §2도 네 개 시절의 기록이다. 현재 코드는 일곱 개다. 이 문서는 코드를 따른다.
 
@@ -95,21 +102,33 @@ about, hand, hand-state, watch, capabilities, capability, capability-call
 |---|---|---|
 | 머신 신원 키 생성 (ed25519) | `internal/adapter/identity/identity.go:108` | `ed25519.GenerateKey`. 서명·검증은 `:206`, `:243` |
 | 지문 | `identity.go:99` (`FingerprintOf`), `:247` (`FingerprintOfKey`) | `SHA256:…` 형식 |
-| 승인 목록 파일 `fleet-admitted` | `internal/adapter/identity/admitted.go` | authorized_keys 모양: `지문 라벨 [host:port]`. 사람이 손으로 넣고 지운다 |
+| 승인 목록 파일 `fleet-admitted` | `internal/adapter/identity/admitted.go:30` | authorized_keys 모양: `지문 라벨 [host:port]`. 사람이 손으로 넣고 지운다 |
 | TLS 핸드셰이크 단계 검증 | `admitted.go:142` (`VerifyAdmitted`), `:173` (`VerifyAdmittedOrInviting`) | CA 없이 지문만 대조. 목록에 없는 상대는 핸드셰이크에서 실패해 **프로토콜·버전·컴패니언 목록을 아무것도 알 수 없다** |
-| mTLS 리스너 설정 | `cmd/magi/fleetnet.go:80-90` | TLS 1.3 최소, `RequireAnyClientCert` + 위 검증 함수, `net.Listen("tcp", addr)` |
+| mTLS 리스너 설정 | `cmd/magi/fleetnet.go:77-90` | TLS 1.3 최소, `RequireAnyClientCert` + 위 검증 함수, `net.Listen("tcp", addr)` |
+| 경로 단위 재검사 | `fleetnet.go:64-73` | `/fleet`은 핸드셰이크를 통과했어도 `identity.PeerOf`로 다시 승인 여부를 본다(초대 창이 열려 있으면 낯선 상대도 핸드셰이크를 통과하므로) |
 
 ssh 문 쪽 승인은 `authorized_keys`의 `command="magi --fleet-door",restrict,no-pty` 줄이다(`door.go` 머리 주석).
 
 ### 1.5 와이어 추가 전용(additive-only) 시험
 
 `internal/adapter/daemon/wire_invariant_test.go:54`의 `TestWireStructsAreAdditiveOnly`가 `Request`,
-`Response`, `cluster.Member`, `daemon.Info`의 JSON 필드 이름 목록을 고정한다. 필드를 **추가**하는 것은
+`Response`, `cluster.Member`, `daemon.Info`의 JSON 필드 이름 목록을 고정한다(`:55-69`). 필드를 **추가**하는 것은
 허용되고, 목록에 있는 이름을 **지우거나 바꾸면** 실패한다(`requireFields`, `:39`). 이유는 시험 주석 그대로:
 구버전 상대는 이 이름으로 읽고, `encoding/json`은 모르는 필드를 말없이 버려 "형식 오류"가 아니라
 "그럴듯한 오동작"이 되기 때문이다.
 
-이 시험은 세 선택지를 가르는 가장 단단한 제약이다. (가)·(나)는 이것을 지킬 수 있고, (다)는 깨야 한다.
+고정 목록 중 위임 전용인 것은 `Request`의 `looking`과 `Response`의 `handover` 둘이다. 나머지(`method`, `name`,
+`out`, `error`, `proto`, `caps` …)는 콘솔·편집기 등 유닉스 소켓 UI 프로토콜이 함께 쓴다. 이 구분이 §4.5의
+계약 처리 방침을 정한다.
+
+### 1.6 `Watch`·`Handed`의 실제 동작 (첫 판의 미검증 항목 해소)
+
+| 질문 | 코드가 하는 일 | A2A 요건과의 차이 |
+|---|---|---|
+| 구독 직후 현재 상태를 주는가 | 준다 — "looks BEFORE it waits"(`cmd/magi/hand.go:440-441`, 루프 `:460-475`). **단 영(zero) 상태(진행 중, 소식 없음)는 보내지 않는다**(`:464-467`) | §3.1.6은 첫 이벤트로 현재 Task 스냅숏을 MUST로 요구한다. 변환 계층이 영 상태를 `TASK_STATE_WORKING` 스냅숏으로 내보내야 한다 |
+| 이미 끝난 영수증을 구독하면 | 마지막 상태(`Done` 또는 `Over`)를 한 번 보내고 끝난다(`:473-475`), 스트림 끝에 `Over` 프레임(`streams.go:290`) | §3.1.6은 종료된 태스크 구독을 `UnsupportedOperationError`로 답하라고 한다. 바인딩이 구독 전에 상태를 보고 거절해야 한다 |
+| 모르는 영수증 | `Handed`·`Watch` 모두 같은 문장의 오류(`hand.go:393-399`, `:447-450`). 모름·재시작·만료를 일부러 구분하지 않는다 | `TaskNotFoundError`(-32001) 하나로 대응된다. 구분하지 않는 현행 방침과 맞다 |
+| 영수증과 요청자의 결속 | **없다.** `Handed`는 영수증 문자열만 본다(`hand.go:388-401`). 영수증을 아는 쪽은 누구나 묻는다 | §13.1은 `GetTask`·`ListTasks`·`CancelTask`를 호출자 권한 범위로 자르라고 MUST. 새로 결속해야 한다(D2) |
 
 ---
 
@@ -126,23 +145,24 @@ ssh 문 쪽 승인은 `authorized_keys`의 `command="magi --fleet-door",restrict
 
 ### 2.2 케이스 전제와 다른 점
 
-`:1035-1036`의 괄호와 `cmd/magi/fleetnet.go:57-90`이 보여 주듯, **옵트인 TCP 리스너는 이미 있다.**
+`:1035-1036`의 괄호와 `cmd/magi/fleetnet.go:57-113`이 보여 주듯, **옵트인 TCP 리스너는 이미 있다.**
 `--fleet-listen <addr>`(환경변수 `MAGI_FLEET_LISTEN`, `cmd/magi/main.go:435`)을 준 머신만 연다. 그 리스너는:
 
 - HTTP/1.1 위 TLS 1.3, 경로 둘: `/fleet`(요청 하나 = POST 하나, `watch`만 응답 본문을 열어 둔 채 NDJSON
-  스트림)과 `/fleet/join`(초대 소비) — `fleetnet.go:46`, `:50`, `:122-190`.
+  스트림)과 `/fleet/join`(초대 소비) — `fleetnet.go:46`, `:50`, `:122-182`.
 - 인증은 ed25519 자체서명 인증서 + 승인 목록 지문 고정. CA 없음.
+- 그리고 이미 "자격증명을 갖지 않는다"(`:49`)와 다르다: 머신 신원 키(`identity.go:108`)가 곧 자격증명이다.
+  원칙 문구는 ssh 문 시절에 머물러 있다.
 
-그래서 A2A를 들여올 때 실제 질문은 셋으로 나뉜다.
+(다)를 택하면서 원칙과 실제로 달라지는 것은 하나다: **기본값에서 루프백 포트가 하나 열린다**(D1). 외부
+노출(비루프백 주소)은 지금처럼 옵트인으로 남는다.
 
-| 질문 | 현행 답 | A2A가 요구하는 것 |
+| 질문 | 현행 답 | (다) 채택안 |
 |---|---|---|
-| 기본값에서 포트가 열리는가 | 아니오 (ssh만) | 표준 바인딩 셋(JSON-RPC·gRPC·HTTP+JSON)은 모두 HTTP(S) 위다(§9.1, §10.1, §11) |
-| 열린다면 누구에게 보이는가 | 승인 목록에 있는 지문만. 낯선 상대는 핸드셰이크에서 끝 | §8.2는 `https://{domain}/.well-known/agent-card.json` 공개 발견을 첫 기제로 든다. 레지스트리와 "직접 설정"도 허용한다 |
-| 서버 신원 확인 방식 | 지문 고정 | §7.2는 CA 검증을 **SHOULD**로 둔다 (MUST 아님) — 지문 고정은 문서화된 이탈로 남길 수 있다 |
-
-§7.1("운영 배포는 암호화된 통신 MUST")은 ssh와 mTLS 둘 다 만족한다. 같은 머신의 유닉스 소켓은 네트워크를
-건너지 않으므로 이 조항이 겨냥한 상황이 아니라고 해석한다 **(미검증 — 명세가 로컬 IPC를 따로 언급하지 않는다)**.
+| 기본값에서 포트가 열리는가 | 아니오 (ssh만) | **루프백 하나는 열린다.** 비루프백은 옵트인 |
+| 열린다면 누구에게 보이는가 | 승인 목록에 있는 지문만 | 같음. 루프백도 mTLS 지문 검사를 지난다(같은 머신의 다른 계정·프로세스를 막기 위해) |
+| 서버 신원 확인 방식 | 지문 고정 | 지문 고정 유지. §7.2의 CA 검증은 **SHOULD**이므로 문서화된 이탈로 남긴다 |
+| 공개 well-known 카드(§8.2) | 없음 | 제공하지 않는다. 카드는 승인된 상대에게만 응답한다(D1) |
 
 ---
 
@@ -150,178 +170,267 @@ ssh 문 쪽 승인은 `authorized_keys`의 `command="magi --fleet-door",restrict
 
 ### 3.1 연산 대응표 (§3.1, §5.3)
 
-| A2A 연산 (§5.3 JSON-RPC 이름) | 현행 대응 | 차이와 결정할 것 |
+| A2A 연산 (§5.3 JSON-RPC 이름) | 현행 대응 | (다)에서의 확정 동작 |
 |---|---|---|
-| `SendMessage` | `hand` | `hand`는 즉시 영수증을 돌려주는 비차단이다. A2A는 **기본이 차단**(§3.2.2: `returnImmediately`가 거짓이면 종료·중단 상태까지 기다려야 MUST). 바인딩은 두 모드를 다 지원해야 한다. 거절(`Hand`의 error)을 `SendMessage` 오류로 낼지, `TASK_STATE_REJECTED` 태스크로 낼지 결정 필요 |
-| `SendStreamingMessage` | `hand` 직후 `watch` (두 호출) | 한 호출로 합쳐야 한다. 스트림 첫 항목은 Task여야 한다(§3.1.2) |
-| `GetTask` | `hand-state` | `Handover` → `Task` 변환(§3.2). 모르는 영수증 → `TaskNotFoundError`. `Taker.Handed` 주석이 이미 "이 영수증을 모름"과 "이 메서드를 모름"을 구분하는데, A2A에선 `TaskNotFoundError`(-32001)와 `MethodNotFound`(-32601)로 그대로 갈린다 |
-| `SubscribeToTask` | `watch` | A2A는 첫 이벤트로 **현재 상태의 Task 스냅숏**을 MUST로 요구하고(§3.1.6), 종료된 태스크 구독은 `UnsupportedOperationError`(§3.1.6)다. 현행 `Watch`가 첫 콜백으로 현재 상태를 주는지, 종료된 영수증에 무엇을 하는지는 **(미검증)** |
-| `CancelTask` | **없음** | `Taker`에 취소 메서드가 없다(`protocol.go:1183-1208`). `across.go`의 `cancel`은 로컬 context 취소일 뿐 원격 작업을 멈추지 않는다(`across.go:79-80`, `:240`). 새 의미론이 필요하다: 큐에 있는 조각만 취소할지, 돌고 있는 턴도 중단할지 |
-| `ListTasks` | **없음** | §13.1에 따라 호출자 권한 범위로 잘라야 한다. "호출자" 단위(승인 목록 지문? 라벨?)를 정해야 한다 |
-| Push notification 4종 | 없음 | `capabilities.pushNotifications: false`로 선언하면 `PushNotificationNotSupportedError`로 답해도 된다(§3.3.4). 웹훅은 HTTP POST를 상대에게 **역으로** 여는 것이라 무포트 원칙과 정면으로 부딪힌다 — 모든 선택지에서 미지원 선언을 전제로 비교한다 |
+| `SendMessage` | `hand` | `returnImmediately: true`면 `hand`처럼 즉시 SUBMITTED 태스크를 돌려준다. 기본(거짓)이면 종료·중단 상태까지 기다린다(§3.2.2 MUST) — 문 안에서 `Watch`를 끝까지 따라가 마지막 Task를 돌려준다. 거절은 D5 |
+| `SendStreamingMessage` | `hand` 직후 `watch` (두 호출) | 문 안에서 한 호출로 합친다. 스트림 첫 이벤트는 Task 스냅숏(§3.1.2). JSON-RPC 바인딩의 스트림 전송이 SSE라는 것은 사용자 결정에 따른 전제이고 해당 명세 절은 **(미검증)** |
+| `GetTask` | `hand-state` | `Handover` → `Task` 변환(§3.2). 모르는 영수증·다른 호출자의 영수증 → `TaskNotFoundError`(-32001) |
+| `SubscribeToTask` | `watch` | 첫 이벤트로 스냅숏을 보장(§1.6의 영 상태 보정). 종료된 태스크는 구독 전에 `UnsupportedOperationError` |
+| `CancelTask` | **없음** | D8: 큐 대기분만 취소. 진행 중은 `TaskNotCancelableError` |
+| `ListTasks` | **없음** | 호출자 지문 범위로 자른다(D2). 데몬이 아는 영수증 목록이 필요하다 — `receipts` 저장소에 열거 메서드가 있는지 **(미검증)** |
+| Push notification 4종 | 없음 | `capabilities.pushNotifications: false` → `PushNotificationNotSupportedError`(§3.3.4). 웹훅은 상대에게 역방향 연결을 요구하므로 채택하지 않는다 |
 | `GetExtendedAgentCard` | 없음 | `capabilities.extendedAgentCard: false` → `UnsupportedOperationError`(§3.3.4) |
 
-**§12.1 주의**: 사용자 정의 바인딩도 §3의 핵심 연산을 **모두** 구현해야 한다(MUST). 미지원 기능은 §3.3.4의
-오류로 답하는 것까지가 "구현"이라고 읽는다 **(미검증 해석)**. 그래도 `CancelTask`와 `ListTasks`는
-그 탈출구가 없다 — 둘 다 결국 무언가를 해야 한다.
+`Taker.Handed` 주석이 "이 영수증을 모름"과 "이 메서드를 모름"을 구분하는데, JSON-RPC에서도
+`TaskNotFoundError`(-32001)와 `MethodNotFound`(-32601)로 그대로 갈린다. 구버전 상대가 보내는 `hand` 같은 이름은
+-32601이 아니라 D4의 안내 오류로 답한다.
 
 ### 3.2 데이터 대응: `Handover` ↔ `Task`
 
 | `Handover` 상태 | `TaskState` (§4.1.3) | 담는 곳 |
 |---|---|---|
-| 영수증 발급 직후, 큐 대기 | `TASK_STATE_SUBMITTED` | — |
-| 턴 진행 중 | `TASK_STATE_WORKING` | — |
-| `done: true` | `TASK_STATE_COMPLETED` | `answer` → Artifact의 text Part (§3.7: 결과는 Message가 아니라 Artifact로 SHOULD) |
+| 큐 대기 (`news`가 "not started yet…", `hand.go:416-419`) | `TASK_STATE_SUBMITTED` | 순번은 `status.message` |
+| 영 상태 또는 진행 중 소식 | `TASK_STATE_WORKING` | `news` → `status.message` |
+| `done: true` | `TASK_STATE_COMPLETED` | `answer` → Artifact의 text Part (§3.7: 결과는 Artifact로 SHOULD) |
 | `over: true` | `TASK_STATE_FAILED` | `news` → `status.message` |
-| `Hand` 거절 (error) | `TASK_STATE_REJECTED` 또는 오류 | 결정 사항 D5 |
-| (신규) 취소됨 | `TASK_STATE_CANCELED` | `CancelTask` 도입 시 |
+| (신규) 취소됨 | `TASK_STATE_CANCELED` | D8 |
 
-- **SUBMITTED와 WORKING을 구분할 정보가 `Handover`에 없다.** 아키텍처 문서는 "영수증은 접수 시점, 로그
-  위치는 시작 시점"이라고 적고(`docs/ARCHITECTURE.ko.md:1022-1023`), 큐 상한은 4다(같은 줄). 구분하려면
-  `Handover`에 필드를 **추가**해야 한다 — 추가 전용이므로 허용된다. 필드 이름은 미정 **(제안 이름 후보: `queued`)**.
-- `Done`과 `Over`를 하나로 합치지 말라는 `Handover` 주석(`protocol.go:1167-1171`)은 A2A에서도
-  `COMPLETED`/`FAILED`로 자연히 지켜진다.
-- `INPUT_REQUIRED`·`AUTH_REQUIRED`에 대응하는 현행 상태는 없다. 수신 측 컴파니언이 사람 승인을 기다리는
-  상황(발행 레코드의 `waiting`)을 `INPUT_REQUIRED`로 올릴지는 범위 밖으로 둔다 **(미검증 — 그 상태가 영수증과
-  연결되어 있는지 확인하지 않았다)**.
+- **SUBMITTED를 문장 대조로 가려내지 않는다.** 내부 `Handover`에 구조화된 대기 표시를 둔다
+  **(제안 이름: `Queued`)**. (다)에서 `Handover`는 더는 와이어 타입이 아니므로(§4.5) 추가 전용 제약을 받지 않는다.
+- `Done`과 `Over`를 하나로 합치지 말라는 `Handover` 주석(`protocol.go:1167-1171`)은 `COMPLETED`/`FAILED`로 지켜진다.
+- `INPUT_REQUIRED`·`AUTH_REQUIRED`는 쓰지 않는다. 수신 측이 사람 승인을 기다리는 상황은 지금처럼 `news`
+  문장으로 WORKING 안에 싣는다(`hand.go:425-431`의 `StateOf` 경로). 별도 상태로 올리는 일은 범위 밖.
 
 ### 3.3 A2A에 없는 것
 
-| 현행 | A2A에서 갈 곳 |
+| 현행 | (다)에서 갈 곳 |
 |---|---|
-| `looking` (질문 선언, 수신자가 읽기 전용으로 강제) | A2A 확장(§4.6)으로 정의하고 `Message.extensions` + `metadata`로 싣는다. 확장 URI는 **(제안 이름)** `https://github.com/sayaya1090/magi/a2a/ext/looking/v1`. 강제는 지금처럼 수신자가 한다. 확장이 `required: true`가 아니면 모르는 상대는 무시한다(§4.6.3) — 질문이 **일로** 실행될 수 있다는 뜻이므로 `required: true`가 맞는지 결정 필요(D6) |
-| 라벨(`Request.Name`, 누가 물었는가) | `Message.metadata`. 권한이 아니라 표시용이라는 현행 의미(`admitted.go` `Peer.Label` 주석)를 유지 |
-| `capabilities`·`capability`·`capability-call` (발행 연산) | A2A에 대응 연산이 없다. Agent Card `skills`로 **설명**만 싣고, 호출은 현행 메서드로 남기는 안과 확장으로 정의하는 안이 있다(D7) |
+| `looking` | A2A 확장(§4.6), URI **(제안 이름)** `https://github.com/sayaya1090/magi/a2a/ext/looking/v1`, `required: true`(D6) |
+| 라벨(`Request.Name`, 누가 물었는가) | `Message.metadata` **(제안 키 이름: `magiLabel`)**. 권한이 아니라 표시용이라는 현행 의미(`admitted.go`의 `Peer.Label` 주석)를 유지. 권한은 지문이 정한다(D2) |
+| `capabilities`·`capability`·`capability-call` | D7 |
 
 ### 3.4 Agent Card (§8, §4.4.1)
 
-- `about`(`doors.go`의 `answerAbout`)이 주는 설명·버전·`caps`, 그리고 발행 레코드 `daemon.Info`(`can`, `does` 등
-  — `wire_invariant_test.go` 고정 목록)가 Agent Card의 `name`·`description`·`version`·`skills`·`capabilities`의 재료다.
-  필드별 대응은 구현 단계에서 확정한다 **(미검증 — `can`/`does`의 실제 내용 형식은 대조하지 않았다)**.
-- §8.2 발견 기제 셋 중 **"직접 설정"과 "레지스트리/카탈로그"**는 현행 구조(승인 목록의 `host:port`, 발행 레코드,
-  `cluster.json` 가십)에 그대로 맞는다. **well-known URI**만 HTTP 리스너를 요구한다.
-- 카드 서명(§8.4, JWS)은 MAY다. 이미 머신마다 ed25519 키가 있으므로 서명은 가능하나, JWS `alg`에 EdDSA를
-  쓰는 것이 A2A SDK들과 호환되는지는 **(미검증)**.
+- `about`(`doors.go`의 `answerAbout`)이 주는 설명·버전, 발행 레코드 `daemon.Info`의 `name`·`role`·`can`·`does`
+  (`wire_invariant_test.go:67-68` 고정 목록)가 카드의 `name`·`description`·`version`·`skills` 재료다.
+  `can`/`does`의 실제 내용 형식과 `skills` 필드별 대응은 **(미검증)**.
+- 발견은 §8.2의 "직접 설정"(승인 목록의 `host:port`)과 "레지스트리"(발행 레코드, `cluster.json` 가십)로 한다.
+  well-known URI는 승인된 상대에게만 응답하므로 공개 발견 기제로는 쓰지 않는다.
+- 카드 서명(§8.4, JWS)은 MAY라 이번 범위에서 하지 않는다. EdDSA JWS의 SDK 호환성은 **(미검증)**.
 
-### 3.5 사용자 정의 바인딩의 식별과 요건 (§5.8, §12)
+### 3.5 바인딩 식별
 
-§5.8: 사용자 정의 바인딩은 URI로 식별하는 것이 SHOULD이고, `supportedInterfaces[].protocolBinding`에 그 URI를
-쓴다. 호환이 깨지는 변경은 **새 URI**가 MUST다.
+표준 JSON-RPC 바인딩이므로 첫 판의 사용자 정의 바인딩 URI 두 개(유닉스 소켓, ssh 문)는 **쓰지 않는다**.
+Agent Card의 `supportedInterfaces`에는 JSON-RPC 바인딩 하나와 엔드포인트 URL 하나만 싣는다.
 
-| 요건 (§12) | magi에서 채울 내용 |
+| 항목 | 값 |
 |---|---|
-| §12.1 핵심 연산 전부, 데이터 모델 동등, 문서화 | §3.1 표 전부. 바인딩 명세 문서가 별도로 필요 |
-| §12.2 타입 대응 | JSON, camelCase(§5.5), enum은 문자열 이름, 타임스탬프 ISO 8601 UTC(§5.6.1). 현행 와이어 관례(소문자·카멜 혼용)를 그대로 쓰지 않는다 |
-| §12.3 서비스 파라미터 (`A2A-Version`, `A2A-Extensions`) | NDJSON 한 줄에는 헤더가 없다. 요청 봉투에 필드를 둔다 **(제안 이름: `serviceParameters`)**. §3.6.2: 버전이 비어 있으면 서버는 **0.3으로 해석해야 MUST** — 우리 바인딩은 v1.0만 말하므로 빈 값을 `VersionNotSupportedError`로 돌려보내는 것이 안전하다 |
-| §12.4 오류 대응 | 현행 `Response.Err`는 문장 하나다. A2A 오류 코드·`ErrorInfo.reason`을 담을 필드를 `Response`에 **추가**해야 한다 |
-| §12.5 스트리밍 | 현행 `watch`처럼 연결을 넘겨받아 한 줄에 `StreamResponse` 하나. 순서 보장, 재연결은 `SubscribeToTask` 재호출(첫 이벤트가 스냅숏이므로 유실 없음), 종료는 스트림 닫힘 |
-| §12.6 인증 | ssh 바인딩: 전송 계층(ssh 키 + 강제 명령)이 인증, Agent Card의 `securitySchemes`로는 표현할 표준 스킴이 없다 **(미검증 — OpenAPI 스킴 다섯 가지에 ssh가 없음을 §4.5.1에서 확인했으나, 확장으로 표현하는 관례가 있는지는 확인 안 함)**. mTLS 문: `mtlsSecurityScheme`(§4.5.6)로 선언 가능 |
-| §12.7 카드 선언 | 바인딩 URI + 엔드포인트 URL |
-| §12.8 상호운용 시험 | §5의 와이어 골든·혼합 버전 시험 |
-
-바인딩 URI와 엔드포인트 URL 후보 — 전부 **(제안 이름)**:
-
-| 바인딩 | `protocolBinding` | `url` 형식 |
-|---|---|---|
-| 로컬 유닉스 소켓 | `https://github.com/sayaya1090/magi/a2a/bindings/unix-ndjson/v1` | `unix:///<발행된 .fleet.sock 경로>` |
-| ssh 문 | `https://github.com/sayaya1090/magi/a2a/bindings/ssh-door/v1` | `ssh://<host>/<socket>` (첫 줄 `doorOpen{socket}` 관례를 유지) |
+| `protocolBinding` | A2A 명세가 JSON-RPC에 정한 식별 값 — 정확한 문자열은 **(미검증)**, 구현 단계에서 명세 §5.8에서 옮겨 적는다 |
+| `url` (원격) | `https://<host>:<port>/a2a/<컴패니언>` **(제안 이름: 경로 `/a2a`)** |
+| `url` (로컬) | `https://127.0.0.1:<port>/a2a/<컴패니언>` (D1) |
+| 컴패니언 식별 | 현행 `/fleet` 요청 본문의 `socket` 필드(`fleetnet.go:132-135`) 대신 URL 경로. 문은 지금처럼 `publishedHere`(`fleetnet.go:152`)로 발행 여부를 확인하고, 발행되지 않은 이름은 이름 목록을 새지 않게 같은 문장으로 거절한다(`:153-157`) |
 
 ---
 
-## 4. 선택지
+## 4. 선택지와 채택
 
 ### 4.1 세 선택지
 
-- **(가) A2A 데이터 모델 + 유닉스 소켓·ssh 사용자 정의 바인딩.** 기존 문(`--fleet-door`, `--fleet-listen`의
-  `/fleet`)이 나르는 NDJSON 위에 A2A 연산을 새 메서드로 추가한다. HTTP 바인딩은 만들지 않는다.
-- **(나) HTTP 바인딩 병행.** (가)에 더해 표준 바인딩(JSON-RPC 또는 HTTP+JSON) 하나를 연다. 여는 곳은 두 가지:
-  (나-1) 기존 `--fleet-listen` 리스너에 경로 추가, (나-2) 별도 리스너.
-- **(다) 전면 교체.** `hand`·`hand-state`·`watch`를 걷어내고 A2A 바인딩만 남긴다.
+- **(가) A2A 데이터 모델 + 유닉스 소켓·ssh 사용자 정의 바인딩.** 기존 문이 나르는 NDJSON 위에 A2A 연산을
+  새 메서드로 추가한다. HTTP 바인딩은 만들지 않는다.
+- **(나) HTTP 바인딩 병행.** (가)에 더해 표준 바인딩 하나를 연다. (나-1) 기존 `--fleet-listen`에 경로 추가,
+  (나-2) 별도 리스너.
+- **(다) 전면 교체.** `hand`·`hand-state`·`watch`를 걷어내고 A2A 바인딩만 남긴다. ← **채택**
 
-### 4.2 비교
+### 4.2 비교 (첫 판의 중립 비교, 사실 갱신만 반영)
 
 | 기준 | (가) | (나) | (다) |
 |---|---|---|---|
-| 새 포트 | 없음 | (나-1) 없음, 기존 옵트인 포트 재사용 / (나-2) 하나 추가 | 바인딩 선택에 따름 |
-| 무포트 원칙(`ARCHITECTURE.ko.md:49`, `:1030-1036`) 문구 수정 | 불필요 | (나-1) "같은 일곱 메서드"를 "허용 목록의 메서드"로 고쳐야 함 / (나-2) 원칙 자체 개정 | 개정 |
-| 외부 A2A 클라이언트·SDK와 직접 통신 | 불가 (사용자 정의 바인딩은 표준 SDK가 모름) | 가능 — 단 승인 목록에 지문을 넣은 상대만 | 가능 |
-| §8.2 well-known 카드 | 불가, 직접 설정·레지스트리로만 | 가능하나 승인된 상대만 볼 수 있음 (핸드셰이크가 먼저 거름) | 가능 |
-| §7.2 CA 검증 SHOULD와의 관계 | 해당 없음(ssh) / 지문 고정 이탈 문서화 | 지문 고정 이탈을 **공개 표준 바인딩에서** 정당화해야 함. 일반 SDK가 자체서명 인증서 고정을 지원하는지 **(미검증)** | (나)와 같음 |
-| `wire_invariant_test.go:54` 추가 전용 계약 | 지킴 | 지킴 | **깸** |
-| 혼합 버전 운용 | 구 메서드 유지로 자연 지원 | 같음 | 전환 기간 동안 양쪽 모두 구현 필요, 끝나면 구버전과 단절 |
-| `door.go:53` 허용 목록 변경 | A2A 메서드 추가 | 같음 + HTTP 경로의 허용 규칙 | 전면 재작성 |
-| 유지 표면 | 와이어 메서드 군 하나 추가 | 바인딩 둘(사용자 정의 + 표준), §5.1 기능 동등 MUST가 둘 사이에 걸림 | 바인딩 하나 |
-| 공격면 | 현행과 같음 | 기존 TLS 문에 HTTP 라우터·JSON-RPC 파서가 붙음 | (나)와 같음 + 레거시 제거 |
-| 클라이언트 영향 (JetBrains `core`의 `HandServer` 등) | 없음 (구 메서드 유지) | 없음 | 모두 수정. 범위는 **(미검증)** |
+| 새 포트 | 없음 | (나-1) 없음 / (나-2) 하나 | 기본 루프백 하나 + 원격은 기존 옵트인 포트 |
+| 무포트 원칙 문구 수정 | 불필요 | (나-1) "같은 일곱 메서드" 문구 수정 / (나-2) 원칙 개정 | 개정(§7) |
+| 외부 A2A 클라이언트·SDK와 직접 통신 | 불가 | 가능 — 승인된 지문만 | 가능 — 승인된 지문만 |
+| §8.2 well-known 카드 | 불가 | 승인된 상대만 | 승인된 상대만 |
+| §7.2 CA 검증 SHOULD | 해당 없음(ssh) / 지문 고정 이탈 | 공개 표준 바인딩에서 지문 고정 이탈을 정당화 | (나)와 같음 |
+| `wire_invariant_test.go:54` 추가 전용 계약 | 지킴 | 지킴 | 위임 필드 두 개만 깸(§4.5) |
+| 혼합 버전 운용 | 구 메서드 유지로 자연 지원 | 같음 | 지원하지 않음. 명시적 거절과 안내(D4) |
+| `door.go:53` 허용 목록 | A2A 메서드 추가 | 같음 + HTTP 경로 규칙 | 메서드 허용 목록 → JSON-RPC 메서드 허용 목록으로 재작성 |
+| 유지 표면 | 와이어 메서드 군 추가 | 바인딩 둘, A2A 명세 §5.1 기능 동등 MUST가 둘 사이에 걸림 | 바인딩 하나 |
+| 공격면 | 현행과 같음 | TLS 문에 JSON-RPC 파서 추가 + 기존 표면 유지 | TLS 문에 JSON-RPC 파서, ssh 문·구 메서드 제거. 루프백 포트가 새로 생김 |
+| 클라이언트 영향 | 없음 | 없음 | Go 툴, VS Code, JetBrains 플러그인 수정(§4.6) |
 
-### 4.3 어느 선택지든 정해야 하는 것
+### 4.3 (다)를 택한 이유, (가)·(나)를 택하지 않은 이유
 
-| # | 결정 사항 | 고려할 사실 |
-|---|---|---|
-| D1 **포트** | (나)라면 `--fleet-listen` 재사용(나-1)인가 별도 리스너(나-2)인가. 기본값은 여전히 닫힘인가 | 현행 리스너는 옵트인이고 낯선 상대에게 아무것도 알려주지 않는다(`admitted.go` 머리 주석). 공개 카드 발견과 이 성질은 양립하지 않는다 |
-| D2 **인증** | ssh 바인딩의 Agent Card `securitySchemes`를 어떻게 적는가. mTLS 문은 `mtlsSecurityScheme` + 지문 고정을 어떻게 문서화하는가. 승인 목록 지문을 §13.1의 "호출자 권한 범위" 단위로 쓰는가 | `ListTasks`·`GetTask`·`CancelTask`는 호출자 범위로 잘라야 MUST(§13.1). 현행 영수증은 아는 사람이면 누구나 물을 수 있다 **(미검증 — 영수증과 요청자를 묶는 검사가 있는지 확인 안 함)** |
-| D3 **버전 협상** | A2A 지원을 어떻게 광고하는가 | 현행 `about` 핸드셰이크의 `caps`(`protocol.go:1165`)에 이름 하나를 추가하는 방식이 기존 관례와 맞는다 **(제안 이름: `a2a-v1`)**. A2A 쪽 버전은 `A2A-Version` 서비스 파라미터(§3.6). `ProtoVersion`(`protocol.go:1157`)을 올릴지는 별개 — 현행 주석상 "상대가 협상하는 능력이 생길 때" 올린다 |
-| D4 **혼합 버전 상호운용** | 아래 4.4의 네 경우 각각의 동작 | 문(door)을 돌리는 바이너리와 데몬 바이너리의 버전이 다를 수 있는지 **(미검증)** — 다를 수 있다면 문 허용 목록이 데몬보다 낡아 새 메서드를 거절하는 경우가 생긴다 |
-| D5 거절 표현 | `Hand` 거절을 오류로 낼지 `REJECTED` 태스크로 낼지 | 현행 주석은 "거절도 답이며 와이어에서 문장을 담는 곳은 `Err` 하나"라고 한다(`protocol.go:1185-1186`) |
-| D6 `looking` 확장의 `required` | 질문이 일로 실행될 위험 대 상호운용 | §4.6.3 |
-| D7 발행 연산 | `capability*`를 A2A로 옮기는가 | A2A에 대응 연산 없음 |
-| D8 취소 의미론 | 큐 대기분만인가, 진행 중 턴까지인가 | 현행 원격 취소 경로 없음 |
+- **(가)를 택하지 않은 이유.** 사용자 정의 바인딩은 표준 SDK가 모른다. A2A를 들여오는 목적이 "magi 밖의
+  에이전트와 같은 말을 쓰는 것"이라면 (가)는 데이터 모델 이름만 바꾸고 그 목적을 달성하지 못한다. 동시에
+  §12가 요구하는 사용자 정의 바인딩 명세 문서·상호운용 시험을 바인딩 둘(유닉스 소켓, ssh)에 대해 새로 짊어진다.
+- **(나)를 택하지 않은 이유.** 바인딩이 둘(사용자 정의 + 표준)이 되고, A2A 명세 §5.1의 기능 동등 MUST가 그 둘 사이에
+  영구히 걸린다. 구 메서드 `hand`·`hand-state`·`watch`도 남으므로 실제로는 **세 표면**을 유지하게 된다.
+  코드는 이미 로컬·원격 두 위임 경로를 하나로 합친 상태다(`across.go:130`의 "consolidation of the two hand-off
+  paths", `hand.go:311`). (나)는 합쳐 둔 것을 다시 셋으로 가른다. 경로가 여럿일 때 한쪽만 고치는 결함이 실제로
+  얼마나 났는지는 **(미검증)** — 결함 기록을 대조하지 않았다.
+- **(다)의 대가를 받아들이는 근거.** 구버전과의 단절은 "그럴듯한 오동작"이 아니라 **명시적 거절**로 드러나게
+  만들 수 있다(D4, §5.2) — 추가 전용 계약이 막으려던 것은 말없는 오동작이지 단절 자체가 아니다. 그리고 위임
+  표면이 하나가 되어, 로컬·원격·외부 SDK가 같은 코드 경로를 탄다. **로컬도 루프백 HTTPS로 강제하는 이유가
+  이것이다**: 로컬만 유닉스 소켓으로 남기면 그것이 곧 두 번째 바인딩이고, (나)의 문제가 로컬에서 되살아난다.
 
-### 4.4 혼합 버전 경우의 수 ((가)·(나) 기준)
+### 4.4 결정 사항 D1–D8 (확정)
 
-| 요청 측 | 수신 측 | 동작 |
-|---|---|---|
-| 신 | 신 | `about`의 `caps`에 `a2a-v1`**(제안 이름)** 이 있으면 A2A 메서드 사용 |
-| 신 | 구 | `caps`에 없음 → `hand`/`hand-state`/`watch`로 내려감. 현행 `PeerInfo.Supports`(`internal/adapter/daemon/client.go:369`)·`Client.PeerSupports`(`:60`) 관례 그대로 |
-| 구 | 신 | 구 메서드가 그대로 있으므로 변화 없음 |
-| 신 | 신 데몬 + 구 문 | 문이 새 메서드를 거절 → 요청 측은 거절 문장을 보고 구 메서드로 재시도해야 함. 이 경우를 "모르는 메서드"와 구분할 수 있는 신호가 현재 문 오류 문장뿐이다 (`fleetnet.go:148-149`) |
+| # | 결정 사항 | 확정 | 근거와 남은 위험 |
+|---|---|---|---|
+| D1 | **포트** | 바인딩은 `--fleet-listen` 리스너 하나. **로컬 루프백 리스너는 항상 켠다**: 주소 기본값 `127.0.0.1:0`(OS가 고른 포트), 실제 주소는 설정 디렉터리의 파일 **(제안 이름: `fleet-listen.addr`)** 과 발행 레코드 `daemon.Info`의 새 필드 **(제안 이름: `a2a`)** 로 알린다. 비루프백 주소는 지금처럼 `--fleet-listen <addr>`/`MAGI_FLEET_LISTEN`으로만 연다. 계정·머신당 리스너 하나 | 현행 `--fleet-listen`은 별도 실행 모드라(`run_dispatch.go:42`) 누군가 띄워야 한다. 첫 데몬이 없으면 띄우는 방식과 서비스로 상주시키는 방식 중 무엇으로 "항상"을 보장할지는 구현 단계 결정 **(미검증: 여러 데몬이 동시에 기동할 때의 경합)**. 공개 well-known 카드는 제공하지 않는다 |
+| D2 | **인증** | 로컬·원격 모두 mTLS + 지문 고정(현행 `VerifyAdmitted`, `admitted.go:142`). 로컬 호출자는 **이 머신의 신원 인증서**를 제시하고, 문은 자기 지문을 승인된 것으로 본다 **(제안)**. Agent Card `securitySchemes`에는 `mtlsSecurityScheme`(§4.5.6)만 싣는다. §13.1 호출자 범위 단위는 **상대 지문**: `SendMessage` 때 태스크에 호출자 지문을 묶고, 다른 지문의 `GetTask`·`SubscribeToTask`·`CancelTask`는 `TaskNotFoundError`, `ListTasks`는 자기 지문 것만 | 현행 영수증에는 요청자 결속이 없으므로(§1.6) 새로 생기는 보호다. 한계: 한 머신의 모든 로컬 호출자(Go 툴, 편집기)가 같은 지문을 쓰므로 로컬 안에서는 서로의 태스크가 보인다 — 현행(영수증만 알면 누구나)보다 좁지만 프로세스 단위는 아니다. JVM·Node.js의 TLS 1.3 클라이언트가 ed25519 인증서를 제시할 수 있는지 **(미검증)** — 안 되면 편집기 클라이언트 인증 방식을 다시 정해야 한다(§5 0단계의 게이트) |
+| D3 | **버전 협상** | A2A 쪽은 `A2A-Version` HTTP 헤더(§3.6). `1.0`만 받는다. 헤더가 비어 있으면 명세상 0.3으로 해석해야 하므로(§3.6.2) `VersionNotSupportedError`로 거절한다. magi 쪽 `ProtoVersion`(`protocol.go:1157`)은 **2로 올린다** — 이 값은 유닉스 소켓 UI 프로토콜의 `about` 핸드셰이크에 실리므로, 위임 메서드가 사라졌다는 사실을 UI 클라이언트가 알 수 있다. `caps`에서 위임 관련 이름은 빼고 A2A 엔드포인트 존재는 caps가 아니라 발행 레코드(D1)로 알린다 | `caps`에 지금 어떤 이름들이 있는지와 위임 관련 이름이 있는지는 **(미검증)** — `capsOf`(`doors.go:1031`) 본문을 대조하지 않았다 |
+| D4 | **혼합 버전** | 상호운용하지 않는다. **모든 단절 지점에서 "상대가 구버전/신버전이니 magi를 올려라"를 상대가 읽을 수 있는 형식으로 말한다.** 구 클라이언트에게는 구 형식(`Response{Err: …}`)으로, 신 클라이언트에게는 JSON-RPC 오류로. 경우별 동작은 §5.2 표 | 구 형식으로 안내하려면 신 바이너리가 `/fleet` 경로와 `--fleet-door` 모드를 **거절 전용 묘비**로 남겨야 한다(§5 4단계). 묘비 제거 시점은 범위 밖 |
+| D5 | **거절 표현** | `Hand` 거절은 **JSON-RPC 오류**로 낸다. `REJECTED` 태스크로 만들지 않는다. 오류의 `data`에 A2A `ErrorInfo`를 싣고 **(미검증: JSON-RPC 바인딩에서 `ErrorInfo`를 싣는 자리는 명세 절을 대조하지 않았다)** `reason`은 **(제안 이름)** `MAGI_COMPANION_REFUSED`, 메시지는 현행 거절 문장 그대로 | 거절은 영수증이 발급되기 전에 일어난다(`doors.go:739`에서 `Hand`가 오류를 돌려주면 id가 없다). 태스크 id 없이 `REJECTED` 태스크를 만들면 조회할 수 없는 태스크가 생긴다. 현행 주석의 "거절도 답이며 문장을 담는 곳은 하나"(`protocol.go:1185-1186`)와도 맞는다. 정확한 A2A 오류 코드 값 선택은 **(미검증)** |
+| D6 | **`looking` 확장** | `required: true`. 확장을 선언하지 않은 클라이언트의 요청은 `ExtensionSupportRequiredError`로 거절 **(미검증: 오류 이름은 §3.3.4 목록에서 구현 시 재대조)** | `required: false`면 확장을 모르는 외부 클라이언트의 "질문"이 **일로** 실행된다(§4.6.3). 쓰기 턴이 질문으로 위장되는 것보다, 외부 SDK가 헤더 하나를 더 보내야 하는 쪽이 싸다. magi끼리는 모두 신버전이므로(D4) 상호운용 비용이 없다 |
+| D7 | **발행 연산** | `capabilities`·`capability`는 Agent Card `skills`로 옮긴다(설명은 카드에). `capability-call`은 A2A 확장 **(제안 이름: `https://github.com/sayaya1090/magi/a2a/ext/capability/v1`)** 아래의 JSON-RPC 메서드 **(제안 이름: `magi/capabilityCall`)** 로 둔다 | 단일 바인딩 원칙상 구 메서드로 남길 수 없다. A2A 확장이 새 RPC 메서드를 정의해도 되는지는 §4.6에서 **(미검증)** — 허용되지 않으면 `capability-call`을 `SendMessage`의 `DataPart`로 실어 보내는 안으로 바꾼다. |
+| D8 | **취소 의미론** | `CancelTask`는 **큐 대기분만** 취소(`TASK_STATE_CANCELED`). 진행 중 턴은 `TaskNotCancelableError` | 진행 중 턴은 수신자 워크스페이스에 쓰는 중일 수 있고, 원격에서 턴을 끊는 경로는 지금 없다(`Taker`에 취소 메서드 없음, `protocol.go:1183-1208`; 요청 측 `cancel`은 로컬 context일 뿐, `across.go:79-80`, `:240`). 진행 중 취소는 별도 제안으로 넘긴다. 큐에서 빼는 내부 연산 이름은 **(제안 이름: `Taker.Withdraw`)** |
 
-(다)는 "신-구", "구-신" 두 줄이 단절된다.
+### 4.5 와이어 추가 전용 계약의 처리: 폐기가 아니라 **범위 축소 + 새 계약**
+
+- `TestWireStructsAreAdditiveOnly`(`wire_invariant_test.go:54`)는 **유지한다.** `Request`·`Response`는 위임이
+  사라져도 유닉스 소켓 UI 프로토콜(콘솔·VS Code·JetBrains)이 계속 쓰고, `cluster.Member`·`daemon.Info`는
+  머신 간·빌드 간 계약으로 그대로 남는다(시험 주석 `:63-65`). 이 계약을 폐기하면 위임과 무관한 표면의
+  보호까지 잃는다.
+- 고정 목록에서 **위임 전용 이름 둘만** 지운다: `Request`의 `"looking"`(`:56`), `Response`의 `"handover"`(`:59`).
+  지우는 커밋은 컷오버 커밋 하나로 한정하고, 시험 안에 이 문서를 가리키는 주석으로 "의도된 단 한 번의
+  파기"임을 적는다. 이 두 이름은 다른 메서드가 재사용하지 않도록 **예약 목록** **(제안 이름: `retiredFields`)** 으로
+  옮겨, 같은 이름이 다른 뜻으로 되살아나면 실패하게 한다 — 구 클라이언트가 그 이름을 옛 뜻으로 읽기 때문이다.
+- `daemon.Info`에는 D1의 엔드포인트 필드를 **추가**한다(계약 안에서 허용).
+- 위임 와이어의 새 계약은 **A2A 골든**(§5.1)이다: 바인딩 버전(`A2A-Version: 1.0`)이 같은 동안 골든의 필드를
+  지우거나 이름을 바꾸면 실패. 같은 철학(말없는 오동작 금지)을 A2A 쪽으로 옮긴 것이다.
+
+### 4.6 클라이언트 수정 범위 (코드 대조)
+
+`hand`·`hand-state`·`watch`를 와이어에서 직접 쓰는 곳 전부. `grep`으로 Go·Kotlin·TypeScript·JavaScript 소스
+전체를 찾았다(`node_modules` 제외).
+
+| 클라이언트 | 위치 | 쓰는 메서드 | 바꿀 내용 |
+|---|---|---|---|
+| Go 요청 측 툴 (`hand_off`) | `internal/adapter/tool/companion/hand.go:311`, `across.go:68-337` | hand, watch, hand-state | `daemon.Client` 대신 A2A JSON-RPC 클라이언트 **(제안 이름: `a2a.Client`)**. `SendStreamingMessage` 한 호출로 접수+구독. 끊기면 `SubscribeToTask` 재호출(스냅숏이 오므로 유실 없음), 폴링 폴백은 `GetTask` |
+| Go 데몬 클라이언트 | `internal/adapter/daemon/client.go:69`, `:82-85`, `:320` | 셋 다 | 메서드 제거. `PeerSupports`(`:60`)·`PeerInfo.Supports`(`:369`)는 위임 판단에 쓰지 않게 된다 |
+| Go 데몬 서버 | `doors.go:114-115`(press 표), `:166-167`, `:732-751`; `streams.go:62`, `:255-292` | 셋 다 | 디스패치에서 제거. `Taker`는 문(door) 프로세스가 내부 중계로만 부른다(§5 2단계) |
+| Go 문 | `cmd/magi/door.go:53`, `:71-73`, `:146`; `cmd/magi/fleetnet.go:122-182`, `:358` | 셋 다 | `/fleet`·ssh 문은 거절 전용 묘비로(D4). 새 경로 **(제안 이름: `/a2a/<컴패니언>`)** 추가 |
+| Go `Taker` 구현 | `cmd/magi/hand.go:388-475` | — | 영 상태 스냅숏 보정, 종료 태스크 구독 거절, 호출자 지문 결속, `Queued`·`Withdraw`(제안 이름) |
+| VS Code | `clients/vscode/src/ide/handoff.ts:77`(hand), `:105`(hand-state); 타입 `clients/vscode/src/core/protocol.ts:280-282` | hand, hand-state | 유닉스 소켓 `exchange` 대신 루프백 HTTPS JSON-RPC. 머신 신원 인증서 적재(D2) |
+| JetBrains | `clients/jetbrains/plugin/intellij/src/main/kotlin/dev/sayaya/magi/ide/ui/PlanToolWindow.kt:834`(hand-state), `:884`(hand); 타입 `clients/jetbrains/plugin/core/src/main/kotlin/dev/sayaya/magi/ide/model/Wire.kt:308`(`handover`), `:326`(`Handover`); 시험 `CompanionTest.kt:255-262` | hand, hand-state | VS Code와 같음. 거절 처리(`PlanToolWindow.kt:839-843`)는 D5의 JSON-RPC 오류로 |
+
+**수정 대상이 아님 (이름만 같음)**:
+
+- JetBrains `HandServer`(`clients/jetbrains/plugin/core/src/main/kotlin/dev/sayaya/magi/ide/transport/HandServer.kt`)는
+  IDE 플랫폼 도구를 데몬에 노출하는 **루프백 HTTP MCP 서버**다(머리 주석: `initialize`, `tools/list`, `tools/call` 등
+  MCP 메서드 넷만 구현). 컴패니언 위임 `hand`와 무관하다. `docs/proposals/ide-tools-2026-09-09.md:137`도 같은 서버로 적는다. 첫 판 §4.2가 이를 영향 대상으로 적은 것은 잘못이었다.
+- Office 애드인(`clients/excel|powerpoint|word/addin/src/usecase/HandRole.js` 등)의 `'hand'`는 역할 이름
+  (`'hand'|'viewer'`)이다. 위임 와이어를 쓰지 않는다.
+- 웹 콘솔(`clients/web`)에서는 세 메서드 사용처를 찾지 못했다.
+- 위 클라이언트의 문서(`clients/vscode/docs/*`, `clients/jetbrains/docs/TESTING.ko.md` 등)에 위임 서술이 있는지는
+  **(미검증)** — 구현 단계에서 함께 고친다.
 
 ---
 
-## 5. 단계별 이행 계획
+## 5. 컷오버 계획
 
-선택지에 따라 끝나는 단계가 다르다. (가)는 3단계까지, (나)는 4단계까지, (다)는 5단계까지 간다.
+병행 운영 기간을 두지 않는다. 새 경로를 **기본값이 꺼진 상태로 다 만들어 시험한 뒤, 한 릴리스에서 켜면서
+구 경로를 거절 전용 묘비로 바꾼다.** 구·신 위임이 동시에 살아 있는 릴리스는 없다.
 
 ```mermaid
 flowchart TD
-    P0[0단계: 바인딩 명세 문서와 골든 파일] --> P1[1단계: Handover-Task 변환 계층]
-    P1 --> P2[2단계: 와이어에 A2A 메서드 추가, caps 광고, 문 허용 목록]
-    P2 --> P3[3단계: hand_off 툴이 caps 보고 A2A 우선 사용]
-    P3 --> P4[4단계: HTTP 바인딩]
-    P4 --> P5[5단계: 구 메서드 제거]
+    P0[0단계: 게이트 확인 - 편집기 ed25519 mTLS, 확장 메서드 허용] --> P1[1단계: 변환 계층과 A2A 골든]
+    P1 --> P2[2단계: 문에 JSON-RPC 경로, 기본 꺼짐]
+    P2 --> P3[3단계: 클라이언트 전부 전환, 기본 꺼짐]
+    P3 --> P4[4단계: 컷오버 릴리스 - 켜고, 구 경로를 묘비로]
+    P4 --> P5[5단계: 정리 - 데몬 디스패치 제거]
 ```
 
-| 단계 | 내용 | 와이어 변화 | 검증 |
+| 단계 | 내용 | 사용자에게 보이는 변화 | 검증 |
 |---|---|---|---|
-| 0 | 바인딩 명세 문서(§12.1 문서화 MUST), 바인딩 URI 확정, A2A JSON 골든 파일 작성 | 없음 | 골든 파일이 A2A `a2a.proto` 기준 JSON 형식과 맞는지 검사 — 검사 도구는 미정 **(미검증: 공식 JSON 스키마는 빌드 산출물이며 저장소에 커밋되지 않는다고 §1.4가 적음)** |
-| 1 | `Handover` ↔ `Task`/`StreamResponse` 순수 변환. 필요 시 `Handover`에 `queued`**(제안 이름)** 추가 | 필드 추가만 | 변환 단위 시험 + 골든 비교. `TestWireStructsAreAdditiveOnly`에 새 필드 이름을 고정 목록으로 추가 |
-| 2 | 데몬에 A2A 메서드 추가(이름은 JSON-RPC 이름 그대로 `SendMessage` 등을 쓸지, 소문자 하이픈 관례를 따를지 결정), `capsOf`에 광고, `doorAllows`에 추가, `CancelTask`·`ListTasks` 구현 | 메서드·필드 추가만 | 아래 혼합 버전 시험 행렬 |
-| 3 | `companion` 툴이 `caps`를 보고 A2A 경로를 고르고, 없으면 구 경로 | 없음 | 4.4의 네 경우 각각 통합 시험 |
-| 4 | (나) 전용: 표준 바인딩 하나를 `--fleet-listen`(또는 별도 리스너)에 | HTTP 경로 추가 | §5.1 기능 동등: 같은 요청을 두 바인딩에 보내 같은 Task를 받는지 |
-| 5 | (다) 전용: 구 메서드 제거 | **추가 전용 계약 파기** | `wire_invariant_test.go`의 고정 목록 수정이 필요하다는 것 자체가 리뷰 대상 |
+| 0 | **게이트.** (a) JVM·Node.js TLS 1.3 클라이언트가 ed25519 클라이언트 인증서를 제시하는지 시제품으로 확인(D2). (b) A2A 확장이 RPC 메서드를 정의해도 되는지 명세 재대조(D7). (c) JSON-RPC 바인딩 식별 값·오류 코드 표를 명세에서 옮겨 적음 | 없음 | 하나라도 막히면 해당 D를 고치고 이 문서를 개정한 뒤 진행 |
+| 1 | `Handover` → `Task`/`StreamResponse` 순수 변환. 영 상태 스냅숏 보정, 종료 태스크 판정, `Queued`(제안 이름). A2A 골든 작성 | 없음 | 변환 단위 시험 + 골든(§5.1) |
+| 2 | 문(`fleetServe`)에 `/a2a/<컴패니언>`(제안 이름) JSON-RPC 경로. 문 → 데몬 중계는 유닉스 소켓 위 내부 메서드 **(제안 이름: `a2a-relay`)**. 호출자 지문 결속, `CancelTask`(큐 대기분), `ListTasks`. 로컬 루프백 리스너 기동 경로. **기본 꺼짐** 플래그 **(제안 이름: `MAGI_A2A`)** | 없음(꺼짐) | 신-신 통합 시험: 로컬 루프백, 원격 mTLS 각각에서 §3.1 연산 전부 |
+| 3 | Go 툴·VS Code·JetBrains를 플래그 아래에서 A2A 클라이언트로 전환(§4.6) | 없음(꺼짐) | 각 클라이언트의 기존 위임 시험을 A2A 경로로 이식(예: `CompanionTest.kt:255-262`) |
+| 4 | **컷오버 릴리스.** 플래그 제거(항상 켜짐). `/fleet`의 위임 메서드와 `--fleet-door`는 **거절 전용 묘비**로: 구 형식 `Response{Err}`로 "이 머신은 A2A v1만 받는다, magi를 올려라"를 답한다. 유닉스 소켓의 `hand`·`hand-state`·`watch`도 같은 안내 오류. `ProtoVersion` 2(D3). `wire_invariant_test.go` 목록 정리(§4.5). `docs/ARCHITECTURE.ko.md` 개정(§7) | 구버전 상대와의 위임이 **안내 문장과 함께** 실패한다 | §5.2 혼합 버전 행렬 전부 |
+| 5 | 데몬 쪽 `answerHand`·`streamWatch` 본체와 `daemon.Client`의 세 메서드 삭제. `about`·`capabilities` 등 남는 메서드만 유닉스 소켓 UI 프로토콜에 남김 | 없음 | 4단계 행렬 재실행. 묘비 자체의 제거 시점은 범위 밖 |
 
 ### 5.1 와이어 골든
 
-- 대상: `SendMessage` 요청·응답, `GetTask` 응답의 상태 다섯 가지(SUBMITTED/WORKING/COMPLETED/FAILED/REJECTED),
-  `SubscribeToTask` 스트림 한 벌(스냅숏 → 상태 갱신 → 종료), 오류 응답 각 A2A 오류 유형별 하나.
-- 위치 **(제안 이름)**: `internal/adapter/daemon/testdata/a2a/*.golden.json`.
-- 규칙: 골든은 바이트 비교가 아니라 JSON 의미 비교로 한다(필드 순서 무관). 바인딩 URI가 바뀌지 않는 한
-  골든의 필드를 지우거나 이름을 바꾸면 실패 — 현행 추가 전용 시험과 같은 철학.
+- 대상: `SendMessage` 요청·응답(즉시/차단 두 모드), `GetTask` 응답의 상태 다섯 가지
+  (SUBMITTED/WORKING/COMPLETED/FAILED/CANCELED), `SubscribeToTask` SSE 한 벌(스냅숏 → 상태 갱신 → 종료),
+  `CancelTask` 성공·`TaskNotCancelableError`, 오류 응답은 A2A 오류 유형별 하나와 D4·D5의 magi 안내 오류.
+- 위치 **(제안 이름)**: `internal/adapter/a2a/testdata/*.golden.json`.
+- 규칙: 바이트 비교가 아니라 JSON 의미 비교(필드 순서 무관). `A2A-Version`이 같은 동안 필드 삭제·개명은 실패.
 
-### 5.2 혼합 버전 시험
+### 5.2 혼합 버전 시험: 명시적 거절과 안내
 
-- 행렬: 4.4의 네 경우 × 경로 셋(로컬 소켓, ssh 문, mTLS 문).
-- 구 쪽은 "A2A caps를 광고하지 않는 가짜 엔진"으로 흉내 낸다. `wire_invariant_test.go`의 `handshakeEngine`
-  (`:73`)이 이미 같은 방식의 가짜다.
-- 확인할 것: (1) 신→구에서 A2A 메서드를 한 번도 보내지 않는다, (2) 구→신에서 `hand`/`hand-state`/`watch`
-  응답이 바이트 수준으로 이전과 같다, (3) 신 데몬 + 구 문에서 거절 후 구 경로로 내려가 답을 받는다.
+상호운용이 아니라 **"말없이 틀리지 않는가"** 를 본다. 모든 칸의 합격 기준은 같다: (1) 위임이 일어나지 않는다,
+(2) 사람이 읽는 곳(모델의 툴 결과, 편집기 알림, 로그)에 **어느 쪽이 구버전인지와 "magi를 올려라"** 가 나온다,
+(3) 기다림이 시한 없이 걸리지 않는다.
+
+| 요청 측 | 수신 측 / 경로 | 기대 동작 |
+|---|---|---|
+| 신 | 구 문, mTLS (`/a2a` 없음 → HTTP 404) | 신 클라이언트가 404를 "상대 magi가 A2A 이전 버전"으로 번역해 툴 결과에 적는다. 재시도하지 않는다 |
+| 신 | 구 머신, ssh만 열린 상대 | 신 클라이언트는 ssh로 위임하지 않는다. 승인 목록에 `host:port`가 없는 상대에게는 "상대가 `--fleet-listen`을 열고 magi를 올려야 한다"를 적는다 |
+| 구 | 신 문, mTLS `/fleet` + `{"method":"hand"}` | 묘비가 `Response{Err:"…A2A v1 only; upgrade magi…"}`로 답한다. 구 클라이언트가 `Err`를 그대로 툴 결과에 싣는다는 것은 `across.go:93`의 주석("the reasons a companion cannot take work are the same sentences the local path…")에 기댄 추정 **(미검증 — 구 바이너리 시험으로 확인할 칸)** |
+| 구 | 신 머신, ssh `--fleet-door` | 묘비 모드가 첫 요청에 같은 `Err` 한 줄을 쓰고 끝난다 |
+| 구 편집기 | 신 데몬, 유닉스 소켓 `hand`/`hand-state` | 같은 안내 `Err`. JetBrains는 `!r.ok` 분기에서 접수를 종결 처리한다(`PlanToolWindow.kt:839-843`) — 무한 폴링이 아님을 확인 |
+| 신 | 신 문 + **구 데몬**(데몬이 재시작 전) | 문의 `a2a-relay`(제안 이름)를 구 데몬이 모른다 → 문이 JSON-RPC 오류로 "이 컴패니언을 재시작하라"를 돌려준다 |
+| 신 | 신, `A2A-Version` 헤더 없음(외부 0.3 클라이언트) | `VersionNotSupportedError`(D3) |
+| 외부 SDK | 신, `looking` 확장 미선언 | D6의 확장 필수 오류 |
+
+- 경로 축: 로컬 루프백, 원격 mTLS. ssh는 묘비 칸만.
+- 구 쪽은 실제 구 바이너리(`99d5346cd` 빌드) 또는 현행 `wire_invariant_test.go`의 `handshakeEngine`(`:73`)처럼
+  구 응답을 흉내 내는 가짜로 만든다. 묘비 문장이 구 클라이언트에서 실제로 사람에게 보이는지는 가짜가 아니라
+  **구 바이너리로** 한 번은 확인한다.
 
 ---
 
 ## 6. 범위 밖
 
-- Push notification(웹훅). 상대에게 역방향 HTTP 연결을 요구하므로 세 선택지 모두 `pushNotifications: false`를 전제로 했다.
-- 콘솔(`clients/web`)·편집기 클라이언트의 로컬 표면. 이 문서는 머신·컴패니언 사이의 위임만 다룬다.
-- 승인 목록·초대(`/fleet/join`) 흐름의 변경.
+- Push notification(웹훅). 상대에게 역방향 HTTP 연결을 요구한다.
+- 진행 중 턴의 원격 취소(D8).
+- 콘솔(`clients/web`)·편집기의 유닉스 소켓 UI 프로토콜 자체. 위임 메서드가 빠지는 것 외에는 그대로다.
+- 승인 목록·초대(`/fleet/join`) 흐름의 변경. 로컬 자기 지문 승인(D2)만 예외.
+- 묘비의 제거 시점.
+
+---
+
+## 7. `docs/ARCHITECTURE.ko.md` 개정안
+
+컷오버 릴리스(§5 4단계)와 같은 커밋에서 바꾼다. 이 문서 변경에서는 아직 바꾸지 않는다.
+
+### 7.1 `:49`
+
+현행:
+
+> 둘째, **임의의 네트워크 포트를 열지 않습니다** — UI는 로컬 유닉스 도메인 소켓으로 통신하고, 머신 간 통신은
+> ssh를 경유하므로 magi는 별도의 인증 자격증명을 직접 보관하거나 외부 포트를 노출하지 않습니다.
+
+개정안:
+
+> 둘째, **포트는 하나, 문은 하나입니다** — UI는 로컬 유닉스 도메인 소켓으로 통신하고, 컴패니언 사이의 위임은
+> 로컬이든 머신 간이든 A2A(JSON-RPC 2.0) 하나로, `--fleet-listen` 문의 HTTPS를 지납니다. 기본값으로 열리는 것은
+> 루프백(127.0.0.1) 하나뿐이며, 외부 주소는 사람이 `--fleet-listen`으로 열 때만 열립니다. 어느 쪽이든 상대는
+> 사람이 손으로 승인한 지문을 가진 머신뿐이고, 승인되지 않은 상대는 TLS 핸드셰이크에서 끝나 아무것도 알지
+> 못합니다. magi가 갖는 자격증명은 머신 신원 키 하나입니다.
+
+### 7.2 `:1030-1036`
+
+현행:
+
+> - **머신을 건너는 문은 하나이고 그것은 ssh다**(`--fleet-door`; `--relay`는 자기 머신용 넓은 파이프). 원격
+>   컴패니언은 `magi --fleet-door`로 들어가는 ssh 파이프로 닿고, 그 문은 데몬 프로토콜의 일곱 메서드 `about`,
+>   `hand`, `hand-state`, `watch`, `capabilities`, `capability`, `capability-call`을 전달합니다. `watch`가
+>   스트리밍하는 하나입니다: … magi는 머신 간에 자기 포트를 열지 않고 자기 자격증명을 갖지 않습니다 — 보안
+>   경계는 ssh(또는 같은 일곱 메서드를 전달하는 지문 고정 TLS 문)다.
+
+개정안:
+
+> - **위임의 문은 하나이고 그것은 지문 고정 TLS 위의 A2A다**(`--fleet-listen`; `--relay`는 자기 머신용 넓은
+>   파이프로 그대로). 컴패니언은 로컬이든 원격이든 `https://<주소>/a2a/<컴패니언>`의 JSON-RPC 2.0으로 닿고,
+>   그 문은 A2A v1.0의 태스크 연산(`SendMessage`, `SendStreamingMessage`, `GetTask`, `SubscribeToTask`,
+>   `CancelTask`, `ListTasks`)과 magi 확장 둘(`looking`, 발행 연산)만 받습니다. `SubscribeToTask`가 스트리밍하는
+>   하나입니다: 먼 데몬이 변화를 요청자가 연 연결로 SSE로 밀어 내려보내므로, 핸드오프의 답은 폴링 시계가 아니라
+>   일어난 순간에 도착합니다. 루프백 리스너는 항상 열리고 외부 주소는 옵트인입니다. 보안 경계는 승인 목록의
+>   지문이고, 태스크는 그것을 맡긴 지문에게만 보입니다. 구버전 magi의 `hand`·`hand-state`·`watch`와 ssh 문은
+>   업그레이드를 안내하는 거절로만 답합니다.
+
+(위 개정안의 경로 `/a2a`와 "magi 확장 둘"은 이 문서의 **(제안 이름)** 을 따른다. 구현에서 이름이 바뀌면 함께 바꾼다.)
