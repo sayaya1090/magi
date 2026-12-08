@@ -1,0 +1,59 @@
+{
+  "headers": {
+    "A2A-Extensions": "https://github.com/sayaya1090/magi/a2a/ext/looking/v1",
+    "A2A-Version": "1.0"
+  },
+  "request": {
+    "id": 1,
+    "jsonrpc": "2.0",
+    "method": "SendMessage",
+    "params": {
+      "configuration": {
+        "returnImmediately": true
+      },
+      "message": {
+        "extensions": [
+          "https://github.com/sayaya1090/magi/a2a/ext/looking/v1"
+        ],
+        "messageId": "msg-1",
+        "metadata": {
+          "https://github.com/sayaya1090/magi/a2a/ext/looking/v1": {
+            "looking": true
+          },
+          "magiLabel": "alice@laptop"
+        },
+        "parts": [
+          {
+            "text": "is the build green?"
+          }
+        ],
+        "role": "ROLE_USER"
+      }
+    }
+  },
+  "response": {
+    "id": 1,
+    "jsonrpc": "2.0",
+    "result": {
+      "task": {
+        "contextId": "ctx-1",
+        "id": "r-1",
+        "status": {
+          "message": {
+            "contextId": "ctx-1",
+            "messageId": "r-1-6b641ddca768",
+            "parts": [
+              {
+                "text": "not started yet — it is 2 of 3 waiting, and this companion does one at a time"
+              }
+            ],
+            "role": "ROLE_AGENT",
+            "taskId": "r-1"
+          },
+          "state": "TASK_STATE_SUBMITTED",
+          "timestamp": "2026-12-08T09:00:00.000Z"
+        }
+      }
+    }
+  }
+}

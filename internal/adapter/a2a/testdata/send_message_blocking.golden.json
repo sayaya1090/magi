@@ -1,0 +1,56 @@
+{
+  "headers": {
+    "A2A-Extensions": "https://github.com/sayaya1090/magi/a2a/ext/looking/v1",
+    "A2A-Version": "1.0"
+  },
+  "request": {
+    "id": 2,
+    "jsonrpc": "2.0",
+    "method": "SendMessage",
+    "params": {
+      "message": {
+        "extensions": [
+          "https://github.com/sayaya1090/magi/a2a/ext/looking/v1"
+        ],
+        "messageId": "msg-2",
+        "metadata": {
+          "https://github.com/sayaya1090/magi/a2a/ext/looking/v1": {
+            "looking": false
+          },
+          "magiLabel": "alice@laptop"
+        },
+        "parts": [
+          {
+            "text": "fix the flaky test in internal/x"
+          }
+        ],
+        "role": "ROLE_USER"
+      }
+    }
+  },
+  "response": {
+    "id": 2,
+    "jsonrpc": "2.0",
+    "result": {
+      "task": {
+        "artifacts": [
+          {
+            "artifactId": "r-1-answer",
+            "name": "answer",
+            "parts": [
+              {
+                "text": "the build is green"
+              }
+            ]
+          }
+        ],
+        "contextId": "ctx-1",
+        "id": "r-1",
+        "status": {
+          "state": "TASK_STATE_COMPLETED",
+          "timestamp": "2026-12-08T09:00:00.000Z"
+        }
+      }
+    }
+  }
+}
