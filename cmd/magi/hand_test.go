@@ -291,7 +291,8 @@ func (ar *arrival) publish(name, sid string) (*daemon.Client, *daemon.Receipts) 
 	eng := takingEngine{live: &ar.live, handover: handover{
 		work: ar.work,
 		at:   newWhere(session.SessionID(sid)), workdir: wd, configDir: ar.cfgDir, receipts: receipts,
-		mine: newSideSessions(), queued: newWaiting(func(n int, handling bool) {
+		tasks: newA2ATasks(),
+		mine:  newSideSessions(), queued: newWaiting(func(n int, handling bool) {
 			ar.carried.Lock()
 			defer ar.carried.Unlock()
 			ar.carried.waiting, ar.carried.handling = n, handling

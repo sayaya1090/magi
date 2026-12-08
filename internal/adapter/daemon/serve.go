@@ -335,6 +335,12 @@ func serveConn(ctx context.Context, eng Engine, conn net.Conn, home string, stop
 			}
 			continue
 		}
+		// The A2A relay, when this process opened it — see relay.go for why it is not a table entry.
+		// It takes the connection and does not give it back: one relay per connection.
+		if relaying(req) {
+			serveRelay(ctx, eng, req, enc, sc)
+			return
+		}
 		if st, ok := streams[req.Method]; ok {
 			if st.run(ctx, eng, req, wire{enc: enc, sc: sc, home: home, stop: stop, restart: restart}) == done {
 				return

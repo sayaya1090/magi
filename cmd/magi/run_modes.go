@@ -270,7 +270,7 @@ func runDaemonMode(p daemonModeParams) int {
 	// directory would be a way to run commands anywhere on this machine from a page.
 	taking := handover{work: a, at: newWhere(sid), workdir: wd, configDir: plat.ConfigDir(),
 		receipts: daemon.NewReceipts(), mine: newSideSessions(), rooms: newSideSessions(),
-		minutes: newSideSessions(),
+		minutes: newSideSessions(), tasks: newA2ATasks(),
 		// What it is carrying goes into this companion's own published record, which is where
 		// every roster reads it from — including one on another machine, a gossip round later.
 		queued: newWaiting(func(n int, handling bool) {
@@ -322,6 +322,12 @@ func runDaemonMode(p daemonModeParams) int {
 			}
 		}
 	}()
+	// A2A, behind its flag (a2adoor.go). Opened before Serve so the first connection already sees
+	// it; the loopback door is competed for by every daemon of the account and held by one.
+	if a2aOn() {
+		daemon.OpenRelay(true)
+		go a2aLoopback(cronCtx, plat.ConfigDir(), thisHost(), sockPath, os.Stderr)
+	}
 	a.EnableBackgroundReconciliation()
 	serveErr := serving.Serve(dctx, daemonEngine{
 		App: a, workdir: wd, handover: taking, configDir: plat.ConfigDir(), obs: p.obs, theme: cfg.Theme,

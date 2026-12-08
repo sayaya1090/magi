@@ -55,9 +55,21 @@ const fleetCrossTimeout = 30 * time.Second
 
 // fleetServe answers admitted machines until ctx ends.
 func fleetServe(ctx context.Context, addr, configDir, host string, errOut io.Writer) int {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		fmt.Fprintln(errOut, "magi:", err)
+		return 1
+	}
+	return fleetServeOn(ctx, ln, configDir, host, errOut)
+}
+
+// fleetServeOn is fleetServe on a listener somebody already opened — a test's, on a port the OS
+// chose. It owns ln from here on.
+func fleetServeOn(ctx context.Context, ln net.Listener, configDir, host string, errOut io.Writer) int {
 	id, err := identity.Load(configDir, host)
 	if err != nil {
 		fmt.Fprintln(errOut, "magi: no fleet identity:", err)
+		ln.Close()
 		return 1
 	}
 	mux := http.NewServeMux()
@@ -74,6 +86,11 @@ func fleetServe(ctx context.Context, addr, configDir, host string, errOut io.Wri
 	mux.HandleFunc(fleetJoinPath, func(w http.ResponseWriter, r *http.Request) {
 		fleetJoinHandle(w, r, configDir, id)
 	})
+	// A2A, only when switched on (a2adoor.go). Off, the route does not exist and /a2a/… is the 404
+	// it always was — which is also what a newer client reads as "that machine is older".
+	if a2aOn() {
+		mux.Handle(a2aPath, a2aDoor{configDir: configDir, caller: a2aRemoteCaller(configDir)})
+	}
 	srv := &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
@@ -86,11 +103,6 @@ func fleetServe(ctx context.Context, addr, configDir, host string, errOut io.Wri
 			ClientAuth:            tls.RequireAnyClientCert,
 			VerifyPeerCertificate: identity.VerifyAdmittedOrInviting(configDir),
 		},
-	}
-	ln, err := net.Listen("tcp", addr)
-	if err != nil {
-		fmt.Fprintln(errOut, "magi:", err)
-		return 1
 	}
 	go func() {
 		<-ctx.Done()
