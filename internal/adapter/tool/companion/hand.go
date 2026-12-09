@@ -78,6 +78,9 @@ type Hand struct {
 	// to, and hand_off then refuses a target elsewhere rather than pretending the cluster is one
 	// filesystem.
 	Reach Reach
+	// A2A finds a companion's A2A endpoint (stage 3, behind MAGI_A2A). nil, or an answer of no
+	// endpoint, is the older way through Reach; one handoff never uses both.
+	A2A ReachA2A
 	// Roster is who there is, one line each, asked for every time the description is built.
 	//
 	// A function and not a string, because a description is rebuilt on every step and this list

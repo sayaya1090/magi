@@ -76,6 +76,15 @@ func (h Hand) handAcross(ctx context.Context, target fleet.Agent, a asked, env p
 		return errText(target.Name + " is on a machine that never said how to reach it, so there " +
 			"is no way to hand it anything")
 	}
+	if h.A2A != nil {
+		acl, aerr := h.A2A(ctx, target.Host, target.Socket)
+		if aerr != nil {
+			return errText(fmt.Sprintf("could not reach %s on %s: %v", target.Name, target.Host, aerr))
+		}
+		if acl != nil {
+			return h.handA2A(ctx, acl, target, a, env)
+		}
+	}
 	cctx, cancel := context.WithTimeout(ctx, crossTimeout)
 	defer cancel()
 	cl, err := h.Reach(cctx, target.Host, target.Socket)
@@ -123,6 +132,13 @@ func (h Hand) handAcross(ctx context.Context, target fleet.Agent, a asked, env p
 		"answer will be named when it arrives. Carry on with the rest of your task — it comes back "+
 		"here on its own, quoting what you asked. Do not wait for it and do not send it again.",
 		h.naming(target), where, receipt))
+}
+
+// Across is the last step of Execute, on a target already resolved and found ready: hand the work
+// over and register the wait. Exported for the door's own tests (cmd/magi), which drive a handoff
+// against a real door and a real companion without assembling a roster to resolve one from.
+func (h Hand) Across(ctx context.Context, target fleet.Agent, request, purpose, form string, looking bool, env port.ToolEnv) session.ToolResult {
+	return h.handAcross(ctx, target, asked{Request: request, Purpose: purpose, Form: form, Looking: looking}, env)
 }
 
 // beside reports whether a companion is on this machine.

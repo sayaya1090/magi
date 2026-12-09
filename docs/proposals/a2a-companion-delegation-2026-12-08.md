@@ -534,6 +534,57 @@ SendStreamingMessage, GetTask, ListTasks, SubscribeToTask, 큐 대기분 CancelT
 중 취소 -32002, 구 메서드 `hand` -32601 `MAGI_UPGRADE_REQUIRED`, 꽉 찬 큐 -32004 `MAGI_COMPANION_REFUSED`, 중계를 모르는 데몬
 -32603 `MAGI_RESTART_REQUIRED`), 플래그 꺼짐에서 소켓의 `a2a-relay`가 예전 그대로의 모르는 메서드이고 `/a2a`가 404임, 레코드의 `a2a`
 광고, 동시 기동 경합.
+
+#### 3단계 구현 메모 (CASE-89)
+
+세 클라이언트(Go `hand_off`, VS Code, JetBrains)를 `MAGI_A2A` 아래에서 A2A 클라이언트로 바꿨다. 2단계의 문(`/a2a/`)과 중계는 고치지
+않고 그대로 썼다. 플래그가 꺼져 있거나 상대의 문이 보이지 않으면 예전 `hand`/`hand-state`/`watch` 경로를 그대로 탄다 — **한 건은 한
+와이어만 탄다**(둘을 함께 쓰지 않는다). 데몬·문의 `hand`·`hand-state`·`watch`, `/fleet`, `--fleet-door`, `daemon.Client` 메서드,
+`wire_invariant_test.go` 목록, Office 애드인, 웹 콘솔, D7(`capabilityCall`·Agent Card)은 건드리지 않았다. `HandServer`(JetBrains)도 그대로다.
+
+| 제안 이름 | 구현 | 그대로인가, 바꾼 이유 |
+|---|---|---|
+| `a2a.Client` | `internal/adapter/a2a/client.go`의 `a2a.Client`(`NewClient`, `Send`, `Subscribe`, `Get`, `Stream`) | 그대로 |
+| `looking` 확장 URI | 세 클라이언트 모두 `A2A-Extensions` 헤더(모든 호출)와 메시지의 `extensions`·`metadata`에 싣는다 | 그대로(2단계 문이 여섯 메서드 전부에서 검사하므로 헤더는 호출마다) |
+| `MAGI_COMPANION_REFUSED`, `MAGI_UPGRADE_REQUIRED`, `MAGI_RESTART_REQUIRED` | 세 클라이언트가 `reason`으로 가른다(코드만 보지 않는다: -32004는 `UNSUPPORTED_OPERATION`과 같은 코드) | 그대로 |
+| `MAGI_A2A`, `fleet-listen.addr`, `daemon.Info.a2a` | 클라이언트는 레코드의 `a2a`를 먼저, 없으면 `fleet-listen.addr` + `/a2a/` + 소켓 이름(`.sock` 뺀 것)을 쓴다 | 그대로 |
+
+새로 붙인 이름(제안서에 없던 것): Go `companion.ReachA2A`(엔드포인트 탐색, `(nil, nil)`은 「문 없음 → 옛 길」), `companion.Hand.A2A` 칸,
+`Hand.Across`(문 통합 시험이 `fleet.Reader` 명단 없이 부르려고 내보냄), `cmd/magi`의 `reachA2A`·`a2aEndpoint`, `a2a.Seen`(스트림을
+`daemon.Handover`로 접는다), `a2a.Explain`, `a2a.ErrOldDoor`. VS Code `src/core/a2a.ts`(`A2AClient`, `Seen`, `follow`, `explain`),
+JetBrains `transport/A2AClient.kt`(`A2AClient`, `Seen`, `A2AFollowed`), 두 편집기의 시험 탐침 `a2a_probe.ts`·`A2AProbe.kt`.
+
+이번 단계에서 정한 것:
+
+- **`Seen`이 스트림을 `Handover`로 접는다.** `COMPLETED`→`Done`+답(`answer` 아티팩트), `FAILED`·`REJECTED`→`Over`+상태 메시지,
+  `CANCELED`→`Over`(기본 문장), 그 밖은 진행 중. 그래서 대기(`port.Elsewhere`)·패널·도구 창의 분기는 와이어와 무관하게 하나다.
+- **재구독**: 끊기면 첫 재시도는 바로(`a2aResubscribe = 0`), 그다음부터 5초 → 2배씩 → 2분 상한. 재구독의 첫 이벤트가 스냅숏이라 놓친
+  것이 없다. 구독이 `-32004 UNSUPPORTED_OPERATION`(끝난 태스크)이면 `GetTask`로 읽고 끝낸다. `-32001 TASK_NOT_FOUND`는 「상대가
+  재시작해 잊었다」로 대기를 끝낸다.
+- **재시도하지 않는 오류**: HTTP 404(`/a2a` 없음), `MAGI_UPGRADE_REQUIRED`, `MAGI_RESTART_REQUIRED`는 「상대 magi를 올려라/다시 띄워라 —
+  다시 시도하지 않았다」 문장이 된다. **404 문장에는 「MAGI_A2A 없이 띄웠을 수도」를 덧붙였다**: 컷오버 전에는 같은 버전이라도 플래그가
+  꺼진 문이 404를 낸다(2단계 메모). 거절(`MAGI_COMPANION_REFUSED`)은 상대의 문장을 그대로 싣는다.
+- **편집기는 로컬 상대만** 보므로(플릿 판·컴패니언 목록이 이 머신의 것) 루프백 문만 쓴다. 신원은 설정 디렉터리의 `fleet-key.pem`
+  (Ed25519, PKCS#8)·`fleet-cert.pem`이고, 루프백 문이 이 머신의 키를 내미므로 **고정 지문은 자기 키의 지문**(D2). Go는 원격 상대면
+  승인 목록의 `Addr`·`Fingerprint`로 원격 문에 간다.
+- **VS Code**: `https.request`에 `sigalgs: 'ed25519:ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256'`(Electron의 BoringSSL은 기본 목록에
+  ed25519가 없다, §5.3). 자가 서명 인증서에는 Node가 `checkServerIdentity`를 부르지 않으므로, `agent: false`로 연결을 혼자 쓰고
+  `secureConnect`에서 지문을 확인한 **뒤에** 본문을 보낸다.
+- **JetBrains**: `KeyFactory.getInstance("Ed25519")`로 키를 읽어 메모리 PKCS12 키스토어에 싣고, `java.net.http.HttpClient`(HTTP/1.1,
+  TLSv1.3)에 지문만 보는 `X509ExtendedTrustManager`를 준다. 도구 창(`PlanToolWindow`)의 A2A 건은 `hand-state` 폴이 건너뛰고, 거절은 D5
+  JSON-RPC 오류에서 문장을 꺼낸다. 창이 닫히면 따르던 스레드는 다시 붙지 않는다. 데몬 레코드의 `a2a` 칸은 선언 모델을 거치지 않고
+  읽으므로 `WireConformanceTest`의 skipped에 사유와 함께 적었다.
+- **git 커밋은 NERV에 맡겼다**: 이 작업 환경은 워크트리의 `index.lock`을 만들 수 없어 `git add`도 안 된다. 그래서 JetBrains
+  `ArchitectureTest`의 「소스가 전부 git에 실려 있다」가 이 환경에서만 새 파일 셋(`A2AClient.kt`, `A2AProbe.kt`, `A2AClientTest.kt`)을
+  댄다 — 커밋 뒤에는 풀린다.
+
+시험: Go `cmd/magi/a2ahand_test.go`가 **실제 문**(원격 mTLS·루프백 각각)에 대해 접수→스트림→답, 끊긴 스트림의 재구독, 링크가 끊긴 사이
+끝난 일의 `GetTask`, 거절 문장 원문, 재시작 안 한 상대의 안내, 404 문의 업그레이드 안내(재시도 없음), 플래그 꺼짐·광고 없음에서 엔드포인트
+없음(옛 길)을 잰다. 시험의 옛 와이어(`Reach`)는 불리면 실패한다. `cmd/magi/a2aeditor_test.go`는 두 편집기의 **자기 클라이언트**를 탐침으로
+띄워 루프백 문에 붙인다: 이 머신의 키는 일을 건네고 답을 듣고, 승인되지 않은 키는 거절된다 — VS Code는 Node(OpenSSL)와 **Electron
+(BoringSSL)** 둘 다, JetBrains는 JVM(`MAGI_TEST_JETBRAINS_CP`가 없으면 건너뜀). 편집기 단위 시험은 VS Code `src/test/a2a.test.ts`,
+JetBrains `A2AClientTest`(「건넨 일의 지금도 넷이 갈라져 온다」를 A2A로 옮긴 것 포함). Electron에서 sigalgs를 빼면 실패한다는 음성
+대조는 다시 재지 않았다(0단계 §5.3의 측정에 기댄다).
 ---
 
 ## 6. 범위 밖

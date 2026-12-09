@@ -905,6 +905,7 @@ func runWithContext(runCtx context.Context) int {
 		Record:    func() string { return companion.Tally(wd) },
 		Machine:   daemon.Host(),
 		Reach:     reachCompanion,
+		A2A:       reachA2A,
 	})
 	reg.Register(companion.Rate{})
 	reg.Register(companion.Call{Reader: func() fleet.Reader { return a }, ConfigDir: plat.ConfigDir(), Self: self, Cache: companionCache, Reach: reachCompanion})
