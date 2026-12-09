@@ -488,6 +488,52 @@ flowchart TD
 → -32602, text가 아닌 part → -32005, 기존 `taskId`로 이어 보내기 → -32004(magi에는 이어 갈 턴이 없다). 버전은 `1.0`만
 받고 패치 번호는 무시한다. 구 문 메서드 일곱 개(`about` 포함)가 JSON-RPC로 오면 -32601 대신 D4의 업그레이드 안내다.
 
+#### 2단계 구현 메모 (CASE-86)
+
+문(`cmd/magi/a2adoor.go`)과 컴패니언 쪽 중계(`cmd/magi/a2arelay.go`), 데몬의 중계 통로(`internal/adapter/daemon/relay.go`)를
+더했다. 전부 `MAGI_A2A` 아래에 있고, 꺼져 있으면 `/a2a` 경로도 중계도 없다. `internal/adapter/a2a`(1단계)는 고치지 않고 그대로 썼다.
+`hand`·`hand-state`·`watch`, `/fleet`, `--fleet-door`, 클라이언트 코드, `wire_invariant_test.go` 목록은 건드리지 않았다.
+
+| 제안 이름 | 구현 | 그대로인가, 바꾼 이유 |
+|---|---|---|
+| `/a2a/<컴패니언>` | 경로 접두 `/a2a/`. `<컴패니언>`은 소켓 파일 이름에서 `.sock`을 뺀 것(`daemon-<작업공간 키>`). 표시 이름도 받되 그 이름의 컴패니언이 하나일 때만 | 경로는 그대로. 식별자를 표시 이름이 아니라 소켓 이름으로 한 것은 두 작업공간이 같은 표시 이름을 발행할 수 있기 때문 — 먼저 찾은 쪽으로 가는 URL은 다른 작업공간에 일이 떨어지는 URL이다. 소켓은 작업공간마다 하나(`daemon.SocketPath`) |
+| `a2a-relay` | `daemon.RelayMethod`, 선택 인터페이스 `daemon.Relayer` | 이름은 그대로. 다만 메서드 표(`answers`·`streams`·`acts`)에 **넣지 않았다**: 표의 이름은 `acceptedMethods`가 모든 "unknown method" 거절 문장에 싣기 때문에, 표에 넣으면 플래그가 꺼져 있어도 와이어 문장이 바뀐다. 플래그를 켠 데몬만 기동 때 `daemon.OpenRelay(true)`로 연다. 닫힌 데몬에게 `a2a-relay`는 예전과 같은 모르는 메서드이고, 문은 그 답(JSON-RPC가 아닌 첫 줄)을 D4의 `MAGI_RESTART_REQUIRED`로 바꾼다 |
+| `MAGI_A2A` | 환경 변수. `1`·`true`·`on`·`yes`면 켜짐, 그 밖(비어 있음 포함)은 꺼짐 | 그대로 |
+| `fleet-listen.addr` | 설정 디렉터리의 파일, 내용은 `127.0.0.1:<port>` 한 줄. 원자적 교체(임시 파일 + rename) | 그대로. 옆에 락 파일 `fleet-listen.lock`(새 이름)을 둔다 — 락 파일은 지우지 않는다(`internal/filelock`의 이유: 잡힌 채 지우면 같은 경로에 두 inode가 생긴다) |
+| `daemon.Info.a2a` | `Info.A2A`(JSON `a2a`, `omitempty`), 값은 이 컴패니언의 엔드포인트 URL 전체 `https://127.0.0.1:<port>/a2a/<컴패니언>`. `daemon.NoteA2A`가 바뀔 때만 다시 쓴다 | 이름 그대로. 값을 주소가 아니라 URL로 한 것은 Agent Card `url`(§3.5)과 같은 것을 레코드에서 바로 읽게 하려는 것. 추가 필드라 계약 안(§4.5) |
+| `Taker.Withdraw` | `handover.Withdraw`(`cmd/magi/a2arelay.go`) + 큐의 `waiting.withdraw` | 이름은 그대로, 자리는 `daemon.Taker` 인터페이스가 아니라 구현체. 부르는 곳이 중계 하나뿐이고, 인터페이스를 넓히면 트리의 모든 엔진·가짜가 아무도 부르지 않는 메서드를 늘려야 한다. 빼낸 일은 큐의 `giveUp`에도 문장으로 남겨, 구 `hand-state`로 물어도 "영원히 진행 중"이 아니라 끝났다고 답한다 |
+| `Queued`, `Canceled` | 중계가 큐(`waiting.where`)와 태스크 장부에서 채운다 | 1단계 메모대로 |
+
+이번 단계에서 정한 것:
+
+- **D1 "항상 켠다"의 보장 방식: 데몬 안 + flock 인계**(CASE-86 사용자 결정). 계정의 모든 데몬이 `a2aLoopback`을 돌린다. 락을 쥔
+  하나가 `127.0.0.1:0`에서 문을 열고 `fleet-listen.addr`를 쓰며, 나머지는 1초마다 락을 시도하면서 그 주소를 제 레코드에 옮겨 적는다.
+  락은 커널 것이라 쥔 프로세스가 죽으면 마지막 파일 디스크립터와 함께 풀린다 — 낡은 락을 가려내는 휴리스틱이 필요 없다.
+  **제안서의 미검증 항목(여러 데몬 동시 기동 경합)은 확인했다**: 실제 프로세스 넷을 동시에 띄우면 문은 하나만 열리고, 그
+  프로세스를 SIGKILL하면(정리 코드가 돌지 않음) 다른 하나가 새 포트로 인계하고 `fleet-listen.addr`가 따라간다
+  (`TestOnlyOneDaemonHoldsTheLoopbackDoorAndAnotherTakesOver`). 인계까지 걸리는 시간은 락 시도 주기(1초) 이내다.
+- **루프백 문은 `/a2a`만** 연다(`/fleet`·`/fleet/join` 없음). 받는 키는 이 머신 자신의 키(D2 제안)와 승인 목록의 키이고, 핸드셰이크에서
+  검사한다. 원격 문(`--fleet-listen`)은 현행 `VerifyAdmittedOrInviting` 그대로이고, 초대 창으로 들어온 미승인 키가 `/a2a`에 닿으면
+  HTTP 403 + -32600으로 거절한다.
+- **`contextId`는 태스크 id 자체.** 요청자의 곁가지 세션 id는 이 컴패니언 내부의 이름이고, 그것을 알려 주면 한 요청자의 문맥을 다른
+  요청자가 짐작할 수 있다. 문맥으로 이어 보내기는 어차피 거절한다(1단계 `ReadSendMessage`).
+- **looking 확장 검사는 문에서, 컴패니언이 답하는 여섯 메서드 전부에** 건다(SendMessage만이 아니라). 클라이언트가 첫 일이 아니라 첫
+  호출에서 알게 하려는 것. `SendMessage`의 1단계 검사(`ReadSendMessage`)는 그대로 남아 이중으로 막는다.
+- **ListTasks** 정렬은 명세의 상태 시각이 아니라 **넘겨받은 시각** 내림차순이다 — 태스크별 상태 시각을 두지 않으므로, 두 페이지
+  사이에 순서가 바뀌지 않는 유일한 순서다. `pageToken`은 그 순서의 오프셋, `pageSize`는 기본 50·1–100 밖은 -32602,
+  `includeArtifacts`가 거짓이면 `artifacts`를 빼고, 목록이 비어도 `tasks: []`와 `nextPageToken: ""`를 싣는다(명세 3.1.4).
+  `historyLength`·`statusTimestampAfter`는 받되 쓰지 않는다(이력을 두지 않음).
+- **큐 → 진행 전이**는 수신 측 로그에 이벤트가 없으므로(`worthLooking`에 해당 없음) 스트림은 이벤트에 더해 1초 시계로도 다시 본다
+  (`a2aLookEvery`). 취소는 시계를 기다리지 않고 바로 `TASK_STATE_CANCELED`로 스트림을 닫는다.
+- 남은 것: D7 `magi/capabilityCall`과 Agent Card 제공은 2단계 작업 목록에 없어 하지 않았다. 스트림을 연 **뒤**의 실패는 SSE로 오류를
+  싣지 않고 연결을 닫는다(1단계 메모의 "명세가 따로 적지 않는다"와 같은 자리). 구 바이너리 상대의 묘비 칸은 4단계다.
+
+시험(`cmd/magi/a2adoor_test.go`, 클라이언트는 Go): 원격 mTLS 문과 루프백 문 각각에서 §3.1 여섯 연산(즉시·차단 SendMessage,
+SendStreamingMessage, GetTask, ListTasks, SubscribeToTask, 큐 대기분 CancelTask), 음성 칸(미승인 키는 핸드셰이크에서 끝남, 다른
+지문의 GetTask·CancelTask·SubscribeToTask는 -32001이고 ListTasks는 빈 목록, `A2A-Version` 없음·0.3은 -32009, 확장 미선언 -32008, 진행
+중 취소 -32002, 구 메서드 `hand` -32601 `MAGI_UPGRADE_REQUIRED`, 꽉 찬 큐 -32004 `MAGI_COMPANION_REFUSED`, 중계를 모르는 데몬
+-32603 `MAGI_RESTART_REQUIRED`), 플래그 꺼짐에서 소켓의 `a2a-relay`가 예전 그대로의 모르는 메서드이고 `/a2a`가 404임, 레코드의 `a2a`
+광고, 동시 기동 경합.
 ---
 
 ## 6. 범위 밖

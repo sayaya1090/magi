@@ -122,6 +122,10 @@ type handover struct {
 	// receipts is what this daemon has taken, and the only way to ask about any of it. nil is
 	// possible in a partly-built engine; the methods say so rather than crash.
 	receipts *daemon.Receipts
+	// tasks is who handed each piece over A2A, and which of them were withdrawn — see a2arelay.go.
+	// A pointer for the same reason as the receipts. nil in an engine with A2A not wired, where a
+	// relay is refused rather than answered for nobody.
+	tasks *a2aTasks
 }
 
 // Hand satisfies daemon.Taker: work handed in from another machine, taken by the companion doing it.

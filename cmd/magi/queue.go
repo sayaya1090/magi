@@ -232,6 +232,37 @@ func (w *waiting) where(receipt string) (place, total int, queued bool) {
 	return 0, len(w.items), false
 }
 
+// withdraw takes a receipt's piece out of the queue before it starts, and reports whether it was
+// there to take — false when it has started already, or was never here.
+//
+// Under the same lock next() takes the head under, so "withdrawn" and "started" cannot both happen
+// to one piece: whichever gets the lock first decides. This is D8's whole cancel — a piece in
+// progress is not stopped from outside, so a piece that lost this race is simply not cancelable.
+func (w *waiting) withdraw(receipt string) bool {
+	w.mu.Lock()
+	at := -1
+	for i, p := range w.items {
+		if p.receipt == receipt {
+			at = i
+			break
+		}
+	}
+	if at < 0 {
+		w.mu.Unlock()
+		return false
+	}
+	w.items = append(w.items[:at:at], w.items[at+1:]...)
+	w.mu.Unlock()
+	w.annMu.Lock()
+	w.mu.Lock()
+	depth, hand := len(w.items), w.inHand > 0
+	w.mu.Unlock()
+	w.announce(depth, hand)
+	w.annMu.Unlock()
+	w.wake() // the piece behind it may be startable now
+	return true
+}
+
 // givenUp is why a receipt will never answer, if it will not.
 func (w *waiting) givenUp(receipt string) (string, bool) {
 	w.mu.Lock()

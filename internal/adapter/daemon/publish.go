@@ -226,6 +226,12 @@ type Info struct {
 	// question nobody asked, and the one they did ask ("why does this companion not have the thing
 	// I just shipped") has no answer on the screen at all.
 	Version string `json:"version,omitempty"`
+	// A2A is where this companion answers A2A (docs/proposals/a2a-companion-delegation-2026-12-08.md,
+	// D1: the proposal's field `a2a`): the loopback door's URL for it, https://127.0.0.1:<port>/a2a/<name>.
+	// Empty while the MAGI_A2A flag is off, and while no daemon of this account holds the loopback door.
+	// Written after Publish and rewritten when the door moves to another daemon, because the port is
+	// the OS's choice and the daemon holding it can change.
+	A2A string `json:"a2a,omitempty"`
 	// Live is filled in by List, not by the daemon: a file cannot say whether the process that
 	// wrote it is still there. Only a dial can.
 	Live bool `json:"-"`
@@ -362,6 +368,25 @@ func NoteState(socketPath, state string) error {
 		return nil
 	}
 	in.State = state
+	return writeRecord(socketPath, in)
+}
+
+// NoteA2A records where this companion answers A2A, in its own record — see Info.A2A.
+//
+// Read-modify-write and only on change, like NoteState: every daemon of the account re-reads the
+// loopback door's address on a clock, and rewriting a polled file to say the same thing wakes every
+// reader for nothing.
+func NoteA2A(socketPath, url string) error {
+	recordMu.Lock()
+	defer recordMu.Unlock()
+	in, err := Published(socketPath)
+	if err != nil {
+		return nil
+	}
+	if in.A2A == url {
+		return nil
+	}
+	in.A2A = url
 	return writeRecord(socketPath, in)
 }
 
