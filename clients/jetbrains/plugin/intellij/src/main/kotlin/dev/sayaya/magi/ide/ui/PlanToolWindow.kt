@@ -16,6 +16,8 @@ import dev.sayaya.magi.ide.model.Request
 import dev.sayaya.magi.ide.model.CronRow
 import dev.sayaya.magi.ide.model.RosterRow
 import dev.sayaya.magi.ide.transport.DaemonClient
+import dev.sayaya.magi.ide.transport.A2AClient
+import dev.sayaya.magi.ide.transport.Seen
 import dev.sayaya.magi.ide.model.SessionRow
 import java.awt.BorderLayout
 import kotlinx.coroutines.CoroutineScope
@@ -166,6 +168,12 @@ class PlanToolWindow {
             @Volatile var over = false
             /** 응답 수신 완료 여부 플래그 (텍스트 파싱 대신 명시적 불리언 필드로 상태를 추적하여 다국어 변경 시 오작동 방지). */
             @Volatile var answered = false
+            /** A2A 로 건넨 건 — 답은 스트림이 싣는다. hand-state 폴은 이 건을 건너뛴다(한 건은 한 와이어). */
+            @Volatile var streamed = false
+            /** 창이 닫혔다 — 스트림을 따르는 스레드가 다시 붙지 않는다. */
+            @Volatile var stop = false
+            /** 열려 있는 첫 스트림 — 창이 닫힐 때 끊어 읽는 스레드를 풀어 준다. */
+            @Volatile var hangUp: AutoCloseable? = null
         }
         val asked = java.util.Collections.synchronizedList(mutableListOf<Asked>())
         // 내부 함수 순환 참조 연결 핸들러.
@@ -828,7 +836,7 @@ class PlanToolWindow {
             // 끊어 DaemonGone 으로 돌아온다 — 이 폴 스레드가 그 시한만큼 서는 것이 상한이다.
             val snap = synchronized(asked) { asked.toList() }
             snap.forEach { a ->
-                if (a.over) return@forEach // 종결된 건은 더 안 묻는다 — 헛폴이 창 수명만큼 갔었다
+                if (a.over || a.streamed) return@forEach // 종결된 건은 더 안 묻는다 — 헛폴이 창 수명만큼 갔었다. A2A 건은 스트림이 답한다
                 val r = runCatching {
                     DaemonClient.connect(java.nio.file.Paths.get(a.socket)).use {
                         it.exchange(Request(method = "hand-state", name = a.receipt))
@@ -875,6 +883,64 @@ class PlanToolWindow {
                     MagiBundle.msg("plan.ask.kind"), MagiBundle.msg("plan.ask.question"), MagiBundle.msg("plan.ask.request"), null,
                 ) == com.intellij.openapi.ui.Messages.YES
                 ApplicationManager.getApplication().executeOnPooledThread {
+                    // MAGI_A2A 가 켜져 있고 그 컴패니언의 루프백 문이 보이면 A2A 로 건넨다(제안서 §5 3단계).
+                    // 켜지지 않았거나 문이 안 보이면 아래 옛 `hand` 경로 — 한 건을 두 와이어에 싣지 않는다.
+                    val a2a = runCatching {
+                        A2AClient.reach(java.nio.file.Paths.get(row.socket), Shell.configDir()) { Shell.env()[it] }
+                    }.getOrNull()
+                    if (a2a != null) {
+                        // D5: 거절·업그레이드·재시작은 JSON-RPC 오류로 온다 — 문장이 있으면 그것이 거절의 말이다.
+                        fun turnedAway(e: Throwable) {
+                            val why = A2AClient.explain(e, name)
+                            tell(if (why != null) MagiBundle.msg("plan.ask.refused", why)
+                                 else MagiBundle.msg("plan.ask.failed", e.message ?: MagiBundle.msg("common.noreason")))
+                        }
+                        val seen = Seen()
+                        val opened = try {
+                            // 라벨의 첫머리는 옛 경로와 같은 DispatchMark("— asked by ") — 수신 쪽 규약이 그대로 선다.
+                            a2a.send(
+                                text = q,
+                                label = "— asked by ide:" + project.name +
+                                    " (사람이 IDE 플릿 판에서 보냄; 답은 A2A 스트림으로 읽는다 — 회신 채널 없음)",
+                                looking = looking,
+                            )
+                        } catch (e: Exception) { turnedAway(e); return@executeOnPooledThread }
+                        try { opened.next()?.let { seen.event(it) } }
+                        catch (e: Exception) { opened.close(); turnedAway(e); return@executeOnPooledThread }
+                        if (seen.id.isEmpty()) {
+                            opened.close()
+                            tell(MagiBundle.msg("plan.ask.failed", MagiBundle.msg("common.noreason")))
+                            return@executeOnPooledThread
+                        }
+                        val a = Asked(row.socket, name, seen.id, q).apply { streamed = true; hangUp = opened }
+                        // hand-state 폴과 같은 분기로 그린다 — Seen 이 스트림을 Handover 모양으로 접어 준다.
+                        fun shown() {
+                            val h = seen.handover()
+                            when {
+                                h.over -> { a.over = true; a.line = MagiBundle.msg("plan.done", h.news?.ifEmpty { null } ?: MagiBundle.msg("common.noreason")) }
+                                h.done -> { a.over = true; a.answered = true; a.line = MagiBundle.msg("plan.requests.answer", h.answer?.lineSequence()?.firstOrNull() ?: "") }
+                                else -> a.line = MagiBundle.msg("plan.requests.working")
+                            }
+                        }
+                        shown()
+                        asked.add(a)
+                        tell(MagiBundle.msg("plan.ask.sent", name, seen.id.takeLast(6)))
+                        paintAskedNow()
+                        val end = A2AClient.follow(
+                            a2a, seen, name,
+                            heard = { shown(); paintAskedNow() },
+                            stopped = { a.stop },
+                            first = {
+                                opened.use { o ->
+                                    while (!a.stop) { seen.event(o.next() ?: break); shown(); paintAskedNow() }
+                                }
+                            },
+                        )
+                        a.hangUp = null
+                        if (end != null) { a.over = true; a.line = MagiBundle.msg("plan.done", end) }
+                        if (!a.stop) paintAskedNow()
+                        return@executeOnPooledThread
+                    }
                     val r = runCatching {
                         DaemonClient.connect(java.nio.file.Paths.get(row.socket)).use {
                             // 라벨은 코어 규약을 탄다: DispatchMark("— asked by ")가 첫머리에
@@ -912,7 +978,11 @@ class PlanToolWindow {
             }
         }.apply { isRepeats = true }
         timer.start()
-        Disposer.register(toolWindow.disposable) { timer.stop() }
+        Disposer.register(toolWindow.disposable) {
+            timer.stop()
+            // A2A 로 따르던 건들: 다시 붙지 않게 하고, 열린 첫 스트림은 끊어 읽던 스레드를 풀어 준다.
+            synchronized(asked) { asked.forEach { it.stop = true; runCatching { it.hangUp?.close() } } }
+        }
         project.messageBus.connect(toolWindow.disposable).subscribe(
             ToolWindowManagerListener.TOPIC,
             object : ToolWindowManagerListener {
