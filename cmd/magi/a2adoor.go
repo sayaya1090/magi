@@ -76,6 +76,22 @@ var a2aRelayed = map[string]bool{
 	a2a.MethodListTasks:            false,
 	a2a.MethodCancelTask:           false,
 	a2a.MethodSubscribeToTask:      true,
+	// D7: the card and the published operations, both one answer each.
+	a2a.MethodGetExtendedAgentCard: false,
+	a2a.MethodCapabilityCall:       false,
+}
+
+// a2aNeeds is the extension a method requires to be activated, or "" for none. The task methods
+// need looking (D6); magi/capabilityCall needs the extension that defines it; the card needs none,
+// since it is how a caller learns which extensions there are.
+func a2aNeeds(method string) string {
+	switch method {
+	case a2a.MethodGetExtendedAgentCard:
+		return ""
+	case a2a.MethodCapabilityCall:
+		return a2a.CapabilityExtension
+	}
+	return a2a.LookingExtension
 }
 
 // a2aDoor answers /a2a/<companion> for whoever caller admits.
@@ -132,9 +148,6 @@ func (d a2aDoor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	streams, relayed := a2aRelayed[req.Method]
 	switch {
-	case req.Method == a2a.MethodGetExtendedAgentCard:
-		a2aAnswer(w, http.StatusOK, a2a.Fail(id, a2a.NewError(a2a.UnsupportedOperation, "this companion has no extended agent card", nil)))
-		return
 	case a2aPushMethods[req.Method]:
 		a2aAnswer(w, http.StatusOK, a2a.Fail(id, a2a.NewError(a2a.PushNotificationNotSupported,
 			"push notifications are not supported — follow a task with SubscribeToTask, or GetTask", nil)))
@@ -143,11 +156,18 @@ func (d a2aDoor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		a2aAnswer(w, http.StatusOK, a2a.Fail(id, a2a.UnknownMethod(req.Method)))
 		return
 	}
-	// D6: required, on every method a companion answers — not only on SendMessage, where a missing
-	// declaration would make a question run as work, but everywhere, so a client finds out on its
-	// first call rather than on its first piece of work.
+	// D6: looking is required on every task method a companion answers — not only on SendMessage,
+	// where a missing declaration would make a question run as work, but on all of them, so a client
+	// finds out on its first call rather than on its first piece of work. D7: magi/capabilityCall
+	// requires the extension that defines it, the same way; the card requires none (a2aNeeds).
 	activated := a2a.Activated(r.Header.Values(a2a.HeaderExtensions)...)
-	if !activated[a2a.LookingExtension] {
+	switch need := a2aNeeds(req.Method); {
+	case need == a2a.CapabilityExtension && !activated[need]:
+		a2aAnswer(w, http.StatusOK, a2a.Fail(id, a2a.NewError(a2a.ExtensionSupportRequired,
+			a2a.MethodCapabilityCall+" is defined by "+need+" — activate it in "+a2a.HeaderExtensions,
+			map[string]string{"extension": need})))
+		return
+	case need == a2a.LookingExtension && !activated[need]:
 		a2aAnswer(w, http.StatusOK, a2a.Fail(id, a2a.NewError(a2a.ExtensionSupportRequired,
 			"this companion needs to know whether it is being asked a question or handed work — "+
 				"activate "+a2a.LookingExtension+" in "+a2a.HeaderExtensions,
@@ -163,7 +183,7 @@ func (d a2aDoor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	call, err := json.Marshal(a2aRelayCall{ID: id, Method: req.Method, Params: req.Params, Caller: fp,
-		Extensions: a2aSorted(activated)})
+		Extensions: a2aSorted(activated), Companion: name, URL: "https://" + r.Host + r.URL.Path})
 	if err != nil {
 		a2aAnswer(w, http.StatusOK, a2a.Fail(id, a2a.NewError(a2a.InternalError, err.Error(), nil)))
 		return
