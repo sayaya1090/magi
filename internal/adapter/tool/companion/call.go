@@ -21,6 +21,10 @@ type Call struct {
 	Self      string
 	Cache     *fleet.Cache
 	Reach     Reach
+	// A2A finds the A2A endpoint of a companion (D7): the card for list and describe, and
+	// magi/capabilityCall for call. nil, no endpoint, or a door answering 404 (older than D7) is the
+	// older door through Reach. One operation is carried by one wire: the 404 comes before anything ran.
+	A2A ReachA2A
 }
 
 func (Call) Name() string { return "companion_call" }
@@ -73,7 +77,7 @@ func (t Call) Execute(ctx context.Context, raw json.RawMessage, _ port.ToolEnv) 
 	default:
 		return errText("action must be list, describe, or call"), nil
 	}
-	if t.Reader == nil || t.Reader() == nil || t.Reach == nil {
+	if t.Reader == nil || t.Reader() == nil || (t.Reach == nil && t.A2A == nil) {
 		return errText("this companion cannot reach its peers"), nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -86,13 +90,38 @@ func (t Call) Execute(ctx context.Context, raw json.RawMessage, _ port.ToolEnv) 
 	if len(found) != 1 {
 		return errText(fmt.Sprintf("%q must identify exactly one companion; there is: %s", in.Who, fleet.Roster(list))), nil
 	}
-	target := found[0]
+	return t.Across(ctx, found[0], in.Action, in.ID, in.Arguments), nil
+}
+
+// Across is the last step of Execute, on a target already resolved: carry one operation to it, over
+// A2A when it has a door and over the older door otherwise. Exported for the door tests (cmd/magi),
+// which drive it against a real door without assembling a roster, as Hand.Across is.
+func (t Call) Across(ctx context.Context, target fleet.Agent, action, id string, args json.RawMessage) session.ToolResult {
+	in := struct {
+		Action    string
+		ID        string
+		Arguments json.RawMessage
+	}{action, id, args}
 	if !target.Live {
-		return errText(target.Name + " is not running"), nil
+		return errText(target.Name + " is not running")
+	}
+	if t.A2A != nil {
+		acl, aerr := t.A2A(ctx, target.Host, target.Socket)
+		if aerr != nil {
+			return errText("cannot reach " + target.Name + ": " + aerr.Error())
+		}
+		if acl != nil {
+			if res, done := callA2A(ctx, acl, target, in.Action, in.ID, in.Arguments); done {
+				return res
+			}
+		}
+	}
+	if t.Reach == nil {
+		return errText(target.Name + " has no A2A door this companion can reach, and there is no older way across")
 	}
 	cl, err := t.Reach(ctx, target.Host, target.Socket)
 	if err != nil {
-		return errText("cannot reach " + target.Name + ": " + err.Error()), nil
+		return errText("cannot reach " + target.Name + ": " + err.Error())
 	}
 	defer cl.Close()
 	// Closing the transport also bounds local calls, whose socket dial does not consume ctx.
@@ -109,16 +138,16 @@ func (t Call) Execute(ctx context.Context, raw json.RawMessage, _ port.ToolEnv) 
 	}()
 	reply, err := cl.CompanionOperation(in.Action, in.ID, in.Arguments)
 	if err != nil {
-		return errText("companion operation failed: " + err.Error()), nil
+		return errText("companion operation failed: " + err.Error())
 	}
 	if in.Action == "call" {
 		if reply.OperationResult == nil {
-			return errText("peer returned no operation result"), nil
+			return errText("peer returned no operation result")
 		}
-		return *reply.OperationResult, nil
+		return *reply.OperationResult
 	}
 	if len(reply.Declaration) == 0 {
-		return errText("peer returned no operation declaration"), nil
+		return errText("peer returned no operation declaration")
 	}
-	return session.ToolResult{Content: reply.Declaration}, nil
+	return session.ToolResult{Content: reply.Declaration}
 }

@@ -541,7 +541,11 @@ func TestA2ARefusesWhatItShould(t *testing.T) {
 				w := newA2AWorld(t, tr)
 				wantError(t, "the old hand method", w.owner.call(t, w.url, "hand", map[string]any{}), -32601, "MAGI_UPGRADE_REQUIRED")
 				wantError(t, "push", w.owner.call(t, w.url, "CreateTaskPushNotificationConfig", map[string]any{}), -32003, "PUSH_NOTIFICATION_NOT_SUPPORTED")
-				wantError(t, "extended card", w.owner.call(t, w.url, a2a.MethodGetExtendedAgentCard, map[string]any{}), -32004, "UNSUPPORTED_OPERATION")
+				// D7: the card is relayed; a companion that publishes nothing answers with a card of no skills,
+				// as the older capabilities answered an empty list (a2acapability_test.go has the rest).
+				if card := cardOf(t, w.owner.call(t, w.url, a2a.MethodGetExtendedAgentCard, map[string]any{})); len(card.Skills) != 0 {
+					t.Fatalf("a companion that publishes nothing has skills %+v", card.Skills)
+				}
 				if a := w.owner.call(t, w.url, "NoSuchMethod", map[string]any{}); a.Error == nil || a.Error.Code != -32601 || a.reason() != "" {
 					t.Fatalf("an unknown method: %+v", a.Error)
 				}

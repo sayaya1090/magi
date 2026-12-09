@@ -1,0 +1,84 @@
+{
+  "headers": {
+    "A2A-Extensions": "https://github.com/sayaya1090/magi/a2a/ext/looking/v1",
+    "A2A-Version": "1.0"
+  },
+  "request": {
+    "id": 20,
+    "jsonrpc": "2.0",
+    "method": "GetExtendedAgentCard",
+    "params": {}
+  },
+  "response": {
+    "id": 20,
+    "jsonrpc": "2.0",
+    "result": {
+      "capabilities": {
+        "extendedAgentCard": true,
+        "extensions": [
+          {
+            "description": "whether a request is a question (read-only) or work",
+            "required": true,
+            "uri": "https://github.com/sayaya1090/magi/a2a/ext/looking/v1"
+          },
+          {
+            "description": "the published operations of this companion, invoked with magi/capabilityCall",
+            "params": {
+              "contract": {
+                "access": [],
+                "operations": [
+                  {
+                    "description": "read a document",
+                    "id": "read-doc",
+                    "inputSchema": {
+                      "type": "object"
+                    },
+                    "kind": "read_file",
+                    "readOnly": true,
+                    "root": "docs"
+                  }
+                ],
+                "purpose": "screens",
+                "tasks": [],
+                "version": 1
+              },
+              "method": "magi/capabilityCall"
+            },
+            "required": false,
+            "uri": "https://github.com/sayaya1090/magi/a2a/ext/capability/v1"
+          }
+        ],
+        "pushNotifications": false,
+        "streaming": true
+      },
+      "defaultInputModes": [
+        "text/plain"
+      ],
+      "defaultOutputModes": [
+        "text/plain"
+      ],
+      "description": "screens",
+      "name": "design",
+      "skills": [
+        {
+          "description": "read a document",
+          "id": "read-doc",
+          "name": "read-doc",
+          "tags": [
+            "companion-operation",
+            "read_file",
+            "read-only"
+          ]
+        }
+      ],
+      "supportedInterfaces": [
+        {
+          "protocolBinding": "JSONRPC",
+          "protocolVersion": "1.0",
+          "url": "https://127.0.0.1:1234/a2a/design"
+        }
+      ],
+      "version": "v1.2.3"
+    }
+  }
+}

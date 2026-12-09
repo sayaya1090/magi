@@ -205,6 +205,35 @@ func goldens(t *testing.T) map[string]any {
 	if len(all) != len(errs) {
 		t.Fatalf("%d golden errors for %d kinds", len(errs), len(all))
 	}
+	// D7: the card a door gives an admitted caller, and the published operations over magi/capabilityCall.
+	contract := json.RawMessage(`{"version":1,"tasks":[],"access":[],"purpose":"screens","operations":[{"id":"read-doc","description":"read a document","kind":"read_file","root":"docs","readOnly":true,"inputSchema":{"type":"object"}}]}`)
+	card, cerr := CardOf("design", "screens", "https://127.0.0.1:1234/a2a/design", "v1.2.3",
+		[]AgentSkill{{ID: "read-doc", Name: "read-doc", Description: "read a document", Tags: []string{"companion-operation", "read_file", "read-only"}}},
+		contract)
+	if cerr != nil {
+		t.Fatal(cerr)
+	}
+	g["get_extended_agent_card"] = exchange{
+		Headers: requestHeaders, Request: rpc(20, MethodGetExtendedAgentCard, map[string]any{}),
+		Response: Answer(rawID(20), card),
+	}
+	callHeaders := map[string]string{HeaderVersion: ProtocolVersion, HeaderExtensions: CapabilityExtension}
+	call := CapabilityCallRequest{ID: "read-doc", Arguments: json.RawMessage(`{"path":"README.md"}`)}
+	_, rerr := ReadCapabilityCall(mustJSON(t, call))
+	mustNil(t, "capability call", rerr)
+	g["capability_call"] = exchange{
+		Headers: callHeaders, Request: rpc(21, MethodCapabilityCall, call),
+		Response: Answer(rawID(21), CapabilityCallResult{Content: json.RawMessage(`"# README"`)}),
+	}
+	_, missing := ReadCapabilityCall(json.RawMessage(`{"arguments":{}}`))
+	g["capability_call_errors"] = map[string]any{
+		"extensionRequired": Fail(rawID(22), NewError(ExtensionSupportRequired,
+			MethodCapabilityCall+" is defined by "+CapabilityExtension+" \u2014 activate it in "+HeaderExtensions,
+			map[string]string{"extension": CapabilityExtension})),
+		"invalidParams":     Fail(rawID(23), mustErr(t, "missing id", missing)),
+		"refused":           Fail(rawID(24), Refused(`operation "write-doc" is not published`)),
+		"cardNotConfigured": Fail(rawID(25), NewError(ExtendedAgentCardNotConfigured, "this companion publishes no operations: no policy", nil)),
+	}
 	g["errors"] = all
 
 	// The binding itself: what an Agent Card declares and what a client must send. Section 5.3 (c)
@@ -237,6 +266,15 @@ func goldens(t *testing.T) map[string]any {
 }
 
 func ptr[T any](v T) *T { return &v }
+
+func mustJSON(t *testing.T, v any) json.RawMessage {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
 
 // normalize is v as JSON sees it: what a reader of the wire gets, with no Go types left.
 func normalize(t *testing.T, v any) any {

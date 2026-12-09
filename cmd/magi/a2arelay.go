@@ -39,6 +39,10 @@ type a2aRelayCall struct {
 	Caller string `json:"caller"`
 	// Extensions are the URIs the request activated in A2A-Extensions.
 	Extensions []string `json:"extensions,omitempty"`
+	// Companion and URL are the route the call came in on, for the card (D7): its name and the
+	// interface it is reached at.
+	Companion string `json:"companion,omitempty"`
+	URL       string `json:"url,omitempty"`
 }
 
 // a2aLookEvery is how often a followed task is looked at with nothing having happened.
@@ -176,6 +180,17 @@ func (h handover) relay(ctx context.Context, args json.RawMessage, say func(json
 	}
 	if call.ID == nil {
 		call.ID = json.RawMessage("null")
+	}
+	// D7 first: the card and the published operations need none of the task machinery below.
+	switch call.Method {
+	case a2a.MethodGetExtendedAgentCard, a2a.MethodCapabilityCall:
+		if call.Caller == "" {
+			return emit(a2a.Fail(call.ID, a2a.NewError(a2a.InternalError, "the door did not say who is asking", nil)))
+		}
+		if call.Method == a2a.MethodGetExtendedAgentCard {
+			return h.a2aCard(call, emit)
+		}
+		return h.a2aCapabilityCall(ctx, call, emit)
 	}
 	if h.tasks == nil || h.receipts == nil || h.work == nil || h.queued == nil {
 		return emit(a2a.Fail(call.ID, a2a.NewError(a2a.InternalError, "this companion is not set up to take A2A work", nil)))

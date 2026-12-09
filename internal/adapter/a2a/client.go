@@ -74,6 +74,12 @@ var callIDs atomic.Int64
 // post sends one call and returns the open response, or the JSON-RPC error a door answered with
 // instead of a stream.
 func (c *Client) post(ctx context.Context, method string, params any) (*http.Response, error) {
+	return c.postWith(ctx, method, params, ExtensionsHeader())
+}
+
+// postWith is post with the A2A-Extensions value given: magi/capabilityCall activates the capability
+// extension that defines it, where the task methods activate looking.
+func (c *Client) postWith(ctx context.Context, method string, params any, extensions string) (*http.Response, error) {
 	p, err := json.Marshal(params)
 	if err != nil {
 		return nil, err
@@ -92,7 +98,7 @@ func (c *Client) post(ctx context.Context, method string, params any) (*http.Res
 	req.Header.Set(HeaderVersion, ProtocolVersion)
 	// Every call, not only SendMessage: the door checks the looking extension on all six methods a
 	// companion answers (stage 2 memo), so a call without it is refused before it is read.
-	req.Header.Set(HeaderExtensions, ExtensionsHeader())
+	req.Header.Set(HeaderExtensions, extensions)
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
 		return nil, err

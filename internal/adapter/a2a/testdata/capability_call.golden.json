@@ -1,0 +1,24 @@
+{
+  "headers": {
+    "A2A-Extensions": "https://github.com/sayaya1090/magi/a2a/ext/capability/v1",
+    "A2A-Version": "1.0"
+  },
+  "request": {
+    "id": 21,
+    "jsonrpc": "2.0",
+    "method": "magi/capabilityCall",
+    "params": {
+      "arguments": {
+        "path": "README.md"
+      },
+      "id": "read-doc"
+    }
+  },
+  "response": {
+    "id": 21,
+    "jsonrpc": "2.0",
+    "result": {
+      "content": "# README"
+    }
+  }
+}

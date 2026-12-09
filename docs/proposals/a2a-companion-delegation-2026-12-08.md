@@ -636,6 +636,56 @@ JetBrains `A2AClientTest`(「건넨 일의 지금도 넷이 갈라져 온다」�
   승인되지 않은 키는 거절됐다.
 - 확인하지 못한 것: 실제 구 **편집기**(VS Code·JetBrains 구판)가 묘비 문장을 화면에 어떻게 그리는지는 화면으로 보지 않았다(구 Go 클라이언트로만 잼).
 
+
+#### D7 구현 메모 (CASE-97)
+
+발행 연산(`capabilities`·`capability`·`capability-call`)을 A2A로 옮겼다. 케이스 설명은 「`MAGI_A2A` 아래, 컷오버 전」을 전제로 했지만
+착수 시점의 main(`72b985f72`)에는 CASE-96 컷오버가 이미 들어가 플래그가 없었다. 그래서 사용자에게 물어 **플래그 없이 항상 켜고,
+상대 문이 없거나 404면 예전 문(`--fleet-door`·`/fleet`·소켓)으로 넘어가는** 쪽으로 정했다(검증 기준 커밋도 `72b985f72`). 예전 문의
+발행 연산 세 메서드는 그대로 둔다 — 묘비화는 컷오버 후속이 아니라 5단계 정리와 함께 정한다.
+
+**카드 방식.** 공개 well-known 카드는 두지 않는다(D1). 카드는 `GetExtendedAgentCard`의 답이다: 명세 §13.3이 이 연산은 인증을 반드시
+요구하고(MUST) 호출자에 따라 내용이 달라도 된다(MAY)고 적으며, 문은 이미 승인 지문으로 호출자를 고정한다(D2). 명세와 다른 점 하나:
+§13.3·§3.1.11은 지원 여부를 **공개 카드**의 `capabilities.extendedAgentCard`로 알리게 하는데, 공개 카드가 없으므로 그 값은 확장 카드
+자신에만 실린다. magi 클라이언트는 바인딩을 알고 있어 이 연산을 바로 부른다. 외부 A2A 클라이언트가 공개 카드로 시작하는 발견 흐름은
+지원하지 않는다 — D1의 범위 그대로다.
+
+| 항목 | 구현 | 그대로인가, 바꾼 이유 |
+|---|---|---|
+| `capabilities`·`capability` → 카드 `skills` | 연산마다 스킬 하나(`id`·`name`=연산 ID, `description`, `tags`=`companion-operation`·종류·`read-only`/`writes`). 입력·출력 스키마는 스킬에 칸이 없으므로(§4.4.5), 선언 원문 전체를 capability 확장 선언의 `params.contract`에 싣는다(`a2a.CardOf`, `a2a.ContractOf`) | 요청 측이 카드에서 예전 `list`(`companionpolicy.Summaries`)·`describe`(`Find`) 출력을 그대로 다시 만든다 — 모델이 읽는 내용이 와이어와 무관하게 같다 |
+| 확장 URI `https://github.com/sayaya1090/magi/a2a/ext/capability/v1`, 메서드 `magi/capabilityCall` | 1단계에서 정한 상수(`a2a.CapabilityExtension`, `a2a.MethodCapabilityCall`) 그대로. 문(`a2adoor.go`)의 `a2aRelayed`에 `GetExtendedAgentCard`와 함께 넣고, 중계 `a2a-relay`로 컴패니언에 넘긴다(`a2arelay.go` → `a2acapability.go`) | 그대로 |
+| 확장 요구(D6과 같은 방식) | 메서드별로 나눴다(`a2aNeeds`): 태스크 메서드는 `looking`, `magi/capabilityCall`은 capability 확장, 카드는 없음(어느 확장이 있는지 알려 주는 것이 카드이므로). 미선언은 -32008 `EXTENSION_SUPPORT_REQUIRED` | 2단계에서 「모든 중계 메서드에 `looking`」이던 규칙을 메서드별로 좁혔다. 태스크 메서드의 문장·동작은 그대로 |
+| 인증·인가(§5.3 (b)) | 핵심 메서드와 같은 문을 지난다: mTLS 지문 고정, 미승인 키는 핸드셰이크에서 끝남. 발행 연산에는 호출자가 소유하는 상태가 없으므로 지문별 범위는 「승인되었는가」 하나다 — 승인된 다른 키도 같은 카드를 받는다 | 태스크의 지문 결속(D2)은 그대로 |
+| 오류 | 정책을 읽을 수 없음 → -32007 `EXTENDED_AGENT_CARD_NOT_CONFIGURED`(§13.3). 정책이 없거나 연산이 0개 → 스킬 0개 카드(예전 `list`가 빈 목록으로 답하던 것과 같음). 공개되지 않은 연산·철회된 연산 → D5의 -32004 `MAGI_COMPANION_REFUSED`(문장은 정책의 것 그대로). 인자 오류 → -32602 | — |
+| 카드의 필수 칸 | `name`=문 경로의 컴패니언 이름, `description`=정책의 `purpose`, `version`=바이너리 판, `supportedInterfaces`=호출이 들어온 문 URL 하나(JSON-RPC 1.0), `defaultInput/OutputModes`=`text/plain` | 중계 호출에 `companion`·`url` 칸을 더해 문이 아는 값을 넘긴다 |
+
+**요청 측 사용처(코드 대조).** `git grep`으로 `capabilities`·`capability`·`capability-call`을 대조했다. 이 세 메서드를 **보내는** 곳은
+`daemon.Client.CompanionOperation`(`internal/adapter/daemon/client.go`) 하나이고, 그것을 부르는 곳은 `companion_call` 툴
+(`internal/adapter/tool/companion/call.go`) 하나다. 받는 쪽은 소켓 `answerCapability`(`doors.go`)와 문 허용목록(`door.go` `doorAllows`)이다.
+VS Code·JetBrains·웹 콘솔은 이 메서드를 쓰지 않는다(웹 `gate.go`의 `capabilities`는 콘솔 권한 이름이라 무관, `mcp`·`appbridge`·`lsppool`의
+`capabilities`는 MCP·LSP 초기화 칸). 그래서 편집기 코드는 고치지 않았다. `companion_call`은 `hand_off`와 같은 `reachA2A`로 엔드포인트를 찾아
+A2A를 먼저 쓰고, 엔드포인트가 없거나 첫 요청이 404(`a2a.ErrOldDoor`)면 예전 `Reach`로 간다 — 404는 아무것도 실행되기 전이므로 한 건이
+두 와이어에서 실행되지 않는다(`companion.callA2A`). 시험에서 명단 없이 부르려고 `Call.Across`를 내보냈다(`Hand.Across`와 같은 이유).
+
+새로 붙인 이름: `a2a.AgentCard`·`AgentInterface`·`AgentCapabilities`·`AgentExtension`·`AgentSkill`(명세 이름 그대로), `a2a.CardOf`·`ContractOf`·
+`CapabilityParams`·`CapabilityCallRequest`·`CapabilityCallResult`·`ReadCapabilityCall`, `a2a.Client.Card`·`CapabilityCall`·`postWith`,
+`cmd/magi`의 `a2aNeeds`·`a2aCard`·`a2aCapabilityCall`, `companion.Call.A2A`·`Across`. 골든: `get_extended_agent_card`, `capability_call`,
+`capability_call_errors`(기존 골든은 바뀌지 않음).
+
+검증(2026-12-10, macOS; 작업 샌드박스가 `/tmp` 루트 쓰기를 막아 소켓 시험의 짧은 경로를 `/tmp/b/s`로 바꾼 시험 사본에서 기준과 똑같이 잼,
+그 패치는 저장소에 넣지 않았다):
+
+- `TestPublishedOperationsOverBothDoors`(원격 mTLS·루프백): 소유자와 승인된 다른 키 모두 같은 카드(스킬·계약·URL), `magi/capabilityCall` 성공과
+  범위 밖 경로의 `isError`, 확장 미선언 -32008, 공개되지 않은 연산 -32004 `MAGI_COMPANION_REFUSED`, id 없음 -32602, 미승인 키는 두 메서드 모두
+  핸드셰이크에서 끝남, 정책 철회 뒤 스킬 0개·호출 거절, 읽을 수 없는 정책 -32007.
+- `TestCompanionCallOverA2A`(두 경로): `list`·`describe`·`call`이 예전 출력과 같은 모양, 예전 문은 건드리지 않음.
+  `TestCompanionCallFallsBackOnlyWhenThereIsNoDoor`: 404 문과 엔드포인트 없음에서만 예전 문으로 한 번 간다.
+- 기존 시험: `TestA2ARefusesWhatItShould`(카드 단언을 스킬 0개 카드로 바꿈), `TestA2AOperationsOverBothDoors`,
+  `TestCompanionOperationsUsePolicyThroughRealDaemonSocket`, `companion` 패키지의 `TestCompanionCall*` 통과.
+- `internal/adapter/a2a`(새 골든 셋 포함, 기존 골든 무변경), `internal/arch`, `TestWireStructsAreAdditiveOnly`(목록 무변경) 통과.
+- `go test ./...` 실패 시험 목록이 기준 `72b985f72`와 같다(15건 대 15건, 패키지 줄은 소요 시간만 다름; sandbox-exec 거부·sigterm 실측 등 환경 원인).
+- 편집기 코드는 바꾸지 않아 VS Code·JetBrains 시험은 돌리지 않았다.
+
 ---
 
 ## 6. 범위 밖

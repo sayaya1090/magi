@@ -1,0 +1,58 @@
+{
+  "cardNotConfigured": {
+    "error": {
+      "code": -32007,
+      "data": [
+        {
+          "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+          "domain": "a2a-protocol.org",
+          "reason": "EXTENDED_AGENT_CARD_NOT_CONFIGURED"
+        }
+      ],
+      "message": "this companion publishes no operations: no policy"
+    },
+    "id": 25,
+    "jsonrpc": "2.0"
+  },
+  "extensionRequired": {
+    "error": {
+      "code": -32008,
+      "data": [
+        {
+          "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+          "domain": "a2a-protocol.org",
+          "metadata": {
+            "extension": "https://github.com/sayaya1090/magi/a2a/ext/capability/v1"
+          },
+          "reason": "EXTENSION_SUPPORT_REQUIRED"
+        }
+      ],
+      "message": "magi/capabilityCall is defined by https://github.com/sayaya1090/magi/a2a/ext/capability/v1 — activate it in A2A-Extensions"
+    },
+    "id": 22,
+    "jsonrpc": "2.0"
+  },
+  "invalidParams": {
+    "error": {
+      "code": -32602,
+      "message": "id is required"
+    },
+    "id": 23,
+    "jsonrpc": "2.0"
+  },
+  "refused": {
+    "error": {
+      "code": -32004,
+      "data": [
+        {
+          "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+          "domain": "magi",
+          "reason": "MAGI_COMPANION_REFUSED"
+        }
+      ],
+      "message": "operation \"write-doc\" is not published"
+    },
+    "id": 24,
+    "jsonrpc": "2.0"
+  }
+}
