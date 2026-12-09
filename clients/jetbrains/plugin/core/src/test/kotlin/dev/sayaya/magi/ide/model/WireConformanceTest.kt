@@ -191,7 +191,7 @@ class WireConformanceTest {
             // (`SocketPath.Published` — 「최신 세션」으로 넘겨짚지 않으려고 있다), 아래는 플릿
             // 가십이 쓰는 칸이라 이 창에 그릴 자리가 없다.
             // Discovery binds by workspace/socket, not by non-coding companion role.
-            // `a2a`(루프백 A2A 문의 주소, 2단계)는 `MAGI_A2A` 아래 `A2AClient.endpointOf` 가 레코드를 직접
+            // `a2a`(루프백 A2A 문의 주소, 2단계부터 광고; 4단계 컷오버부터 위임의 유일한 길)는 `A2AClient.endpointOf` 가 레코드를 직접
             // 파싱해 읽는다 — 선언 모델(Published)을 거치지 않으므로 여기 적는다(읽는 곳은 A2AClientTest 가 잰다).
             "Published" to setOf("can", "does", "waiting", "handling", "addr", "account", "type", "a2a"),
         )

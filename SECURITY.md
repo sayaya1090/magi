@@ -173,11 +173,14 @@ as bytes.
 Two doors, and the difference is whose key it is:
 
 - **`--relay`** carries the whole protocol and any socket path. Right for your own machines.
-- **`--fleet-door`** is the narrow crossing for a key that is somebody else's: seven methods, and
-  only companions this account published. Meant as an ssh forced command.
+- **`--fleet-door`** is the narrow crossing for a key that is somebody else's: `about` and the
+  published operations, and only companions this account published. Meant as an ssh forced command.
+  It no longer hands work over: since the A2A cutover, an older magi asking `hand`, `hand-state` or
+  `watch` gets one line telling it to upgrade, and the door hangs up. Work is handed over through the
+  A2A door (`/a2a/`, loopback always, an outside address with `--fleet-listen`), mTLS-pinned to
+  admitted fingerprints.
 
-Published operations use `capabilities`, `capability`, and `capability-call`, alongside `about`,
-`hand`, `hand-state`, and `watch`. They expose only operations in a user-owned companion policy.
+Published operations use `capabilities`, `capability`, and `capability-call`, alongside `about`. They expose only operations in a user-owned companion policy.
 The initial `read_file` executor uses `os.Root` to confine paths, rejects special files, and bounds
 file and response sizes. There is no per-peer ACL or secret-content filter for an allowed root.
 Purpose and operating instructions guide the agent; they do not sandbox its ordinary shell tools.

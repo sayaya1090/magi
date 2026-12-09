@@ -47,8 +47,12 @@ flowchart TB
 
 Two things in that picture explain most of the design. The **log is the state** — the UI is a
 projection of it, which is why attaching and detaching costs nothing and why `/rewind` and `/fork`
-are ordinary. And **nothing listens on a port**: UIs reach the daemon over a unix socket, machines
-reach each other over ssh, so magi holds no credential and opens nothing.
+are ordinary. And **one port, one door**: UIs reach the daemon over a unix socket, and companions hand each
+other work — on one machine or across machines — over A2A (JSON-RPC 2.0) through a fingerprint-pinned
+HTTPS door. By default the only address it opens is loopback (127.0.0.1); an outside address is opened
+only when a person passes `--fleet-listen`. Either way the only peers are machines whose fingerprint a
+person admitted by hand, and one that was not admitted ends at the TLS handshake knowing nothing. The
+one credential magi holds is its machine identity key.
 
 **One agent by default.** magi used to spawn subagents and hand them slices of the work through a
 curated brief. Nothing in the recorded runs shows that making a result better, and the defect log is
@@ -1119,15 +1123,20 @@ forgotten — no deregistration step exists because no registration step does.
   instant. It decays after a month and survives the daemon, since the week after a companion was
   killed is when somebody asks whether it was overloaded. Deliberately not with the delegation
   verdicts, which are a judgement about a companion's work and belong in the repository.
-- **One door across a machine, and it is ssh** (`--fleet-door`, with `--relay` as the wide pipe for
-  your own machines). A remote companion is reached by an ssh pipe into `magi --fleet-door`, which
-  carries seven methods of the daemon protocol: `about`, `hand`, `hand-state`, `watch`,
-  `capabilities`, `capability`, and `capability-call`, instead of subcommands that each re-derive what the
-  daemon already knows. `watch` is the one that streams: the far daemon pushes each change back
-  down the pipe the asker opened, so a hand-off's answer arrives when it happens instead of on a
-  poll's clock. magi opens no port of its own between machines and holds no credential of its own:
-  the security boundary is ssh (or the fingerprint-pinned TLS door, which carries the same seven
-  methods and nothing else).
+- **One door for handing work over, and it is A2A over fingerprint-pinned TLS** (`--fleet-listen`,
+  with `--relay` still the wide pipe for your own machines). A companion, here or on another machine,
+  is reached by JSON-RPC 2.0 at `https://<address>/a2a/<companion>`, and that door takes the A2A v1.0
+  task operations (`SendMessage`, `SendStreamingMessage`, `GetTask`, `SubscribeToTask`, `CancelTask`,
+  `ListTasks`) and one magi extension (`looking`), nothing else. `SendStreamingMessage` and
+  `SubscribeToTask` stream: the far daemon pushes each change as SSE down the connection the asker
+  opened, so a hand-off's answer arrives when it happens instead of on a poll's clock. The loopback
+  listener is always open; an outside address is opt-in. The security boundary is the admitted
+  fingerprints, and a task is visible only to the fingerprint that handed it over. Published operations
+  (`about`, `capabilities`, `capability`, `capability-call`) are still reached through the older doors —
+  the ssh pipe into `magi --fleet-door`, and `/fleet` on the same TLS door (D7, see the stage-4 memo in
+  §5.4 of `docs/proposals/a2a-companion-delegation-2026-12-08.md`). Those two doors and the daemon socket
+  answer an older magi's `hand`, `hand-state` and `watch` only with a refusal that says to upgrade,
+  and hand nothing over.
 - **Here or elsewhere is decided by the record, not by the hostname.** A config directory can be
   shared, so comparing this machine's name against a sighting's would dial a path that answers —
   and open the wrong workspace, with the work arriving looking delivered.

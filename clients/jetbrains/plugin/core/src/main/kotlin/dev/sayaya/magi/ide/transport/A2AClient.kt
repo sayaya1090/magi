@@ -40,7 +40,7 @@ import javax.net.ssl.SSLParameters
 import javax.net.ssl.X509ExtendedTrustManager
 
 /**
- * 컴패니언의 A2A 엔드포인트로 일을 건네는 클라이언트(제안서 §5 3단계, `MAGI_A2A` 아래, 기본 꺼짐).
+ * 컴패니언의 A2A 엔드포인트로 일을 건네는 클라이언트(docs/proposals/a2a-companion-delegation-2026-12-08.md — 4단계 컷오버부터 위임의 유일한 길).
  *
  * IDE 는 이 기계의 컴패니언에게만 건네므로(시야 행은 대상이 아니다) 필요한 문은 계정의 루프백 문 하나다.
  * 이 기계의 신원(`fleet-key.pem`·`fleet-cert.pem`)을 클라이언트 인증서로 내고, 문의 키 — 역시 이 기계의
@@ -186,10 +186,6 @@ class A2AClient(val url: String, private val id: Identity, private val pin: Stri
 
         private val ids = AtomicLong()
 
-        /** 코어가 읽는 그대로(`cmd/magi/a2adoor.go` 의 a2aOn). */
-        fun on(env: (String) -> String? = { System.getenv(it) }): Boolean =
-            env("MAGI_A2A")?.trim()?.lowercase() in setOf("1", "true", "on", "yes")
-
         /** 인증서 공개키의 지문, 코어의 모양(`identity.FingerprintOf`: SPKI 의 SHA-256, 패딩 없는 base64). */
         fun fingerprintOf(cert: X509Certificate): String =
             "SHA256:" + Base64.getEncoder().withoutPadding()
@@ -208,7 +204,7 @@ class A2AClient(val url: String, private val id: Identity, private val pin: Stri
         }.getOrNull()
 
         /**
-         * 이 기계 컴패니언의 A2A 엔드포인트, 없으면 null(옛 길).
+         * 이 기계 컴패니언의 A2A 엔드포인트, 없으면 null(문이 없다 — 낡았거나 업그레이드 뒤 재시작 전).
          *
          * 레코드(`<소켓>.session` 의 `a2a`, 데몬이 광고하는 URL)가 먼저, 없으면 루프백 문의 주소 파일.
          */
@@ -223,9 +219,11 @@ class A2AClient(val url: String, private val id: Identity, private val pin: Stri
             }.getOrNull()
         }
 
-        /** 플래그가 켜져 있고 엔드포인트와 신원이 다 있을 때만 클라이언트를 준다. 아니면 옛 길이다. */
-        fun reach(socket: Path, configDir: Path, env: (String) -> String? = { System.getenv(it) }): A2AClient? {
-            if (!on(env)) return null
+        /**
+         * 엔드포인트와 신원이 다 있을 때만 클라이언트를 준다. 없으면 null — 컷오버(4단계) 뒤에는 옛 길이 없으므로
+         * 부르는 쪽이 무엇이 없는지 말하고 아무것도 보내지 않는다.
+         */
+        fun reach(socket: Path, configDir: Path): A2AClient? {
             val url = endpointOf(socket, configDir) ?: return null
             val id = identity(configDir) ?: return null
             return A2AClient(url, id)
@@ -248,8 +246,8 @@ class A2AClient(val url: String, private val id: Identity, private val pin: Stri
          */
         fun explain(e: Throwable, who: String): String? {
             if (e !is Failure) return null
-            if (e.status == 404) return "$who's door has no /a2a path: its magi is older than A2A (or was started " +
-                "without MAGI_A2A). Upgrade magi there — this was not retried."
+            if (e.status == 404) return "$who's door has no /a2a path: its magi is older than A2A. " +
+                "Upgrade magi there — this was not retried."
             return when (e.reason) {
                 "MAGI_COMPANION_REFUSED" -> e.message
                 "MAGI_UPGRADE_REQUIRED" -> "$who and this IDE's magi do not hand work to each other (${e.message}). " +

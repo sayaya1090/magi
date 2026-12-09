@@ -585,6 +585,57 @@ JetBrains `transport/A2AClient.kt`(`A2AClient`, `Seen`, `A2AFollowed`), 두 편�
 (BoringSSL)** 둘 다, JetBrains는 JVM(`MAGI_TEST_JETBRAINS_CP`가 없으면 건너뜀). 편집기 단위 시험은 VS Code `src/test/a2a.test.ts`,
 JetBrains `A2AClientTest`(「건넨 일의 지금도 넷이 갈라져 온다」를 A2A로 옮긴 것 포함). Electron에서 sigalgs를 빼면 실패한다는 음성
 대조는 다시 재지 않았다(0단계 §5.3의 측정에 기댄다).
+
+#### 4단계 구현 메모 (CASE-96)
+
+컷오버 릴리스다. `MAGI_A2A`를 없애 A2A 경로를 항상 켜고, 예전 위임 세 메서드(`hand`·`hand-state`·`watch`)를 거절 전용 묘비로 바꿨다.
+데몬의 `answerHand`·`streamWatch` 본체, `fleetWatchRelay`, `daemon.Client`의 `Hand`·`Handed`·`Watch`는 표·호출에서 빠졌지만 삭제는
+5단계로 남겼다.
+
+**D7 결정: (2) 위임 세 메서드만 묘비, 발행 연산은 예전 문에 남긴다.** 작업 전에 `ask_user`로 물었고 3분 안에 답이 없어 권고안 (2)로
+진행했으며, 뒤에 사용자가 (2)를 확정했다. 그래서 `--fleet-door`와 `/fleet`는 `about`·`capabilities`·`capability`·`capability-call`을
+그대로 전달하고, 위임 세 메서드에만 묘비로 답한다. Agent Card `skills`와 `magi/capabilityCall`은 별도 케이스다. 이에 맞춰 §7 개정안의
+「magi 확장 둘」은 「magi 확장 하나(`looking`)」로 적고, 발행 연산은 예전 문으로 닿는다고 덧붙였다(`docs/ARCHITECTURE.ko.md`·`.md`).
+
+| 제안 이름·항목 | 구현 | 그대로인가, 바꾼 이유 |
+|---|---|---|
+| `MAGI_A2A` | 없앴다. 데몬은 기동 때 항상 중계를 열고(`daemon.OpenRelay(true)`) 루프백 문을 다툰다. 모든 `--fleet-listen` 문에 `/a2a/`가 걸린다 | `OpenRelay`는 남겼다 — 시험이 「신 문 + 구 데몬」을 흉내 내려고 끈다 |
+| 묘비 문장 | `daemon.Retired`(제안 이름 아님, 새 이름) 한 문장. 소켓 `hand`·`hand-state`는 `answerRetired`, 소켓 `watch`는 `streamRetired`(한 프레임 뒤 끝), `--fleet-door`·`/fleet`는 `doorRetired`가 데몬에 넘기기 **전에** 답한다 | 문에서 답하는 이유: 업그레이드 뒤 재시작하지 않은 구 데몬이 문 뒤에 있으면 일을 받아 버린다. `--fleet-door`는 묘비 한 줄 뒤 연결을 끝낸다 |
+| `ProtoVersion` | 2(`protocol.go`). VS Code `PROTO_VERSION`도 2(`clients/vscode/src/core/protocol.ts`, `wire.test.ts`가 둘을 맞춘다) | 그대로 |
+| caps의 위임 이름 | `capsOf`(`doors.go`)를 대조했다: `hand`·`hand-state`·`watch`에는 처음부터 cap 이름이 없었다(`noCap`의 `onPress`). 뺄 이름이 없었고, `noCap`에서 두 줄을 지웠다. `companion-operations`는 D7 (2)로 남는다 | §4.4 D3의 미검증 항목 해소 |
+| `retiredFields` | `wire_invariant_test.go`. 추가 전용 목록에서 `looking`·`handover`를 지우고, 예약 목록은 **이름·구조체·타입**을 함께 묶는다(`TestRetiredWireNamesAreNotReused`) | 「되살아나면 실패」를 「다른 구조체에 나타나거나 다른 타입이면 실패」로 구체화했다 — 두 필드가 5단계까지 원래 자리에 남기 때문. 변이(타입·구조체 바꾸기) 둘 다 실패함을 확인 |
+| 클라이언트 폴백 | Go `hand_off`: `Hand.Reach` 칸을 없애고 `A2A`만 탄다. 엔드포인트가 없으면 로컬은 「업그레이드하고 재시작」, 원격은 「`--fleet-listen`을 열고 주소와 함께 승인」을 말하고 보내지 않는다(`across.go` `noDoor`). VS Code `handoff.ts`·JetBrains `PlanToolWindow`도 같은 뜻의 문장으로 끝내고 `hand-state` 폴을 없앴다(JetBrains 번들 키 `plan.ask.nodoor`·`plan.ask.noidentity`) | `companion.Reach` 타입은 `companion_call`(D7 (2))이 쓰므로 남겼다 |
+| 404 문장 | 「MAGI_A2A 없이 띄웠을 수도」를 세 클라이언트에서 지웠다 | 플래그가 없어졌으므로 |
+| 커밋 | 이 작업 환경은 git 신원이 없어 NERV가 케이스를 커밋 하나로 통합한다. 그 커밋이 §4.5가 말하는 「컷오버 커밋 하나」다 | — |
+
+시험 이식: `internal/adapter/tool/companion`의 위임 시험은 소켓 대신 **시험용 가짜 A2A 문**(`a2afake_test.go`: `a2a` 패키지의
+`ReadSendMessage`·`NewFollow`·`TaskOf`·`CanSubscribe`·`Refused`·`NeedsRestart` 변환기 앞에 시험의 가짜 엔진을 둔 TLS 서버)으로 옮겼다.
+옛 와이어 전용이던 두 시험은 A2A 뜻으로 바꿨다: 「응답은 하는데 컴패니언이 없는 문은 대기를 끝낸다」(`MAGI_RESTART_REQUIRED`),
+「끊긴 스트림은 끝난 스트림이 아니다」(재구독으로 답이 온다). `cmd/magi/hand_test.go`의 수신 쪽 시험은 소켓 대신 엔진의 `Taker`를
+직접 부른다(중계 `a2arelay.go`가 부르는 길). 문 시험의 watch 스트리밍 두 건은 지우고 `TestTheOldDelegationMethodsAnswerOnlyTheUpgradeSentence`가
+소켓·`--fleet-door`·`/fleet` 세 길의 묘비를 잰다.
+
+검증(2026-12-10, macOS, 작업 샌드박스가 `/tmp` 루트 쓰기를 막아 소켓 시험의 짧은 경로를 `/tmp/b/s`로 바꾼 **시험 사본**에서 기준과 똑같이 잼 —
+저장소에는 넣지 않았다):
+
+- `go test ./...`(최종 트리, `-v`): 실패 시험 목록이 기준 `de9723b8c`와 **같다**(19줄 대 19줄, 다른 것은 패키지 줄의 소요 시간뿐). 기준
+  실패는 sandbox-exec 거부, sigterm 실측, TLS 키 불일치 등 환경 원인이다. 중간 실행에서 보인 `TestExpSyncRefusesAnUnknownTeam`은
+  기준 사본 단독 실행에서도 3/3 실패하는 간헐 실패이고 최종 실행에서는 나오지 않았다.
+- `internal/arch`, `internal/adapter/a2a` 골든, `wire_invariant_test.go`(새 목록·`retiredFields`, 변이 둘 다 검출) 통과.
+- VS Code `npm test`: 711건 중 704 통과, 실패 0, 건너뜀 7.
+- JetBrains `:core:test` 487건 실패 0(건너뜀 6), `ArchitectureTest` 8/8 — CASE-89의 미추적 실패는 해소됐다. `:intellij:compileKotlin` 성공.
+- §5.2 행렬: 신→구 문 404(`TestHandOffToADoorWithoutA2ASaysUpgradeAndDoesNotRetry`, 라우트 없는 mTLS 서버), 신→ssh 전용 상대
+  (`TestWithNoAdvertisedDoorHandOffSaysWhatIsMissingAndSendsNothing`), 구→신 `/fleet`·`--fleet-door`·소켓
+  (`TestTheOldDelegationMethodsAnswerOnlyTheUpgradeSentence`), 신 문+구 데몬·`A2A-Version` 없음·`looking` 미선언(2·3단계의 기존 시험,
+  그대로 통과). **실제 구 바이너리 확인**: `99d5346cd` 소스로 빌드한 구 `daemon.Client`가 실제 신 `magi --daemon`에 `hand`·`hand-state`·`watch`를
+  보내 세 번 모두 묘비 문장을 오류로 받았고, 신 `magi --fleet-door`는 `hand` 한 줄에 묘비 한 줄을 쓰고 끝났다(뒤의 `about`은 읽지 않음).
+  같은 데몬 로그에 플래그 없이 「A2A loopback door on 127.0.0.1:…」가 찍혔다.
+- 신-신 원격 mTLS·루프백: `TestA2AOperationsOverBothDoors`(§3.1 연산), `TestA2ARefusesWhatItShould`(버전·`looking`·재시작·지문 범위),
+  `TestHandOffOverA2A` 모두 두 경로에서 통과. 편집기 탐침 `TestEditorClientsOverTheLoopbackDoor`는 탐침을 빌드해 붙여 실제로 돌렸다:
+  VS Code Node(OpenSSL 3.6.5)·VS Code 내장 Electron 43.8.3(BoringSSL)·JetBrains JVM(GraalVM 25) 셋 다 이 머신의 키로 건네고 답을 들었고,
+  승인되지 않은 키는 거절됐다.
+- 확인하지 못한 것: 실제 구 **편집기**(VS Code·JetBrains 구판)가 묘비 문장을 화면에 어떻게 그리는지는 화면으로 보지 않았다(구 Go 클라이언트로만 잼).
+
 ---
 
 ## 6. 범위 밖

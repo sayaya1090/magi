@@ -24,7 +24,9 @@ import (
 //
 // # Same door, different pipe
 //
-// door.go is the rule — four methods, and only companions this account published. This file is
+// door.go is the rule: the methods it allows (about and the published operations; the three that
+// handed work over before A2A answer only daemon.Retired), and only companions this account
+// published. This file is
 // one way of getting bytes to it: a TLS listener instead of an ssh forced command. Everything the
 // door refuses is refused here too, because it is the same two functions being called.
 //
@@ -86,11 +88,9 @@ func fleetServeOn(ctx context.Context, ln net.Listener, configDir, host string, 
 	mux.HandleFunc(fleetJoinPath, func(w http.ResponseWriter, r *http.Request) {
 		fleetJoinHandle(w, r, configDir, id)
 	})
-	// A2A, only when switched on (a2adoor.go). Off, the route does not exist and /a2a/… is the 404
-	// it always was — which is also what a newer client reads as "that machine is older".
-	if a2aOn() {
-		mux.Handle(a2aPath, a2aDoor{configDir: configDir, caller: a2aRemoteCaller(configDir)})
-	}
+	// A2A (a2adoor.go). A door without this route, a magi from before A2A, answers /a2a/... with a
+	// 404, which is what a newer client reads as "that machine is older".
+	mux.Handle(a2aPath, a2aDoor{configDir: configDir, caller: a2aRemoteCaller(configDir)})
 	srv := &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
@@ -126,11 +126,10 @@ func fleetServeOn(ctx context.Context, ln net.Listener, configDir, host string, 
 
 // fleetHandle carries one request to one companion and answers with its reply.
 //
-// Request and reply for three of the four methods: ask what a companion is, hand it work, ask how
-// that work went. `watch` streams — the daemon pushes a frame per change and closes when there is
-// nothing more coming — so for it the reply is the response BODY held open, one JSON line per
-// frame, flushed as each arrives. Same rule as the ssh door's relay: the connection is the
-// stream's, and it ends with it.
+// One request and one reply: `about` and the published operations. Handing work over is not among
+// them since the cutover to A2A (docs/proposals/a2a-companion-delegation-2026-12-08.md, stage 4):
+// hand, hand-state and watch are answered with daemon.Retired before anything is dialled, and work
+// is handed over at /a2a/ on this same listener.
 func fleetHandle(w http.ResponseWriter, r *http.Request, configDir string) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "POST", http.StatusMethodNotAllowed)
@@ -156,6 +155,12 @@ func fleetHandle(w http.ResponseWriter, r *http.Request, configDir string) {
 		expSyncHandle(w, configDir, body)
 		return
 	}
+	if doorRetired(ask.Method) {
+		// Answered here, not by the daemon behind: one that has not restarted since the upgrade
+		// would still take the work.
+		answerFleet(w, daemon.Response{Err: daemon.Retired})
+		return
+	}
 	if !doorAllows(ask.Method) {
 		answerFleet(w, daemon.Response{Err: "a fleet door carries " + doorMethods +
 			" and nothing else; " + ask.Method + " has to be asked for on that machine"})
@@ -178,10 +183,6 @@ func fleetHandle(w http.ResponseWriter, r *http.Request, configDir string) {
 		answerFleet(w, daemon.Response{Err: "could not pass it on"})
 		return
 	}
-	if ask.Method == "watch" {
-		fleetWatchRelay(w, r, conn)
-		return
-	}
 	line, err := bufioReadLine(conn)
 	if err != nil && len(line) == 0 {
 		answerFleet(w, daemon.Response{Err: "that companion stopped answering"})
@@ -195,6 +196,9 @@ func fleetHandle(w http.ResponseWriter, r *http.Request, configDir string) {
 
 // fleetWatchRelay streams a watch's frames into the response body until the daemon closes the
 // stream or the caller leaves.
+//
+// Not called since the cutover: watch is answered by doorRetired. It goes with the daemon's own
+// streamWatch in stage 5 of docs/proposals/a2a-companion-delegation-2026-12-08.md.
 //
 // The caller leaving is noticed through the request context, and what it has to unblock is the
 // READ on the unix socket — a watch nothing is happening in writes nothing, so without the close

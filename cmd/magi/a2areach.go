@@ -11,8 +11,9 @@ import (
 // reachA2A finds a companion's A2A endpoint for hand_off (stage 3 of
 // docs/proposals/a2a-companion-delegation-2026-12-08.md).
 //
-// (nil, nil) means no endpoint — the flag is off, or nothing says where one is — and hand_off takes
-// the older way. Where it is looked for, in order:
+// (nil, nil) means no endpoint, because nothing says where one is. hand_off then says what is
+// missing and sends nothing: since the cutover there is no older way to fall back to. Where it is
+// looked for, in order:
 //
 //   - a companion on this machine: the URL its record advertises (daemon.Info.A2A), and failing that
 //     the loopback door's address in fleet-listen.addr. The door there presents this machine's own
@@ -20,12 +21,9 @@ import (
 //   - a companion on an admitted machine with an address: that address's /a2a/, pinned to the key
 //     that was admitted for it.
 //
-// A machine reached only over ssh has no endpoint, and is handed work the older way until the
-// cutover says otherwise (§5.2).
+// A machine reached only over ssh has no endpoint. Work is not handed over ssh any more (5.2), and
+// the asker is told that machine has to open --fleet-listen and be admitted with its address.
 func reachA2A(_ context.Context, host, socket string) (*a2a.Client, error) {
-	if !a2aOn() {
-		return nil, nil
-	}
 	cfg := configDirOf()
 	return a2aEndpoint(cfg, thisHost(), host, socket)
 }

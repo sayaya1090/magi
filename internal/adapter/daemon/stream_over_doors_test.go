@@ -81,7 +81,6 @@ func TestEveryDoorThatGivesTheConnectionOverSaysWhenItIsOver(t *testing.T) {
 	// leaves the table is caught below; one that joins it without an entry is caught too.
 	asks := map[string]Request{
 		"transcript": {Method: "transcript", Session: "s_new"},
-		"watch":      {Method: "watch", Name: "r_1"},
 	}
 	// Selected in BOTH directions, the way consoleSurface is: the table picks the doors, and every
 	// door named here must have been picked. Without the second half the selection is prose anybody

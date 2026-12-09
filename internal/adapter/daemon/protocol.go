@@ -1154,7 +1154,10 @@ type UpdateResult struct {
 // (Response.Proto). It is bumped when the Request/Response shape gains a capability peers negotiate
 // on, so a newer and an older instance can each learn what the other speaks and one can down-convert
 // for the other. It is NOT the binary version (that is Response.Version).
-const ProtoVersion = 1
+//
+// 2 since the cutover to A2A (D3 of docs/proposals/a2a-companion-delegation-2026-12-08.md): hand,
+// hand-state and watch answer only Retired, so a UI client reading 2 knows they are gone.
+const ProtoVersion = 2
 
 // Caps names the negotiable protocol capabilities this build speaks, carried in the `about`
 // handshake (Response.Caps). A sender checks a peer's advertised set (PeerInfo.Supports / a Client's

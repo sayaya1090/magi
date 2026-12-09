@@ -322,12 +322,10 @@ func runDaemonMode(p daemonModeParams) int {
 			}
 		}
 	}()
-	// A2A, behind its flag (a2adoor.go). Opened before Serve so the first connection already sees
-	// it; the loopback door is competed for by every daemon of the account and held by one.
-	if a2aOn() {
-		daemon.OpenRelay(true)
-		go a2aLoopback(cronCtx, plat.ConfigDir(), thisHost(), sockPath, os.Stderr)
-	}
+	// A2A (a2adoor.go), always. Opened before Serve so the first connection already sees it; the
+	// loopback door is competed for by every daemon of the account and held by one.
+	daemon.OpenRelay(true)
+	go a2aLoopback(cronCtx, plat.ConfigDir(), thisHost(), sockPath, os.Stderr)
 	a.EnableBackgroundReconciliation()
 	serveErr := serving.Serve(dctx, daemonEngine{
 		App: a, workdir: wd, handover: taking, configDir: plat.ConfigDir(), obs: p.obs, theme: cfg.Theme,
