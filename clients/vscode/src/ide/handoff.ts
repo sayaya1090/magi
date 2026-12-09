@@ -1,8 +1,7 @@
 import * as vscode from 'vscode';
-import { Daemon } from '../core/daemon';
 import { Companion } from './workspace';
 import { Handed, dispatchLabel, handState, peerLabel, peers } from '../core/handoff';
-import { A2AClient, Seen, a2aOn, endpointOf, explain, follow, loadIdentity } from '../core/a2a';
+import { A2AClient, Seen, endpointOf, explain, follow, loadIdentity } from '../core/a2a';
 import { configDir } from '../core/workspace';
 import { Response } from '../core/protocol';
 
@@ -20,8 +19,6 @@ export class HandOff implements vscode.Disposable {
    * it: a `Handed` is drawn by a panel, and a controller is not something a panel can be sent.
    */
   private readonly streams = new Map<Handed, AbortController>();
-  private timer: NodeJS.Timeout | null = null;
-  private gone = false;
   private readonly changed = new vscode.EventEmitter<Handed[]>();
   readonly onChanged = this.changed.event;
 
@@ -75,41 +72,23 @@ export class HandOff implements vscode.Disposable {
     );
     if (!kind) return;
 
-    // Through their A2A endpoint when MAGI_A2A is on and one is advertised (stage 3). Otherwise — and
-    // only otherwise — the older way below: one handoff is carried by one wire from start to finish.
-    const a2a = this.a2aTo(pick.peer.socket);
-    if (a2a) {
-      await this.askA2A(a2a, pick.label, pick.peer.socket, text, kind.looking);
-      return;
-    }
-
-    // Their socket, not ours: it becomes their work, on their daemon.
-    const far = await Daemon.connect(pick.peer.socket).catch(() => null);
-    if (!far) {
-      void vscode.window.showWarningMessage(`magi: could not reach ${pick.label}.`);
-      return;
-    }
-    try {
-      const r = await far.exchange({ method: 'hand', name: dispatchLabel(this.me), text, looking: kind.looking });
-      if (!r.ok || !r.out) {
-        // A refusal is an answer — mid-turn, chaining refused. Said plainly rather than swallowed.
-        void vscode.window.showWarningMessage(`magi: ${pick.label} did not take it — ${r.error ?? 'no reason given'}`);
-        return;
-      }
-      this.work.push({ socket: pick.peer.socket, who: pick.label, receipt: r.out, asked: text });
-      this.changed.fire(this.handed);
-      void vscode.window.showInformationMessage(`magi: ${pick.label} took it (${r.out.slice(-6)}).`);
-      this.watch();
-    } finally { far.close(); }
-  }
-
-  /** A client for that companion's A2A endpoint, or null when the older way is the way. */
-  private a2aTo(socket: string): A2AClient | null {
-    if (!a2aOn()) return null;
+    // Through their A2A endpoint: since the cutover (stage 4) the one way work is handed over. A
+    // companion with no endpoint is told what is missing and nothing is sent: the socket methods that
+    // handed work over before answer only a refusal now.
     const cfg = configDir();
-    const url = endpointOf(socket, cfg);
-    const id = url ? loadIdentity(cfg) : null;
-    return url && id ? new A2AClient(url, id) : null;
+    const url = endpointOf(pick.peer.socket, cfg);
+    if (!url) {
+      void vscode.window.showWarningMessage(`magi: ${pick.label} has no A2A door: its magi is older than A2A, ` +
+        `or has not been restarted since magi was upgraded. Upgrade magi and restart ${pick.label}. Nothing was sent.`);
+      return;
+    }
+    const id = loadIdentity(cfg);
+    if (!id) {
+      void vscode.window.showWarningMessage(`magi: this machine has no fleet identity to present at ${pick.label}'s ` +
+        `door (fleet-cert.pem and fleet-key.pem in ${cfg}). Start magi once to make one. Nothing was sent.`);
+      return;
+    }
+    await this.askA2A(new A2AClient(url, id), pick.label, pick.peer.socket, text, kind.looking);
   }
 
   /**
@@ -160,37 +139,7 @@ export class HandOff implements vscode.Disposable {
     }
   }
 
-  /**
-   * Poll the receipts.
-   *
-   * One connection per receipt, and only while something is unfinished — a finished one is drawn
-   * from what was last learned rather than asked about again. Started on the first hand-off rather
-   * than at activation: a window that never hands anything over should not hold a timer.
-   */
-  private watch(): void {
-    if (this.timer || this.gone) return;
-    const tick = async (): Promise<void> => {
-      if (this.gone) return;
-      // Work handed over through A2A is followed on its stream, not polled.
-      const live = this.work.filter((w) => !w.over && !this.streams.has(w));
-      if (!live.length) { this.timer = null; return; }
-      for (const w of live) {
-        const far = await Daemon.connect(w.socket).catch(() => null);
-        const r = far ? await far.exchange({ method: 'hand-state', name: w.receipt }).catch(() => null) : null;
-        far?.close();
-        const { line, over } = handState(r);
-        w.line = line;
-        w.over = over;
-      }
-      this.changed.fire(this.handed);
-      if (!this.gone) this.timer = setTimeout(() => void tick(), 3000);
-    };
-    this.timer = setTimeout(() => void tick(), 0);
-  }
-
   dispose(): void {
-    this.gone = true;
-    if (this.timer) clearTimeout(this.timer);
     for (const ctl of this.streams.values()) ctl.abort();
     this.streams.clear();
     this.changed.dispose();

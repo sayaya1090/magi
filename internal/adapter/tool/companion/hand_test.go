@@ -5,11 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 
 	"github.com/sayaya1090/magi/internal/shortdir"
@@ -36,6 +34,7 @@ type team struct {
 	cfgDir string
 	store  *jsonl.Store
 	reader *app.App
+	door   *fakeDoor
 }
 
 // heard is a daemon that remembers what it was handed.
@@ -135,7 +134,7 @@ func newTeam(t *testing.T) *team {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &team{t: t, cfgDir: shortDir(t), store: st,
+	return &team{t: t, cfgDir: shortDir(t), store: st, door: newFakeDoor(t),
 		reader: app.New(st, nil, builtin.NewRegistry(), bus.New(), nil, app.Config{})}
 }
 
@@ -158,6 +157,7 @@ func (tm *team) memberOf(sid, name, role string, id daemon.Identity, eng daemon.
 	running.Add(1)
 	tm.t.Cleanup(func() { cancel(); running.Wait() })
 	go func() { defer running.Done(); _ = daemon.Serve(ctx, eng, sock) }()
+	tm.door.put(sock, eng)
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		if cl, err := daemon.Dial(sock); err == nil {
@@ -256,10 +256,10 @@ func (tm *team) askWatching(tool companion.Hand, sid, to, request string) (sessi
 	if tool.Machine == "" {
 		tool.Machine = daemon.Host() // production sets it; without it nobody reads as a neighbour
 	}
-	if tool.Reach == nil {
-		// The same door production uses. reachCompanion dials a socket published here and relays
-		// otherwise; a test that skipped it would be testing a path nothing runs.
-		tool.Reach = (&crossing{}).reach()
+	if tool.A2A == nil {
+		// An A2A door in front of every companion this team started: since the cutover it is the one
+		// way work is handed over, beside or across a machine (a2afake_test.go).
+		tool.A2A = tm.door.reach()
 	}
 	// Every call carries a form: it is required, and a fixture that omitted it would be testing
 	// the refusal instead of the thing under test.
@@ -323,8 +323,8 @@ func (tm *team) askKind(tool companion.Hand, sid, to, request string, looking bo
 	if tool.Machine == "" {
 		tool.Machine = daemon.Host()
 	}
-	if tool.Reach == nil {
-		tool.Reach = (&crossing{}).reach()
+	if tool.A2A == nil {
+		tool.A2A = tm.door.reach()
 	}
 	args, err := json.Marshal(map[string]any{"to": to, "request": request,
 		"so_that":   "I can finish the part I am on",
@@ -844,15 +844,14 @@ func TestWorkForAnotherMachineCrossesWithTheRequestIntact(t *testing.T) {
 	there := tm.abroad("design", far)
 	master := tm.member("m", "master", "coordinating", &heard{})
 
-	x := &crossing{}
 	res, watched := tm.askWatching(
-		companion.Hand{Self: master, Called: "master", Machine: "mini", Reach: x.reach()},
+		companion.Hand{Self: master, Called: "master", Machine: "mini"},
 		"m", "design", "rewrite the settings screen")
 
 	if res.IsError {
 		t.Fatalf("handing across answered %q", text(t, res))
 	}
-	hosts, socks := x.asked()
+	hosts, socks := tm.door.asked()
 	if len(hosts) == 0 || hosts[0] != "buildbox" || socks[0] != there.Socket {
 		t.Errorf("it reached %v %v", hosts, socks)
 	}
@@ -901,9 +900,8 @@ func TestARefusalFromAnotherMachineComesBackAsItWasWritten(t *testing.T) {
 	tm.abroad("design", &farSide{refuse: "design is mid-turn (rebuilding the index)"})
 	master := tm.member("m", "master", "coordinating", &heard{})
 
-	x := &crossing{}
 	res, watched := tm.askWatching(
-		companion.Hand{Self: master, Called: "master", Machine: "mini", Reach: x.reach()},
+		companion.Hand{Self: master, Called: "master", Machine: "mini"},
 		"m", "design", "something")
 	if !res.IsError {
 		t.Fatal("a refusal from the far side read as success")
@@ -927,9 +925,8 @@ func TestTheAnswerIsFetchedFromTheMachineThatHasIt(t *testing.T) {
 	tm.abroad("design", far)
 	master := tm.member("m", "master", "coordinating", &heard{})
 
-	x := &crossing{}
 	_, watched := tm.askWatching(
-		companion.Hand{Self: master, Called: "master", Machine: "mini", Reach: x.reach()},
+		companion.Hand{Self: master, Called: "master", Machine: "mini"},
 		"m", "design", "something")
 	if len(watched) != 1 {
 		t.Fatalf("%d waits registered", len(watched))
@@ -961,9 +958,8 @@ func TestACompanionThatRestartedMidWorkEndsTheWait(t *testing.T) {
 	tm.abroad("design", far)
 	master := tm.member("m", "master", "coordinating", &heard{})
 
-	x := &crossing{}
 	_, watched := tm.askWatching(
-		companion.Hand{Self: master, Called: "master", Machine: "mini", Reach: x.reach()},
+		companion.Hand{Self: master, Called: "master", Machine: "mini"},
 		"m", "design", "something")
 	if len(watched) != 1 {
 		t.Fatalf("%d waits registered", len(watched))
@@ -1009,9 +1005,8 @@ func TestAMachineThatDoesNotAnswerDoesNotEndTheWait(t *testing.T) {
 	tm.abroad("design", far)
 	master := tm.member("m", "master", "coordinating", &heard{})
 
-	x := &crossing{}
 	_, watched := tm.askWatching(
-		companion.Hand{Self: master, Called: "master", Machine: "mini", Reach: x.reach()},
+		companion.Hand{Self: master, Called: "master", Machine: "mini"},
 		"m", "design", "something")
 	if labels, _, _ := far.took(); len(labels) != 1 || len(watched) != 1 {
 		t.Fatalf("labels=%v waits=%d", labels, len(watched))
@@ -1024,7 +1019,7 @@ func TestAMachineThatDoesNotAnswerDoesNotEndTheWait(t *testing.T) {
 		_, _, shown := far.took()
 		return len(shown) > 0
 	})
-	x.breaks(errors.New("ssh: connect to host buildbox port 22: Network is unreachable"))
+	tm.door.breaks(errors.New("ssh: connect to host buildbox port 22: Network is unreachable"))
 	time.Sleep(100 * time.Millisecond)
 	if news, over := watched[0].Probe(); over || news != "" {
 		t.Errorf("an unreachable machine ended the wait: %q over=%v", news, over)
@@ -1173,6 +1168,7 @@ func (tm *team) abroad(name string, eng daemon.Engine) cluster.Member {
 	running.Add(1)
 	tm.t.Cleanup(func() { cancel(); running.Wait() })
 	go func() { defer running.Done(); _ = daemon.Serve(ctx, eng, sock) }()
+	tm.door.put(sock, eng)
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		if cl, err := daemon.Dial(sock); err == nil {
@@ -1184,65 +1180,6 @@ func (tm *team) abroad(name string, eng daemon.Engine) cluster.Member {
 	m := cluster.Member{Host: "buildbox", Socket: sock, Name: name, Role: "screens", Seen: time.Now()}
 	tm.elsewhere(m)
 	return m
-}
-
-// crossing is a Reach that dials instead of spawning ssh, and remembers what it was asked to reach.
-type crossing struct {
-	mu     sync.Mutex
-	hosts  []string
-	socks  []string
-	broken error
-	// goneAfter makes every crossing past the nth reach the machine and find no companion. A
-	// count rather than a flag because the handing over is itself a crossing, and the thing under
-	// test is what happens to the one after it.
-	goneAfter int
-}
-
-// cut is a crossing whose stream closes with nothing said — what a daemon dying mid-watch leaves
-// behind, and what a daemon that has finished leaves behind, which is the whole problem.
-type cut struct{ n int32 }
-
-func (c *cut) Read([]byte) (int, error)    { return 0, io.EOF }
-func (c *cut) Write(b []byte) (int, error) { atomic.AddInt32(&c.n, 1); return len(b), nil }
-func (c *cut) Close() error                { return nil }
-
-func (c *crossing) reach() companion.Reach {
-	return func(_ context.Context, host, socket string) (*daemon.Client, error) {
-		c.mu.Lock()
-		c.hosts, c.socks = append(c.hosts, host), append(c.socks, socket)
-		broken, n, gone := c.broken, len(c.hosts), c.goneAfter
-		c.mu.Unlock()
-		if broken != nil {
-			return nil, broken
-		}
-		if gone > 0 && n > gone {
-			return daemon.Over(noCompanion{}), nil
-		}
-		return daemon.Dial(socket)
-	}
-}
-
-// noCompanion is a crossing that got to the far machine and found nothing behind the socket — what
-// the relay over there reports by its exit code, and the one failure a caller on this side could
-// never work out for itself.
-type noCompanion struct{}
-
-func (noCompanion) Read([]byte) (int, error) {
-	return 0, fmt.Errorf("%w: nothing is listening at that socket", daemon.ErrGone)
-}
-func (noCompanion) Write(b []byte) (int, error) { return len(b), nil }
-func (noCompanion) Close() error                { return nil }
-
-func (c *crossing) asked() (hosts, socks []string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return append([]string(nil), c.hosts...), append([]string(nil), c.socks...)
-}
-
-func (c *crossing) breaks(err error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.broken = err
 }
 
 // The roster names what each companion can do, so a model can choose without asking anybody.
@@ -1320,91 +1257,74 @@ func TestAMachineThatCannotDescribeSaysWhichOne(t *testing.T) {
 	}
 }
 
-// A machine that answers and has no companion ends the wait, where a machine that does not answer
-// does not.
+// A door that answers and has no companion behind it ends the wait, where a machine that does not
+// answer does not.
 //
 // The two are the same missing bytes from here and opposite instructions: one is nothing coming
-// ever, the other is a link to try again. Only the far side can tell them apart, so this is really
-// a test that its answer is carried rather than flattened into "the crossing failed".
-func TestAMachineThatAnswersWithNoCompanionEndsTheWait(t *testing.T) {
+// until somebody restarts the companion, the other is a link to try again. Only the door can tell
+// them apart, so this is really a test that what it says is carried rather than flattened into
+// "the crossing failed". On the older wire this was a relay exit code; through A2A it is
+// MAGI_RESTART_REQUIRED (D4).
+func TestADoorThatAnswersWithNoCompanionEndsTheWait(t *testing.T) {
 	tm := newTeam(t)
-	tm.abroad("design", &farSide{})
+	there := tm.abroad("design", &farSide{})
 	master := tm.member("m", "master", "coordinating", &heard{})
 
-	x := &crossing{goneAfter: 1} // the handing over is real; everything after finds nobody
 	_, watched := tm.askWatching(
-		companion.Hand{Self: master, Called: "master", Machine: "mini", Reach: x.reach()},
-		"m", "design", "something")
+		companion.Hand{Self: master, Called: "master", Machine: "mini"}, "m", "design", "something")
 	if len(watched) != 1 {
 		t.Fatalf("%d waits registered", len(watched))
 	}
 	defer watched[0].Done()
-	nudged(t, watched[0])
-	news, over := watched[0].Probe()
-	if !over {
-		t.Fatalf("a machine that said the companion is gone left the wait running: %q", news)
-	}
-	if !strings.Contains(news, "design on buildbox") || !strings.Contains(news, "no longer running") {
-		t.Errorf("the news does not say who, where, or what happened: %q", news)
+	tm.door.empties(there.Socket) // the handing over is real; everything after finds nobody
+	news := ends(t, watched[0])
+	if !strings.Contains(news, "design") || !strings.Contains(news, "Restart") {
+		t.Errorf("the news does not say who, or what to do: %q", news)
 	}
 }
 
 // A stream that was cut is not a stream that finished.
 //
-// A daemon that dies with a watch open closes the socket, and from the asking side that is byte for
-// byte what a daemon looks like when it has said its last word and hung up. Read as finished, the
-// watch stops and nobody is ever told anything — the wait sits for its full two hours. Observed by
-// killing a companion mid-work across two containers.
-//
-// The last word is the only thing that separates them, so a close without one has to reconnect, and
-// the reconnect is what establishes which happened.
+// A door whose companion dies with a stream open closes it, and from the asking side that is byte
+// for byte what a stream looks like when it has said its last event and hung up. Read as finished,
+// the follow stops and nobody is ever told anything. A2A says the last event is a terminal state
+// (spec 3.1.2), so a close without one is picked back up with SubscribeToTask, and the answer still
+// comes back down the new stream.
 func TestAStreamThatWasCutIsNotAStreamThatFinished(t *testing.T) {
 	tm := newTeam(t)
-	tm.abroad("design", &farSide{})
+	far := &farSide{}
+	tm.abroad("design", far)
 	master := tm.member("m", "master", "coordinating", &heard{})
 
-	// The handing over is real; the watch after it is cut with nothing said; everything after that
-	// reaches the machine and finds no companion, which is what a dead daemon answers.
-	x := &cutting{goneAfter: 2}
+	tm.door.cutsNext(1) // the stream SendStreamingMessage opened is closed after the task, saying nothing more
 	_, watched := tm.askWatching(
-		companion.Hand{Self: master, Called: "master", Machine: "mini", Reach: x.reach()},
-		"m", "design", "something")
+		companion.Hand{Self: master, Called: "master", Machine: "mini"}, "m", "design", "something")
 	if len(watched) != 1 {
 		t.Fatalf("%d waits registered", len(watched))
 	}
 	defer watched[0].Done()
-	nudged(t, watched[0])
-	news, over := watched[0].Probe()
-	if !over {
-		t.Fatalf("a cut stream was read as a finished one, so nothing was ever said: %q", news)
+	if news, over := watched[0].Probe(); over {
+		t.Fatalf("a cut stream was read as the end of the work: %q", news)
 	}
-	if !strings.Contains(news, "no longer running") {
-		t.Errorf("the news does not say what happened: %q", news)
-	}
+	far.says(daemon.Handover{Done: true, Answer: "the screen is rewritten"})
+	settles(t, "the answer never came back down a resubscribed stream", func() bool {
+		got, done := watched[0].Answer()
+		return done && got == "the screen is rewritten"
+	})
 }
 
-// cutting reaches for real once, then hands back a stream that closes saying nothing, then reports
-// a machine with no companion on it.
-type cutting struct {
-	mu        sync.Mutex
-	n         int
-	goneAfter int
-}
-
-func (c *cutting) reach() companion.Reach {
-	return func(_ context.Context, _, socket string) (*daemon.Client, error) {
-		c.mu.Lock()
-		c.n++
-		n := c.n
-		c.mu.Unlock()
-		switch {
-		case n == 1:
-			return daemon.Dial(socket)
-		case n <= c.goneAfter:
-			return daemon.Over(&cut{}), nil
+// ends waits for the wait to be over and returns what it was told.
+func ends(t *testing.T, e port.Elsewhere) string {
+	t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		if news, over := e.Probe(); over {
+			return news
 		}
-		return daemon.Over(noCompanion{}), nil
+		time.Sleep(10 * time.Millisecond)
 	}
+	t.Fatal("the wait was never ended")
+	return ""
 }
 
 // Work handed across is asked about by its receipt and by nothing else.
@@ -1419,9 +1339,8 @@ func TestTheAnswerIsAskedForByReceiptAndNothingElse(t *testing.T) {
 	tm.abroad("design", far)
 	master := tm.member("m", "master", "coordinating", &heard{})
 
-	x := &crossing{}
 	_, watched := tm.askWatching(
-		companion.Hand{Self: master, Called: "master", Machine: "mini", Reach: x.reach()},
+		companion.Hand{Self: master, Called: "master", Machine: "mini"},
 		"m", "design", "something")
 	if len(watched) != 1 {
 		t.Fatalf("%d waits registered", len(watched))
@@ -1468,6 +1387,3 @@ func TestACompanionThatAppearsLaterIsAdvertised(t *testing.T) {
 		t.Errorf("a companion that came up later is not offered, so nothing can address it:\n%s", got)
 	}
 }
-
-// dialing is the door as production opens it for a companion on this machine.
-func dialing() companion.Reach { return (&crossing{}).reach() }

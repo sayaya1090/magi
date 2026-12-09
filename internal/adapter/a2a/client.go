@@ -321,11 +321,8 @@ func Explain(err error, who, host string) string {
 	var e *Error
 	switch {
 	case errors.Is(err, ErrOldDoor):
-		// Until the cutover a door of the same version answers 404 too when it runs without MAGI_A2A,
-		// so both are named; after it, only the first remains true.
-		return fmt.Sprintf("%s answered, but its door has no /a2a path: its magi is older than A2A (or "+
-			"was started without MAGI_A2A), so work cannot be handed to %s this way. Upgrade magi on %s "+
-			"— this was not retried", host, who, host)
+		return fmt.Sprintf("%s answered, but its door has no /a2a path: its magi is older than A2A, "+
+			"so work cannot be handed to %s. Upgrade magi on %s — this was not retried", host, who, host)
 	case !errors.As(err, &e):
 		return ""
 	case Is(err, CompanionRefused):

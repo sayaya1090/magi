@@ -110,26 +110,24 @@ type door struct {
 // neither this map nor carrying a cap, so the next door cannot be silently forgotten the way the
 // twenty here were.
 var noCap = map[string]string{
-	"about":      isTheAnswer,
-	"hand":       onPress,
-	"hand-state": onPress,
-	"tool":       onPress,
-	"edit-file":  onPress,
-	"file-do":    onPress,
-	"git":        onPress,
-	"git-diff":   onPress,
-	"git-do":     onPress,
-	"git-msg":    onPress,
-	"git-pr":     onPress,
-	"pr-facts":   onPress,
-	"pr-msg":     onPress,
-	"look-over":  onPress,
-	"complete":   onPress,
-	"open-file":  onPress,
-	"suggest":    onPress,
-	"shell":      onPress,
-	"meet":       onPress,
-	"meet-join":  onPress,
+	"about":     isTheAnswer,
+	"tool":      onPress,
+	"edit-file": onPress,
+	"file-do":   onPress,
+	"git":       onPress,
+	"git-diff":  onPress,
+	"git-do":    onPress,
+	"git-msg":   onPress,
+	"git-pr":    onPress,
+	"pr-facts":  onPress,
+	"pr-msg":    onPress,
+	"look-over": onPress,
+	"complete":  onPress,
+	"open-file": onPress,
+	"suggest":   onPress,
+	"shell":     onPress,
+	"meet":      onPress,
+	"meet-join": onPress,
 }
 
 // Filled in init rather than at declaration: capsOf reads this table, answerAbout calls capsOf,
@@ -162,9 +160,10 @@ func init() {
 		"capability":      {run: answerCapability, needs: (*CapabilityHost)(nil), why: "this companion does not publish callable operations", cap: "companion-operations"},
 		"capability-call": {run: answerCapability, needs: (*CapabilityHost)(nil), why: "this companion does not publish callable operations", cap: "companion-operations"},
 
-		"about":      {run: answerAbout, needs: (*Describer)(nil), why: "this daemon cannot describe its companion"},
-		"hand":       {run: answerHand, needs: (*Taker)(nil), why: "this daemon cannot be handed work"},
-		"hand-state": {run: answerHand, needs: (*Taker)(nil), why: "this daemon cannot be handed work"},
+		"about": {run: answerAbout, needs: (*Describer)(nil), why: "this daemon cannot describe its companion"},
+		// Retired at the cutover (Retired): answered with a refusal that says to upgrade.
+		"hand":       {run: answerRetired},
+		"hand-state": {run: answerRetired},
 		"tool":       {run: answerTool, needs: (*ToolReader)(nil), why: "this daemon cannot read its workspace"},
 		"edit-file":  {run: answerEditFile, needs: (*ToolWriter)(nil), why: "this daemon cannot be asked to edit its workspace"},
 		"file-do":    {run: answerFileDo, needs: (*FileKeeper)(nil), why: "this daemon cannot make or remove files"},
@@ -1222,3 +1221,18 @@ func answerCapability(ctx context.Context, eng Engine, req Request) Response {
 	}
 	return Response{OK: true, Declaration: declaration, OperationResult: result}
 }
+
+// Retired is what a daemon says, since the cutover, to hand, hand-state and watch: the three methods
+// work used to be handed over by, from before A2A (stage 4 of
+// docs/proposals/a2a-companion-delegation-2026-12-08.md, D4).
+//
+// Said in the old shape, Response{Err}, because the only callers left are old ones and that is the
+// shape they read: an older hand_off puts the sentence in front of its model as it is, and an older
+// editor shows it. It names the side that is behind (whoever sent the method) and what to do.
+// Nothing is handed over.
+const Retired = "this magi takes handed-over work over A2A v1 only; upgrade magi on the side that " +
+	"sent this (and its editor plugin, if it came from one). hand, hand-state and watch are no longer " +
+	"answered, so nothing was handed over"
+
+// answerRetired is the tombstone for hand and hand-state. No gate: it says the same to every engine.
+func answerRetired(context.Context, Engine, Request) Response { return Response{Err: Retired} }

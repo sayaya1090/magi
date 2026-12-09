@@ -161,10 +161,12 @@ Lua이고, 위험한 stdlib을 걷어낸 샌드박스 안에서 돌며, 권한�
 문은 둘이고, 차이는 그 키가 누구 것이냐입니다:
 
 - **`--relay`** 는 프로토콜 전부와 임의의 소켓 경로를 나릅니다. 내 기계들에 맞습니다.
-- **`--fleet-door`** 는 남의 키를 위한 좁은 크로싱입니다. 메서드 일곱 개와 이 계정이 발행한 컴패니언만 허용합니다.
-  ssh forced command로 쓰라고 있는 것입니다.
+- **`--fleet-door`** 는 남의 키를 위한 좁은 크로싱입니다. `about`과 공개 기능 메서드, 그리고 이 계정이 발행한
+  컴패니언만 허용합니다. ssh forced command로 쓰라고 있는 것입니다. A2A 전환 뒤로는 일을 건네지 않습니다:
+  구버전 magi가 `hand`·`hand-state`·`watch`를 보내면 magi를 올리라는 한 줄을 받고 문이 닫힙니다. 일은 A2A 문
+  (`/a2a/`, 루프백은 항상, 외부 주소는 `--fleet-listen`)으로 건네며, 승인한 지문으로 상호 TLS를 고정합니다.
 
-공개 기능은 기존 `about`, `hand`, `hand-state`, `watch`에 더해 `capabilities`, `capability`,
+공개 기능은 `about`에 더해 `capabilities`, `capability`,
 `capability-call`로 조회·실행합니다. 사용자 디렉터리의 컴패니언 정책에 선언한 기능만 허용합니다.
 첫 `read_file` 실행기는 `os.Root`로 경로를 제한하고 특수 파일을 거절하며 파일·응답 크기를 제한합니다.
 허용한 root 안의 비밀 내용을 자동 판별하거나 상대별 ACL을 적용하지는 않습니다. 목적·운영 지침은

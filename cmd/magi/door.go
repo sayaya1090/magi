@@ -50,7 +50,7 @@ import (
 // the conversation says which companion is wanted, and that line is checked. It is also the reason
 // the far side dials nothing until the caller has said something — a door that connects first and
 // asks later has already spent the thing it was guarding.
-const doorMethods = "about, hand, hand-state, watch, capabilities, capability, capability-call"
+const doorMethods = "about, capabilities, capability, capability-call"
 
 // doorOpen is the first line a caller sends: which companion, on this machine.
 type doorOpen struct {
@@ -62,15 +62,24 @@ type doorOpen struct {
 // A list of what is allowed rather than of what is not. The protocol grows — three methods were
 // added to it this month — and a deny-list would have silently let each new one through.
 //
-// `watch` is on it deliberately, and late: the door shipped without it, so the push channel the
-// hand-off wait is built around never worked across a machine — every remote wait silently
-// degraded to the backoff poll, one ssh process per poll, answers up to two minutes late, and
-// the far side misread as "a magi too old to stream". It carries no more authority than
-// hand-state (the same answer, pushed instead of asked for); what it needs from the door is a
-// streaming relay, which doorCarry provides for exactly this one method.
+// hand, hand-state and watch are not on it: since the cutover work is handed over through A2A
+// (fleetnet.go, a2adoor.go), and those three are answered by doorRetired before anything is dialled
+// past this door. The published operations stay until they move too (D7).
 func doorAllows(method string) bool {
 	switch method {
-	case "about", "hand", "hand-state", "watch", "capabilities", "capability", "capability-call":
+	case "about", "capabilities", "capability", "capability-call":
+		return true
+	}
+	return false
+}
+
+// doorRetired reports whether a method is one work used to be handed over by before A2A. A caller
+// asking one is an older magi, and is told so in the shape it reads (daemon.Retired) by the door
+// itself, which then hangs up: the daemon behind it may not have restarted since the upgrade, and an
+// older daemon would still take the work.
+func doorRetired(method string) bool {
+	switch method {
+	case "hand", "hand-state", "watch":
 		return true
 	}
 	return false
@@ -131,6 +140,13 @@ func doorCarry(in *bufio.Reader, out io.Writer, errOut io.Writer, conn net.Conn)
 				if werr := writeJSONLine(out, daemon.Response{Err: "malformed request"}); werr != nil {
 					return 1
 				}
+			case doorRetired(req.Method):
+				// The retired method is answered with its tombstone and the connection ends: the
+				// asker is an old magi, and nothing else it says here would be understood either.
+				if werr := writeJSONLine(out, daemon.Response{Err: daemon.Retired}); werr != nil {
+					return 1
+				}
+				return 0
 			case !doorAllows(req.Method):
 				// Refused before it is forwarded, so a method this door does not carry never
 				// reaches the daemon at all.
@@ -142,23 +158,6 @@ func doorCarry(in *bufio.Reader, out io.Writer, errOut io.Writer, conn net.Conn)
 				if werr := enc.Encode(req); werr != nil {
 					fmt.Fprintf(errOut, "magi: could not pass it on: %v\n", werr)
 					return 1
-				}
-				if req.Method == "watch" {
-					// The streaming relay. Every line the daemon pushes crosses as it arrives; the
-					// daemon closing the connection is it saying there is no more coming, which is a
-					// clean end — a refusal (an unknown receipt) arrives the same way, as one frame
-					// before the close, in the shape the caller already parses.
-					for {
-						answer, rerr := answers.ReadBytes('\n')
-						if len(answer) > 0 {
-							if _, werr := out.Write(answer); werr != nil {
-								return 1 // the caller is gone; the daemon sees its peer hang up
-							}
-						}
-						if rerr != nil {
-							return 0
-						}
-					}
 				}
 				answer, rerr := answers.ReadBytes('\n')
 				if len(answer) > 0 {

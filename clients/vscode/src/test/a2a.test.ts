@@ -5,19 +5,12 @@ import * as os from 'os';
 import * as path from 'path';
 import { PassThrough } from 'stream';
 import {
-  A2AClient, A2AError, SIGALGS, Seen, StreamResponse, Task, a2aOn, endpointOf, explain, follow, readEvents,
+  A2AClient, A2AError, SIGALGS, Seen, StreamResponse, Task, endpointOf, explain, follow, readEvents,
 } from '../core/a2a';
 import { handState } from '../core/handoff';
 import { Response } from '../core/protocol';
 
 /** Stage 3: the editor's A2A client. The connection itself is tested against a real door from Go. */
-
-test('the flag reads like the core reads it, and is off by default', () => {
-  assert.equal(a2aOn({}), false);
-  assert.equal(a2aOn({ MAGI_A2A: '' }), false);
-  assert.equal(a2aOn({ MAGI_A2A: '0' }), false);
-  for (const on of ['1', 'true', 'ON', 'yes']) assert.equal(a2aOn({ MAGI_A2A: on }), true, on);
-});
 
 /** ★ §5.3 (a): BoringSSL fails without ed25519 offered, and refuses the capitalised spelling. */
 test('ed25519 is offered, spelled in lower case', () => {

@@ -228,7 +228,8 @@ type Info struct {
 	Version string `json:"version,omitempty"`
 	// A2A is where this companion answers A2A (docs/proposals/a2a-companion-delegation-2026-12-08.md,
 	// D1: the proposal's field `a2a`): the loopback door's URL for it, https://127.0.0.1:<port>/a2a/<name>.
-	// Empty while the MAGI_A2A flag is off, and while no daemon of this account holds the loopback door.
+	// Empty while no daemon of this account holds the loopback door, and in a record a magi from
+	// before A2A wrote.
 	// Written after Publish and rewritten when the door moves to another daemon, because the port is
 	// the OS's choice and the daemon holding it can change.
 	A2A string `json:"a2a,omitempty"`

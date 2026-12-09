@@ -83,7 +83,6 @@ func newA2AClient(t *testing.T, dir, host, serverFP string) *a2aClient {
 // mTLS between two machines' keys) or "loopback" (the door a daemon of this account holds).
 func newA2AWorld(t *testing.T, transport string) *a2aWorld {
 	t.Helper()
-	t.Setenv(a2aFlag, "1")
 	daemon.OpenRelay(true)
 	t.Cleanup(func() { daemon.OpenRelay(false) })
 	prev := a2aLookEvery
@@ -581,32 +580,63 @@ func TestTheLoopbackDoorIsAdvertisedInTheRecord(t *testing.T) {
 	}
 }
 
-// Off — the default — nothing of this exists: no route on the fleet door, no relay on the socket.
-func TestWithTheFlagOffTheWireIsUnchanged(t *testing.T) {
-	t.Setenv(a2aFlag, "")
-	daemon.OpenRelay(false)
+// §5.2, old against new (D4): the three methods work was handed over by before A2A are answered, on
+// every way in an older magi or editor still uses, with daemon.Retired in the old shape, and nothing
+// is handed over. The door answers its two itself, before dialling: the daemon behind it may be one
+// that has not restarted since the upgrade, which would still take the work.
+func TestTheOldDelegationMethodsAnswerOnlyTheUpgradeSentence(t *testing.T) {
 	ar := newArrival(t)
 	ar.publish("design", "s_design")
 	sock := filepath.Join(ar.cfgDir, a2aCompanionN+".sock")
-
-	// The socket: "a2a-relay" is the unknown method it always was, refused in the same words.
-	conn, err := net.Dial("unix", sock)
-	if err != nil {
-		t.Fatal(err)
+	old := []daemon.Request{
+		{Method: "hand", Name: "laptop", Text: "do it"},
+		{Method: "hand-state", Name: "rcpt-1"},
+		{Method: "watch", Name: "rcpt-1"},
 	}
-	defer conn.Close()
-	if err := json.NewEncoder(conn).Encode(daemon.Request{Method: daemon.RelayMethod}); err != nil {
-		t.Fatal(err)
-	}
-	var resp daemon.Response
-	if err := json.NewDecoder(conn).Decode(&resp); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.HasPrefix(resp.Err, `unknown method "a2a-relay"`) || strings.Contains(resp.Err, ", a2a-relay") {
-		t.Fatalf("with the flag off the socket answered %q", resp.Err)
+	retired := func(where string, req daemon.Request, line []byte) {
+		t.Helper()
+		var resp daemon.Response
+		if err := json.Unmarshal(line, &resp); err != nil {
+			t.Fatalf("%s %s: unreadable answer %q: %v", where, req.Method, line, err)
+		}
+		if resp.Err != daemon.Retired || resp.OK {
+			t.Errorf("%s %s answered %+v, want only the upgrade sentence", where, req.Method, resp)
+		}
 	}
 
-	// The fleet door: /a2a/… is a 404, which is what a newer client reads as "older machine".
+	// The socket: what an older editor sends.
+	for _, req := range old {
+		conn, err := net.Dial("unix", sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.NewEncoder(conn).Encode(req); err != nil {
+			t.Fatal(err)
+		}
+		line, _ := bufio.NewReader(conn).ReadBytes(10)
+		conn.Close()
+		retired("the socket", req, line)
+	}
+
+	// --fleet-door: what an older magi sends over ssh. One line, and the door hangs up, so the request
+	// queued behind it is never read.
+	for _, req := range old {
+		var in, out, errOut bytes.Buffer
+		enc := json.NewEncoder(&in)
+		_ = enc.Encode(doorOpen{Socket: sock})
+		_ = enc.Encode(req)
+		_ = enc.Encode(daemon.Request{Method: "about"})
+		if code := fleetDoor(&in, &out, &errOut, ar.cfgDir); code != 0 {
+			t.Errorf("--fleet-door %s exited %d: %s", req.Method, code, errOut.String())
+		}
+		lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+		if len(lines) != 1 {
+			t.Fatalf("--fleet-door %s wrote %d lines, want one and the end: %q", req.Method, len(lines), out.String())
+		}
+		retired("--fleet-door", req, []byte(lines[0]))
+	}
+
+	// /fleet over TLS: what an older magi sends to an admitted machine with an address.
 	serverID, err := identity.Load(ar.cfgDir, a2aServerHost)
 	if err != nil {
 		t.Fatal(err)
@@ -623,13 +653,22 @@ func TestWithTheFlagOffTheWireIsUnchanged(t *testing.T) {
 	done := make(chan struct{})
 	go func() { defer close(done); fleetServeOn(ctx, ln, ar.cfgDir, a2aServerHost, io.Discard) }()
 	t.Cleanup(func() { cancel(); <-done })
-	r, err := c.send(t, "https://"+ln.Addr().String()+a2aPath+a2aCompanionN, a2a.MethodListTasks, map[string]any{})
-	if err != nil {
-		t.Fatal(err)
+	for _, req := range old {
+		body, _ := json.Marshal(struct {
+			Socket string `json:"socket"`
+			daemon.Request
+		}{sock, req})
+		r, err := c.http.Post("https://"+ln.Addr().String()+fleetPath, "application/json", bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		line, _ := io.ReadAll(r.Body)
+		r.Body.Close()
+		retired("/fleet", req, bytes.TrimSpace(line))
 	}
-	r.Body.Close()
-	if r.StatusCode != http.StatusNotFound {
-		t.Fatalf("with the flag off /a2a answered %s", r.Status)
+
+	if n := len(ar.prompts()); n != 0 {
+		t.Fatalf("work was handed over anyway (%d prompts)", n)
 	}
 }
 

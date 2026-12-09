@@ -33,8 +33,9 @@ type Relayer interface {
 	Relay(ctx context.Context, args json.RawMessage, say func(json.RawMessage) error)
 }
 
-// relayOpen is whether this process answers RelayMethod. Process-wide because the switch is (the
-// MAGI_A2A flag is read once at startup), and atomic because serveConn reads it on every request.
+// relayOpen is whether this process answers RelayMethod. Process-wide because the daemon opens it
+// once at startup (always, since the cutover; a test closes it to play a daemon from before A2A),
+// and atomic because serveConn reads it on every request.
 var relayOpen atomic.Bool
 
 // OpenRelay switches RelayMethod on or off for every socket this process serves.

@@ -742,7 +742,7 @@ flowchart LR
 |---|---|
 | `deny`, 그리고 `permission`/`sandbox`/`profile`이 이 기계가 주는 것보다 **더** 조심하자고 할 때(`sandbox = "read-only"`는 채택, `permission = "allow"`는 거부하고 그렇다고 말함) | `[[hooks]]` — 툴 이벤트에 붙는 셸 명령 · `[mcp.*]` — 데몬이 띄우는 프로세스와 그것이 보내는 헤더 · `[cron.*]` — 무인 프롬프트 · `allow`, `allow_domains` · `[plugins.*]` · `base_url`, `experience_dir` · 그리고 `.magi/plugins/` |
 
-**다른 머신의 컴패니언에 접근하기.** 기계를 건너는 경로는 `magi --fleet-door`로 연결되는 SSH 파이프입니다. 이 도어는 일곱 가지 메서드 — 컴패니언 정보 질의, 작업 전달, 작업 진행 상태 질의, 공개 기능 목록 조회, 기능 상세 조회, 기능 직접 호출, 실시간 스트리밍 관찰(원격지에서 변경 사항이 발생할 때마다 파이프로 푸시하므로 폴링 주기 지연 없이 실시간 전달) — 만 처리하며, 해당 계정이 외부에 공개(publish)한 컴패니언만 열어줍니다. 이 작업 외에는 아무것도 할 수 없는 전용 SSH 키를 발급할 수 있습니다:
+**다른 머신의 컴패니언에 접근하기.** 기계를 건너는 경로는 `magi --fleet-door`로 연결되는 SSH 파이프입니다. 이 도어는 네 가지 메서드 — 컴패니언 정보 질의, 공개 기능 목록 조회, 기능 상세 조회, 기능 직접 호출 — 만 처리하며, 해당 계정이 외부에 공개(publish)한 컴패니언만 열어줍니다. A2A 전환 뒤로 작업 전달은 여기에 없습니다: 구버전 magi가 `hand`·`hand-state`·`watch`를 보내면 magi를 올리라는 한 줄을 받습니다. 머신 간 작업 전달은 A2A 문으로 하며, 상대 머신이 `--fleet-listen`으로 문을 열고 이쪽이 그 주소와 함께 승인합니다. 이 작업 외에는 아무것도 할 수 없는 전용 SSH 키를 발급할 수 있습니다:
 
 ```
 command="magi --fleet-door",restrict ssh-ed25519 AAAA… lee@laptop
@@ -750,7 +750,7 @@ command="magi --fleet-door",restrict ssh-ed25519 AAAA… lee@laptop
 
 `restrict` 지시문은 pty 할당, 포트 포워딩, 에이전트 포워딩, X11 포워딩을 모두 제거합니다. 강제 실행 명령(`command=...`)이 지정되어 있으므로 SSH는 클라이언트가 요청한 임의의 명령을 무시하며, 호출자는 프로그램·플래그·소켓 경로를 임의로 변경할 수 없습니다. 구형 `magi --relay <socket>` 명령도 여전히 존재하며 지정된 소켓 경로에서 전체 데몬 프로토콜을 그대로 중계합니다 — 이는 신뢰할 수 있는 본인 머신 간에 사용하는 형태이며, 타인의 키 뒤에 노출해서는 안 됩니다.
 
-SSH 파이프는 의도적으로 유일한 SSH 의존부로 설계되었습니다. 컨테이너 환경에서는 `kubectl exec -i … magi --fleet-door` 형태로 동일한 일곱 가지 메서드를 그대로 사용할 수 있습니다.
+SSH 파이프는 의도적으로 유일한 SSH 의존부로 설계되었습니다. 컨테이너 환경에서는 `kubectl exec -i … magi --fleet-door` 형태로 동일한 네 가지 메서드를 그대로 사용할 수 있습니다.
 
 **직접 호출 기능 공개하기.** 작업 공간에서 `magi --companion-policy-write < declaration.toml`로 선언을 검증·저장하고,
 `magi --companion-policy-show`로 현재 선언을 확인합니다. `magi --companion-policy-path`가 가리키는

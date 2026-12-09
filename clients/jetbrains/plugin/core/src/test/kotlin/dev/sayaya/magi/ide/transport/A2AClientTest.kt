@@ -18,24 +18,15 @@ class A2AClientTest {
     private fun obj(s: String): JsonObject = Json.parseToJsonElement(s).jsonObject
 
     @Test
-    fun `플래그는 코어가 읽는 그대로 읽고 기본은 꺼짐이다`() {
-        assertFalse(A2AClient.on { null })
-        assertFalse(A2AClient.on { "" })
-        assertFalse(A2AClient.on { "0" })
-        listOf("1", "true", "ON", "yes").forEach { v -> assertTrue(A2AClient.on { v }, v) }
-    }
-
-    @Test
-    fun `엔드포인트는 레코드의 a2a 가 먼저, 없으면 루프백 문의 주소 파일, 둘 다 없으면 옛 길`() {
+    fun `엔드포인트는 레코드의 a2a 가 먼저, 없으면 루프백 문의 주소 파일, 둘 다 없으면 null`() {
         val dir = Files.createTempDirectory("a2a")
         val sock = dir.resolve("daemon-design-abc.sock")
-        assertNull(A2AClient.endpointOf(sock, dir), "문이 없으면 null — 소켓 hand 로 간다")
+        assertNull(A2AClient.endpointOf(sock, dir), "문이 없으면 null — 아무것도 보내지 않는다")
         Files.writeString(dir.resolve("fleet-listen.addr"), "127.0.0.1:4321\n")
         assertEquals("https://127.0.0.1:4321/a2a/daemon-design-abc", A2AClient.endpointOf(sock, dir))
         Files.writeString(dir.resolve("daemon-design-abc.sock.session"), """{"session":"s","a2a":"https://127.0.0.1:9/a2a/daemon-design-abc"}""")
         assertEquals("https://127.0.0.1:9/a2a/daemon-design-abc", A2AClient.endpointOf(sock, dir))
-        assertNull(A2AClient.reach(sock, dir) { null }, "플래그가 꺼져 있으면 엔드포인트가 있어도 옛 길")
-        assertNull(A2AClient.reach(sock, dir) { "1" }, "신원이 없으면 옛 길")
+        assertNull(A2AClient.reach(sock, dir), "엔드포인트가 있어도 신원이 없으면 null")
     }
 
     /**

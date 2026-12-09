@@ -59,7 +59,7 @@ var streams = map[string]stream{
 	"shutdown":   {run: streamShutdown, why: "holds this daemon's own stop"},
 	"restart":    {run: streamRestart, why: "holds this daemon's own restart"},
 	"update":     {run: streamUpdate, why: "answers and then restarts, so it needs both handles"},
-	"watch":      {run: streamWatch, why: "gives the connection over and writes a frame per change"},
+	"watch":      {run: streamRetired, why: "retired at the cutover: one refusal frame, then the end (Retired)"},
 	"transcript": {run: streamTranscript, why: "gives the connection over and writes a frame per event"},
 }
 
@@ -432,4 +432,15 @@ func streamTranscript(ctx context.Context, eng Engine, req Request, w wire) afte
 	hungUp()
 	unsubscribe()
 	return done // this connection was a stream; it ends with it
+}
+
+// streamRetired is the tombstone for watch: one frame saying Retired, and the end of the connection,
+// where the watch it replaced gave the connection over to a stream.
+func streamRetired(_ context.Context, _ Engine, _ Request, w wire) after {
+	if err := w.enc.Encode(Response{Err: Retired}); err != nil {
+		// The asker hung up before reading the tombstone; there is nobody left to tell, and the
+		// connection ends the same way.
+		return done
+	}
+	return done
 }

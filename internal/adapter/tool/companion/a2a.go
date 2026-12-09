@@ -13,8 +13,8 @@ import (
 	"github.com/sayaya1090/magi/internal/port"
 )
 
-// Handing work over through a companion's A2A endpoint (stage 3 of
-// docs/proposals/a2a-companion-delegation-2026-12-08.md, behind MAGI_A2A until the cutover).
+// Handing work over through a companion's A2A endpoint: the one way work is handed over (stage 3 of
+// docs/proposals/a2a-companion-delegation-2026-12-08.md, and the only way since stage 4).
 //
 // The same handoff as across.go, spoken as A2A: SendStreamingMessage takes the work and follows it in
 // one call, so the receipt is the task id and the first event; a stream that drops is picked back up
@@ -24,9 +24,8 @@ import (
 
 // ReachA2A finds a companion's A2A endpoint, here or on another machine.
 //
-// (nil, nil) is "no endpoint": the flag is off, or nothing advertises one. The caller then takes
-// the older way, and only the older way — a handoff is carried by one wire from start to finish, so a
-// receipt from one is never followed on the other.
+// (nil, nil) is "no endpoint": nothing advertises one. Since the cutover there is no older way to
+// take instead, so the caller says what is missing and sends nothing (across.go, noDoor).
 type ReachA2A func(ctx context.Context, host, socket string) (*a2a.Client, error)
 
 // handA2A sends the request through cl and arranges for the answer to come back down the stream.

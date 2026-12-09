@@ -430,7 +430,7 @@ func runWithContext(runCtx context.Context) int {
 			"pipe stdin and stdout to a daemon socket here, so a magi on another machine can speak "+
 				"the daemon protocol to it; run over ssh, not by hand")
 		fleetDoorMode = flag.Bool("fleet-door", false,
-			"serve one narrow crossing from another machine: four methods, and only companions "+
+			"serve one narrow crossing from another machine: about and the published operations, and only companions "+
 				"this account published; meant as an ssh forced command, not run by hand")
 		fleetListen = flag.String("fleet-listen", env("MAGI_FLEET_LISTEN", ""),
 			"serve the fleet door on this address over mTLS, for machines admitted with --admit; "+
@@ -904,7 +904,6 @@ func runWithContext(runCtx context.Context) int {
 		Roster:    handRoster.get,
 		Record:    func() string { return companion.Tally(wd) },
 		Machine:   daemon.Host(),
-		Reach:     reachCompanion,
 		A2A:       reachA2A,
 	})
 	reg.Register(companion.Rate{})

@@ -5,8 +5,8 @@ import * as path from 'path';
 import type { TLSSocket } from 'tls';
 
 /**
- * Handing work over through a companion's A2A endpoint (stage 3 of
- * docs/proposals/a2a-companion-delegation-2026-12-08.md, behind MAGI_A2A until the cutover).
+ * Handing work over through a companion's A2A endpoint: the one way this editor hands work over
+ * since the cutover (stage 4 of docs/proposals/a2a-companion-delegation-2026-12-08.md).
  *
  * The editor hands work only to companions on this machine (`peers` drops sightings), so the one door
  * it needs is the loopback door every daemon of this account shares. It is reached over HTTPS with
@@ -15,11 +15,6 @@ import type { TLSSocket } from 'tls';
  *
  * Nothing here touches `vscode`, so the node test runner and the Electron runtime can both load it.
  */
-
-/** The flag, read the way the core reads it (`cmd/magi/a2adoor.go` a2aOn). */
-export function a2aOn(env: NodeJS.ProcessEnv = process.env): boolean {
-  return ['1', 'true', 'on', 'yes'].includes((env.MAGI_A2A ?? '').trim().toLowerCase());
-}
 
 /** Values copied from `internal/adapter/a2a/wire.go` — one spelling each, on both sides. */
 export const A2A_VERSION = '1.0';
@@ -157,7 +152,7 @@ export class Seen {
 export function explain(err: unknown, who: string): string | null {
   if (!(err instanceof A2AError)) return null;
   if (err.status === 404) {
-    return `${who}'s door has no /a2a path: its magi is older than A2A (or was started without MAGI_A2A). ` +
+    return `${who}'s door has no /a2a path: its magi is older than A2A. ` +
       'Upgrade magi there — this was not retried.';
   }
   switch (err.reason) {

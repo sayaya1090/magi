@@ -56,11 +56,13 @@ func TestClientWrappersRoundTrip(t *testing.T) {
 	if !c.PeerSupports("roster") || c.PeerSupports("no-such-cap") {
 		t.Fatal("PeerSupports reads the cached handshake, exactly")
 	}
-	if id, err := c.Hand("design", "count things", true); err != nil || id != "receipt-1" {
-		t.Fatalf("Hand: (%q, %v)", id, err)
+	// hand and hand-state are tombstones since the A2A cutover: the wrappers stay until stage 5,
+	// and what crosses is the refusal in words, on a connection that is still good for the rest.
+	if id, err := c.Hand("design", "count things", true); err == nil || id != "" || !strings.Contains(err.Error(), "A2A v1 only") {
+		t.Fatalf("Hand: (%q, %v), want the Retired refusal", id, err)
 	}
-	if h, err := c.Handed("receipt-1"); err != nil || !h.Done || h.Answer != "42" {
-		t.Fatalf("Handed: (%+v, %v)", h, err)
+	if h, err := c.Handed("receipt-1"); err == nil || h != (Handover{}) || !strings.Contains(err.Error(), "A2A v1 only") {
+		t.Fatalf("Handed: (%+v, %v), want the Retired refusal", h, err)
 	}
 	if jobs, err := c.Jobs("s"); err != nil || len(jobs.Background) != 1 || jobs.Background[0].Tail != "tail:j1" {
 		t.Fatalf("Jobs: (%+v, %v)", jobs, err)
@@ -139,10 +141,10 @@ func TestClientWrappersRoundTrip(t *testing.T) {
 		t.Fatalf("KillJob: (%v, %v)", had, err)
 	}
 
-	// Watch LAST among the exchanges: it gives the connection over to a stream, and the daemon
-	// closes it when the stream ends — every wrapper after it would write into a hung-up pipe.
-	if err := c.Watch("receipt-1", func(Handover) bool { return true }); err != nil {
-		t.Fatalf("Watch: a clean end is not an error, got %v", err)
+	// Watch LAST among the exchanges: retired at the cutover, it answers one refusal frame and the
+	// daemon closes the connection — every wrapper after it would write into a hung-up pipe.
+	if err := c.Watch("receipt-1", func(Handover) bool { return true }); err == nil || !strings.Contains(err.Error(), "A2A v1 only") {
+		t.Fatalf("Watch: want the Retired refusal, got %v", err)
 	}
 
 	// The doors this engine does not have: the refusal must travel as an error, not as silence.

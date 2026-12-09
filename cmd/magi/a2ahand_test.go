@@ -2,10 +2,10 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -130,11 +130,6 @@ func newA2AAsker(t *testing.T, w *a2aWorld, transport string) *a2aAsker {
 	as.tool = companion.Hand{
 		Called:  "master",
 		Machine: "laptop",
-		// The older wire is not to be touched while an endpoint answers: one handoff, one wire.
-		Reach: func(context.Context, string, string) (*daemon.Client, error) {
-			t.Error("hand_off reached for the older wire while an A2A endpoint was there")
-			return nil, errors.New("not in this test")
-		},
 		A2A: func(_ context.Context, host, socket string) (*a2a.Client, error) {
 			cl, err := a2aEndpoint(cfg, self, host, socket)
 			if cl != nil {
@@ -289,11 +284,9 @@ func TestHandOffOverA2A(t *testing.T) {
 }
 
 // §5.2, new against old: a door with no /a2a answers 404, and the asker says which side is behind
-// instead of falling back or trying again. The "old" door here is today's fleet door with the flag
-// off — byte for byte the 404 an older magi gives, since neither has the route.
+// instead of falling back or trying again. The "old" door here is a TLS server with the fleet
+// door's mTLS and no routes at all, which is the 404 a magi from before A2A gives.
 func TestHandOffToADoorWithoutA2ASaysUpgradeAndDoesNotRetry(t *testing.T) {
-	t.Setenv(a2aFlag, "")
-	daemon.OpenRelay(false)
 	ar := newArrival(t)
 	ar.publish("design", "s_design")
 	serverID, err := identity.Load(ar.cfgDir, a2aServerHost)
@@ -304,10 +297,13 @@ func TestHandOffToADoorWithoutA2ASaysUpgradeAndDoesNotRetry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() { defer close(done); fleetServeOn(ctx, ln, ar.cfgDir, a2aServerHost, io.Discard) }()
-	t.Cleanup(func() { cancel(); <-done })
+	// The door of a magi from before A2A: the same mTLS, and no /a2a route, so every path under it
+	// is the 404 such a door gives.
+	older := &http.Server{Handler: http.NotFoundHandler(), TLSConfig: &tls.Config{
+		Certificates: []tls.Certificate{serverID.Cert}, MinVersion: tls.VersionTLS13,
+		ClientAuth: tls.RequireAnyClientCert}}
+	go func() { _ = older.ServeTLS(ln, "", "") }()
+	t.Cleanup(func() { older.Close() })
 
 	cfg := t.TempDir()
 	mine, err := identity.Load(cfg, "laptop")
@@ -324,10 +320,6 @@ func TestHandOffToADoorWithoutA2ASaysUpgradeAndDoesNotRetry(t *testing.T) {
 	netw := &cuttable{}
 	tool := companion.Hand{
 		Called: "master", Machine: "laptop",
-		Reach: func(context.Context, string, string) (*daemon.Client, error) {
-			t.Error("a 404 fell back to the older wire")
-			return nil, errors.New("not in this test")
-		},
 		A2A: func(_ context.Context, host, socket string) (*a2a.Client, error) {
 			cl, err := a2aEndpoint(cfg, "laptop", host, socket)
 			if cl != nil {
@@ -356,18 +348,10 @@ func TestHandOffToADoorWithoutA2ASaysUpgradeAndDoesNotRetry(t *testing.T) {
 	}
 }
 
-// Off — the default — hand_off finds no endpoint and takes the older way, as before stage 3.
-func TestWithTheFlagOffHandOffFindsNoEndpoint(t *testing.T) {
-	t.Setenv(a2aFlag, "")
-	if cl, err := reachA2A(context.Background(), "", "/nowhere/daemon-x.sock"); cl != nil || err != nil {
-		t.Fatalf("with the flag off reachA2A answered %v, %v", cl, err)
-	}
-}
-
-// On, but nothing advertises a door and no admitted machine has an address: no endpoint either, so
-// the older way is still the way (step 5 of stage 3).
-func TestWithNoAdvertisedDoorHandOffFindsNoEndpoint(t *testing.T) {
-	t.Setenv(a2aFlag, "1")
+// Nothing advertises a door and no admitted machine has an address: no endpoint, and since the
+// cutover no older way to take instead, so hand_off says which side has to change and sends nothing
+// (§5.2): a companion here is told to upgrade and restart, one elsewhere to open --fleet-listen.
+func TestWithNoAdvertisedDoorHandOffSaysWhatIsMissingAndSendsNothing(t *testing.T) {
 	ar := newArrival(t)
 	ar.publish("design", "s_design")
 	sock := ar.cfgDir + "/" + a2aCompanionN + ".sock"
@@ -380,5 +364,30 @@ func TestWithNoAdvertisedDoorHandOffFindsNoEndpoint(t *testing.T) {
 	}
 	if cl, err := a2aEndpoint(ar.cfgDir, a2aServerHost, "far-away", "/x/daemon-y.sock"); cl != nil || err != nil {
 		t.Fatalf("a machine admitted with no address: %v, %v", cl, err)
+	}
+	tool := companion.Hand{Called: "master", Machine: in.Host,
+		A2A: func(_ context.Context, host, socket string) (*a2a.Client, error) {
+			return a2aEndpoint(ar.cfgDir, a2aServerHost, host, socket)
+		}}
+	for _, c := range []struct {
+		target fleet.Agent
+		want   string
+	}{
+		{fleet.Agent{Name: "design", Host: in.Host, Socket: sock, Live: true}, "has no A2A door"},
+		{fleet.Agent{Name: "design", Host: "far-away", Socket: "/x/daemon-y.sock", Live: true}, "magi --fleet-listen"},
+	} {
+		res := tool.Across(context.Background(), c.target, "anything", "so", "- what:", false,
+			port.ToolEnv{Expect: func(port.Elsewhere) error {
+				t.Error("a wait was registered for work nobody took")
+				return nil
+			}})
+		var said string
+		_ = json.Unmarshal(res.Content, &said)
+		if !res.IsError || !strings.Contains(said, c.want) || !strings.Contains(said, "Nothing was sent") {
+			t.Errorf("%s on %s: %s", c.target.Name, c.target.Host, said)
+		}
+	}
+	if n := len(ar.prompts()); n != 0 {
+		t.Fatalf("the work ran anyway (%d prompts)", n)
 	}
 }

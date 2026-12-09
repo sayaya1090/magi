@@ -7,8 +7,12 @@
  * `wire.test.ts` reads the Go source and checks these names against it.
  */
 
-/** The wire-protocol version this client speaks. The daemon carries its own in `about`. */
-export const PROTO_VERSION = 1;
+/**
+ * The wire-protocol version this client speaks. The daemon carries its own in `about`. 2 since the
+ * cutover to A2A: this client no longer sends hand or hand-state, which a daemon of 2 answers only with
+ * a refusal (docs/proposals/a2a-companion-delegation-2026-12-08.md, D3).
+ */
+export const PROTO_VERSION = 2;
 
 export interface Request {
   method: string;

@@ -40,20 +40,9 @@ import (
 // crosses the companion's socket as daemon.RelayMethod and comes back as JSON-RPC lines, which are
 // copied out — as the response body, or as SSE events for the two streaming methods.
 //
-// Everything here is behind MAGI_A2A, off by default. Off, neither route exists and no daemon opens
-// the relay, so the wire is what it was.
-
-// a2aFlag is the switch (the proposal's name).
-const a2aFlag = "MAGI_A2A"
-
-// a2aOn reads the switch: on for 1, true, on or yes, and off for anything else, unset included.
-func a2aOn() bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv(a2aFlag))) {
-	case "1", "true", "on", "yes":
-		return true
-	}
-	return false
-}
+// Always on since the cutover (stage 4): every daemon opens the relay and competes for the loopback
+// door, and every fleet door carries /a2a/. The MAGI_A2A switch that kept it off through stages 2
+// and 3 is gone. A non-loopback address is still opened only by `--fleet-listen` (D1).
 
 // a2aPath is the route's prefix; the companion's name is the rest of the path.
 const a2aPath = "/a2a/"

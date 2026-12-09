@@ -51,12 +51,16 @@ func requireFields(t *testing.T, what string, typ reflect.Type, want ...string) 
 // removed or renamed; new ones may be added freely — that is the whole point of the negotiation. If
 // this test fails because you ADDED a field, you will not see it here (additions are allowed); it
 // fails only when a listed field is gone.
+//
+// The one intended break: Request "looking" and Response "handover" left this list at the cutover to
+// A2A, in that commit and no other (docs/proposals/a2a-companion-delegation-2026-12-08.md, 4.5).
+// They carried handing work over, which only A2A does now; they are held in retiredFields instead.
 func TestWireStructsAreAdditiveOnly(t *testing.T) {
 	requireFields(t, "daemon.Request", reflect.TypeOf(Request{}),
-		"method", "session", "text", "callId", "decision", "answer", "name", "looking", "meeting", "n", "args", "ask")
+		"method", "session", "text", "callId", "decision", "answer", "name", "meeting", "n", "args", "ask")
 	requireFields(t, "daemon.Response", reflect.TypeOf(Response{}),
 		"ok", "error", "waiting", "doing", "out", "exit", "permission", "user", "jobs", "tools", "models", "why",
-		"session", "handover", "version", "proto", "caps")
+		"session", "version", "proto", "caps")
 	requireFields(t, "cluster.Member", reflect.TypeOf(cluster.Member{}),
 		"host", "socket", "name", "role", "team", "hub", "state", "account", "workdir", "can", "does",
 		"waiting", "handling", "version", "seen", "by", "sig")
@@ -66,6 +70,57 @@ func TestWireStructsAreAdditiveOnly(t *testing.T) {
 	requireFields(t, "daemon.Info", reflect.TypeOf(Info{}),
 		"socket", "workdir", "session", "name", "role", "team", "hub", "can", "does", "waiting",
 		"handling", "pid", "started", "host", "addr", "state", "account", "version")
+}
+
+// retiredFields are wire names that carried handing work over before the cutover to A2A
+// (docs/proposals/a2a-companion-delegation-2026-12-08.md, 4.5). They are reserved, not free: a magi
+// from before the cutover still reads them with their old meaning, so the same name coming back on
+// another struct or as another type would be misread by it without a word. Until stage 5 deletes
+// them they may stay where they were, as what they were, and nowhere else.
+var retiredFields = []struct {
+	name string
+	on   reflect.Type // the one struct that may still carry it
+	as   reflect.Type // and only as this
+}{
+	{"looking", reflect.TypeOf(Request{}), reflect.TypeOf(false)},
+	{"handover", reflect.TypeOf(Response{}), reflect.TypeOf((*Handover)(nil))},
+}
+
+func TestRetiredWireNamesAreNotReused(t *testing.T) {
+	wire := []reflect.Type{reflect.TypeOf(Request{}), reflect.TypeOf(Response{}),
+		reflect.TypeOf(cluster.Member{}), reflect.TypeOf(Info{})}
+	for _, r := range retiredFields {
+		for _, typ := range wire {
+			got, ok := jsonFieldType(typ, r.name)
+			switch {
+			case !ok:
+			case typ != r.on:
+				t.Errorf("%s carries %q, a name retired at the cutover: a magi from before it reads that "+
+					"name as handing work over. Choose another name", typ, r.name)
+			case got != r.as:
+				t.Errorf("%s %q is now %s; it was retired as %s and may not come back meaning something "+
+					"else. Choose another name", typ, r.name, got, r.as)
+			}
+		}
+	}
+}
+
+// jsonFieldType is the Go type of the field typ sends under the json name, if it has one.
+func jsonFieldType(typ reflect.Type, name string) (reflect.Type, bool) {
+	for i := 0; i < typ.NumField(); i++ {
+		f := typ.Field(i)
+		tag := f.Tag.Get("json")
+		if c := strings.IndexByte(tag, 0x2c); c >= 0 {
+			tag = tag[:c]
+		}
+		if tag == "" {
+			tag = f.Name
+		}
+		if tag == name {
+			return f.Type, true
+		}
+	}
+	return nil, false
 }
 
 // handshakeEngine is an Engine (via the embedded fake) that also describes and versions itself — what

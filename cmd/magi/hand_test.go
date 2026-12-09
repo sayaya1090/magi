@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sayaya1090/magi/internal/adapter/a2a"
 	"github.com/sayaya1090/magi/internal/adapter/daemon"
 	"github.com/sayaya1090/magi/internal/adapter/store/jsonl"
 	"github.com/sayaya1090/magi/internal/adapter/tool/builtin"
@@ -280,9 +281,54 @@ func (takingEngine) RespondPermission(context.Context, command.RespondPermission
 	return nil
 }
 
-// publish starts a companion here and gives it a finished turn, so it reads as idle. It returns a
-// client speaking to it — the same client the relay carries, over a shorter pipe.
-func (ar *arrival) publish(name, sid string) (*daemon.Client, *daemon.Receipts) {
+// taker is what these tests hand work to: the engine's own Taker, called the way the A2A relay calls it
+// (a2arelay.go). Before the cutover it was the daemon socket's hand, hand-state and watch, which now
+// answer only daemon.Retired (docs/proposals/a2a-companion-delegation-2026-12-08.md, stage 4); what is
+// under test here was always the engine behind them, not the socket.
+type taker struct{ eng takingEngine }
+
+func (k *taker) Hand(label, text string, looking bool) (string, error) {
+	return k.eng.Hand(context.Background(), label, text, looking)
+}
+
+func (k *taker) Handed(receipt string) (daemon.Handover, error) {
+	return k.eng.Handed(context.Background(), receipt)
+}
+
+// watcher is one follower of a piece. Close is the asker going away, which the relay sees as the
+// request context ending.
+func (k *taker) watcher() *watcher {
+	ctx, stop := context.WithCancel(context.Background())
+	return &watcher{eng: k.eng, ctx: ctx, stop: stop}
+}
+
+type watcher struct {
+	eng  takingEngine
+	ctx  context.Context
+	stop context.CancelFunc
+}
+
+var errStopWatching = errors.New("stop watching")
+
+// Watch says each change to fn until fn returns false or the piece ends.
+func (w *watcher) Watch(receipt string, fn func(daemon.Handover) bool) error {
+	err := w.eng.Watch(w.ctx, receipt, func(h daemon.Handover) error {
+		if !fn(h) {
+			return errStopWatching
+		}
+		return nil
+	})
+	if errors.Is(err, errStopWatching) {
+		return nil
+	}
+	return err
+}
+
+func (w *watcher) Close() { w.stop() }
+
+// publish starts a companion here and gives it a finished turn, so it reads as idle. It returns the
+// engine's Taker to hand work to, the way the A2A relay reaches it.
+func (ar *arrival) publish(name, sid string) (*taker, *daemon.Receipts) {
 	ar.t.Helper()
 	wd := ar.t.TempDir()
 	sock := filepath.Join(ar.cfgDir, "daemon-"+sid+".sock")
@@ -340,12 +386,7 @@ func (ar *arrival) publish(name, sid string) (*daemon.Client, *daemon.Receipts) 
 			Parts: []session.Part{{Kind: session.PartText, Text: "get set up"}}}))
 	ar.finishes(sid, "already set up, before anybody handed anything over")
 
-	cl, derr := daemon.Dial(sock)
-	if derr != nil {
-		ar.t.Fatal(derr)
-	}
-	ar.t.Cleanup(func() { cl.Close() })
-	return cl, receipts
+	return &taker{eng: eng}, receipts
 }
 
 func (ar *arrival) append(sid string, evs ...event.Event) {
@@ -540,12 +581,14 @@ func TestARefusalIsAnAnswerAndNotAFailedCall(t *testing.T) {
 	if err == nil {
 		t.Fatal("a full companion took more work")
 	}
-	var refused daemon.Refused
-	if !errors.As(err, &refused) {
-		t.Fatalf("a companion that answered reads as one that could not be reached: %#v", err)
+	// The engine's own sentence. Across A2A the relay carries it as MAGI_COMPANION_REFUSED, which the
+	// asker shows as it stands (a2a.Explain), so a full companion never reads as a broken link.
+	if !strings.Contains(err.Error(), "Ask somebody else") {
+		t.Errorf("the refusal does not say what to do instead: %q", err.Error())
 	}
-	if !strings.Contains(refused.Why, "Ask somebody else") {
-		t.Errorf("the refusal does not say what to do instead: %q", refused.Why)
+	wire := a2a.Refused(err.Error())
+	if !a2a.Is(wire, a2a.CompanionRefused) || a2a.Explain(wire, "design", "here") != err.Error() {
+		t.Errorf("across A2A the refusal is not carried as the companion's own words: %v", wire)
 	}
 	if len(ar.prompts()) != 0 {
 		t.Error("something was started while the workspace was in use")
@@ -629,11 +672,7 @@ func TestTheAnswerIsPushedWhenTheTurnEnds(t *testing.T) {
 
 	// A connection of its own: a watch gives its connection over to the stream, so a caller that
 	// watched on the one it does everything else with would be unable to do anything else.
-	sock := filepath.Join(ar.cfgDir, "daemon-s_design.sock")
-	watcher, derr := daemon.Dial(sock)
-	if derr != nil {
-		t.Fatal(derr)
-	}
+	watcher := cl.watcher()
 	defer watcher.Close()
 
 	got := make(chan daemon.Handover, 4)
@@ -697,11 +736,7 @@ func TestAWatchEndsWhenThePeerHangsUp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sock := filepath.Join(ar.cfgDir, "daemon-s_design.sock")
-	watcher, derr := daemon.Dial(sock)
-	if derr != nil {
-		t.Fatal(derr)
-	}
+	watcher := cl.watcher()
 	go func() { _ = watcher.Watch(receipt, func(daemon.Handover) bool { return true }) }()
 	until(t, "the watch to start", func() bool { return atomic.LoadInt32(&ar.live) == 1 })
 
@@ -741,12 +776,11 @@ func until(t *testing.T, what string, ok func() bool) {
 // That is the point: whatever it does, it must not be talking to the daemon in this test.
 func TestACompanionElsewhereIsNeverReachedByDiallingAPathHere(t *testing.T) {
 	ar := newArrival(t)
-	cl, _ := ar.publish("design", "s_design")
+	ar.publish("design", "s_design")
 	sock := filepath.Join(ar.cfgDir, "daemon-s_design.sock")
-	cl.Close()
 
-	// Answering at all is the signal: this daemon knows no such receipt, and says so in its own
-	// words, which only something speaking to THIS daemon can produce.
+	// Answering at all is the signal: this daemon refuses in its own words — since the cutover, the
+	// refusal that hand-state is retired — which only something speaking to THIS daemon can produce.
 	spokeTo := func(host string) bool {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -781,9 +815,8 @@ func errOf(_ daemon.Handover, err error) error { return err }
 // naming a machine the caller did not ask about is somebody else's path and must not be dialled.
 func TestACompanionUnderAnotherMachinesNameIsStillDialledWhenItIsHere(t *testing.T) {
 	ar := newArrival(t)
-	cl, _ := ar.publish("design", "s_design")
+	ar.publish("design", "s_design")
 	sock := filepath.Join(ar.cfgDir, "daemon-s_design.sock")
-	cl.Close()
 
 	// Republished as a companion belonging to "sidecar", the way another container writing into
 	// this directory would leave it.

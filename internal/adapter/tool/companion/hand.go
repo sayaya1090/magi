@@ -74,12 +74,9 @@ type Hand struct {
 	// reads. Empty on a machine that cannot say its own name, which reads as "somewhere else" —
 	// vague, and still better than a label claiming they are neighbours.
 	Machine string
-	// Reach opens the daemon protocol to a companion on another machine. nil on a magi with no way
-	// to, and hand_off then refuses a target elsewhere rather than pretending the cluster is one
-	// filesystem.
-	Reach Reach
-	// A2A finds a companion's A2A endpoint (stage 3, behind MAGI_A2A). nil, or an answer of no
-	// endpoint, is the older way through Reach; one handoff never uses both.
+	// A2A finds a companion's A2A endpoint, here or on another machine: the one way work is handed
+	// over since the cutover. nil on a magi with no way to reach another companion, and an answer of
+	// no endpoint, are both refused in words that say what is missing; nothing is sent.
 	A2A ReachA2A
 	// Roster is who there is, one line each, asked for every time the description is built.
 	//

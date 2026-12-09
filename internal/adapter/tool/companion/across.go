@@ -2,7 +2,6 @@ package companion
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -66,9 +65,9 @@ const crossTimeout = 30 * time.Second
 
 // handAcross sends the request to another machine and arranges for the answer to be fetched.
 func (h Hand) handAcross(ctx context.Context, target fleet.Agent, a asked, env port.ToolEnv) session.ToolResult {
-	if h.Reach == nil {
-		return errText(fmt.Sprintf("%s is on %s and this magi has no way to reach another "+
-			"machine. Name somebody here, or do it yourself", target.Name, target.Host))
+	if h.A2A == nil {
+		return errText(fmt.Sprintf("%s is on %s and this magi has no way to hand work to another "+
+			"companion. Name somebody else, or do it yourself", target.Name, target.Host))
 	}
 	if target.Host == "" || target.Socket == "" {
 		// A member with no hostname or no socket cannot be reached and cannot have been sighted
@@ -76,62 +75,31 @@ func (h Hand) handAcross(ctx context.Context, target fleet.Agent, a asked, env p
 		return errText(target.Name + " is on a machine that never said how to reach it, so there " +
 			"is no way to hand it anything")
 	}
-	if h.A2A != nil {
-		acl, aerr := h.A2A(ctx, target.Host, target.Socket)
-		if aerr != nil {
-			return errText(fmt.Sprintf("could not reach %s on %s: %v", target.Name, target.Host, aerr))
-		}
-		if acl != nil {
-			return h.handA2A(ctx, acl, target, a, env)
-		}
-	}
-	cctx, cancel := context.WithTimeout(ctx, crossTimeout)
-	defer cancel()
-	cl, err := h.Reach(cctx, target.Host, target.Socket)
+	cl, err := h.A2A(ctx, target.Host, target.Socket)
 	if err != nil {
-		return errText(fmt.Sprintf("could not reach %s on %s: %v. That machine needs magi on its "+
-			"PATH and this one needs to be able to `ssh %s`", target.Name, target.Host, err, target.Host))
+		return errText(fmt.Sprintf("could not reach %s on %s: %v", target.Name, target.Host, err))
 	}
-	defer cl.Close()
+	if cl == nil {
+		return errText(h.noDoor(target))
+	}
+	return h.handA2A(ctx, cl, target, a, env)
+}
 
-	receipt, herr := cl.Hand(h.label(target), a.text(), a.Looking)
-	if herr != nil {
-		var refused daemon.Refused
-		if errors.As(herr, &refused) {
-			// Their refusal, in their words. Not reworded here, and not dressed with advice about
-			// ssh: the reasons a companion cannot take work are the same sentences the local path
-			// produces, and a paraphrase would be a second vocabulary for one set of facts.
-			return errText(refused.Why)
-		}
-		return errText(fmt.Sprintf("%s did not take it: %v", target.Host, herr))
+// noDoor is what an asker is told when nothing says where a companion answers A2A.
+//
+// Since the cutover (stage 4 of docs/proposals/a2a-companion-delegation-2026-12-08.md) there is no
+// older way to fall back to, so nothing was sent, and the sentence names which side has to change
+// and how: a companion here whose record carries no door is a magi from before A2A or one not
+// restarted since the upgrade; a companion elsewhere with no address in the admitted list is one
+// this machine could only reach over ssh, and work does not cross ssh any more (section 5.2).
+func (h Hand) noDoor(target fleet.Agent) string {
+	if h.beside(target) {
+		return fmt.Sprintf("%s has no A2A door: its magi is older than A2A, or has not been restarted "+
+			"since magi was upgraded. Upgrade magi and restart %s. Nothing was sent", target.Name, target.Name)
 	}
-	if receipt == "" {
-		return errText(target.Host + " took the work but gave no receipt for it, so there would be " +
-			"no way to bring an answer back. Treat it as not sent")
-	}
-
-	// Registered AFTER the crossing, unlike the local path, and for the reason the local path
-	// registers before: the wait is keyed on the receipt, and the receipt does not exist until the
-	// far side has answered. The gap this opens is a receiver that finishes between their submit
-	// and this line — which cannot lose the answer, because the answer is fetched by position in
-	// their log rather than by watching for an event to go past.
-	l := h.watchAcross(target, receipt)
-	if xerr := env.Expect(port.Elsewhere{
-		Who: h.naming(target), Session: receipt, Request: a.Request, AnswerAs: a.Form,
-		Answer: l.answer(), Probe: l.probe(), Ready: l.ready, Done: l.stop,
-	}); xerr != nil {
-		l.stop() // nobody is going to call Done for a wait that was never registered
-		return errText(fmt.Sprintf("%s has the work, but the answer cannot be waited for here "+
-			"(%v) — read their transcript on %s", target.Name, xerr, target.Host))
-	}
-	where := target.Workdir
-	if where == "" {
-		where = "their workspace"
-	}
-	return okText(fmt.Sprintf("Handed to %s, working in %s. Its receipt is %s, which is how their "+
-		"answer will be named when it arrives. Carry on with the rest of your task — it comes back "+
-		"here on its own, quoting what you asked. Do not wait for it and do not send it again.",
-		h.naming(target), where, receipt))
+	return fmt.Sprintf("%s on %s can only be reached over ssh from here, and work is handed over "+
+		"only through A2A now. On %s, upgrade magi and open its door with `magi --fleet-listen`, then "+
+		"admit that machine here with its address. Nothing was sent", target.Name, target.Host, target.Host)
 }
 
 // Across is the last step of Execute, on a target already resolved and found ready: hand the work
@@ -237,121 +205,13 @@ func (l *listening) probe() func() (string, bool) {
 	}
 }
 
-// firstRetry and slowestRetry bound how hard a dropped link is chased.
+// firstRetry and slowestRetry bound how hard a dropped stream is chased (a2a.go).
 //
-// Backing off matters because the commonest cause is a machine that has gone away for hours, and
-// the cost of trying is a process. The slowest is also the rate an older magi — one that took the
-// work but cannot stream — is polled at, which is late but is not the storm this replaced.
+// Backing off matters because the commonest cause is a machine that has gone away for hours.
 const (
 	firstRetry   = 5 * time.Second
 	slowestRetry = 2 * time.Minute
 )
-
-// watchAcross holds a connection to the far companion, and keeps holding one.
-//
-// Reconnection is why the receipt is the handle rather than a session and a number: a link that
-// drops is re-watched with the same receipt, and the far side answers from where the work actually
-// is rather than from where this side last thought it was.
-func (h Hand) watchAcross(target fleet.Agent, receipt string) *listening {
-	ctx, stop := context.WithCancel(context.Background())
-	l := &listening{ready: make(chan struct{}, 1), stop: stop}
-	reach, name := h.Reach, h.naming(target)
-	go func() {
-		wait := firstRetry
-		for ctx.Err() == nil && !l.over() {
-			if l.follow(ctx, reach, target, receipt, name) {
-				return
-			}
-			// The link went, or the far side is too old to stream. Neither is a companion that
-			// lost the work, so nothing is said and the wait carries on — a connection drops for a
-			// closed laptop lid far more often than for a daemon that died.
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(wait):
-			}
-			if wait *= 2; wait > slowestRetry {
-				wait = slowestRetry
-			}
-		}
-	}()
-	return l
-}
-
-// follow runs one connection until it ends, and reports whether there is anything left to listen
-// for.
-func (l *listening) follow(ctx context.Context, reach Reach, target fleet.Agent, receipt, name string) (done bool) {
-	cl, err := reach(ctx, target.Host, target.Socket)
-	if err != nil {
-		return false
-	}
-	defer cl.Close()
-
-	heard, lastWord := false, false
-	werr := cl.Watch(receipt, func(got daemon.Handover) bool {
-		heard = true
-		lastWord = got.Done || got.Over
-		l.heard(rename(got, target.Name, name))
-		return !lastWord
-	})
-	if werr == nil {
-		// A stream that closed is not the same as a stream that finished. A daemon that dies with
-		// a watch open closes the socket, and from here that reads exactly like one that said its
-		// last word and hung up — so ending here left the wait silent for two hours whenever a
-		// companion died mid-work. Observed by killing one across two containers.
-		//
-		// The last word is the only thing that tells them apart. Without it this reconnects, and
-		// the reconnect is what learns which happened: a companion still there re-watches, and one
-		// that is gone answers with the exit code that says so.
-		return lastWord
-	}
-	if errors.Is(werr, daemon.ErrGone) {
-		// Reached the machine and found no companion. The one failure that is a fact rather than a
-		// silence, and it can only come from over there — from here a died daemon and a dropped
-		// link are the same missing bytes.
-		l.heard(daemon.Handover{Over: true, News: name + " is no longer running, and it stopped " +
-			"without finishing what you handed over. Nothing will come back."})
-		return true
-	}
-	var refused daemon.Refused
-	if !errors.As(werr, &refused) || heard {
-		return false // a broken link, or one that broke mid-stream
-	}
-	// It refused the watch. Two very different things say that and only one of them ends a wait: a
-	// daemon that does not know this receipt, and a daemon too old to know this method. They are
-	// told apart by asking the older question, which every version that could have taken the work
-	// answers — which is why that question is still on the interface.
-	//
-	// On a connection of its own, because a watch gives its connection over to the stream and the
-	// far side ends it along with the stream. Asking down this one would ask nothing and report a
-	// closed pipe, which is the third answer and the wrong one.
-	got, herr := ask(ctx, reach, target, receipt)
-	switch {
-	case herr == nil:
-		// It knows the receipt and not the method: an older magi. There is nothing to stream, so
-		// what it said now is all there is until the next attempt, on the backoff's clock.
-		l.heard(rename(got, target.Name, name))
-		return l.over()
-	case errors.As(herr, &refused):
-		// Its memory of taking the work is gone, so it restarted — and a restart did not finish
-		// the turn it was in. An ending, and the one a running daemon cannot report about itself.
-		l.heard(daemon.Handover{Over: true, News: name + " restarted without finishing what you " +
-			"handed over. Nothing will come back. What it had done is in its transcript; the rest " +
-			"was not done."})
-		return true
-	}
-	return false // could not reach it to ask, so nothing has been established
-}
-
-// ask puts the one question on a connection of its own and hangs up.
-func ask(ctx context.Context, reach Reach, target fleet.Agent, receipt string) (daemon.Handover, error) {
-	cl, err := reach(ctx, target.Host, target.Socket)
-	if err != nil {
-		return daemon.Handover{}, err
-	}
-	defer cl.Close()
-	return cl.Handed(receipt)
-}
 
 // rename says who and where in news written by a companion about itself. It says "design"; the
 // asker may be waiting on several and needs "design on buildbox".
