@@ -154,6 +154,13 @@ func (a *App) councilAdvice(ctx context.Context, s session.Session, guardChanges
 	if !hasPrefixHistory || !councilDeduplicateEnabled() {
 		actions = turnToolEvidence(evs, councilActionsCap)
 	}
+	if vm := verificationMap(task, evs); vm != "" {
+		if strings.TrimSpace(actions) == "" {
+			actions = vm
+		} else {
+			actions = vm + "\n\n" + actions
+		}
+	}
 	guidance := ""
 	if councilGuidanceEnabled() {
 		guidance = guidanceRead(evs, councilGuidancePerCap, councilGuidanceCap)
@@ -345,7 +352,7 @@ func (a *App) councilAdvice(ctx context.Context, s session.Session, guardChanges
 			}
 		}
 	}()
-	delib, err := a.councilFor(s.ID).Deliberate(ctx, port.DeliberationRequest{
+	req := port.DeliberationRequest{
 		Round: 1, Task: task, Plan: plan, Report: lastText, Actions: text.HeadTail(actions, councilDiffCap*3), Changes: changes,
 		EvidencePrefix: prefix,
 		Guidance:       guidance,
@@ -380,7 +387,20 @@ func (a *App) councilAdvice(ctx context.Context, s session.Session, guardChanges
 			})
 			a.publishTransient(sid, event.TypeCouncilVerdict, councilActor, vd)
 		},
-	})
+	}
+	delib, err := a.councilFor(s.ID).Deliberate(ctx, req)
+	// A round nobody voted in is asked once more, with the same request, before the agent hears of
+	// it. Three silent members is a panel that did not answer, not a reading of the work: observed
+	// twice in a row on a declaration whose evidence was complete (CASE-151 was filed from one).
+	// The retry is counted apart from councilUnjudged, which still counts what reaches the agent,
+	// so the landing cap and its message are exactly what they were when the retry is silent too.
+	if err == nil && complete && unjudged(delib) {
+		a.mu.Lock()
+		a.stateLocked(sid).councilUnjudgedRetries++
+		a.mu.Unlock()
+		answered.Store(0)
+		delib, err = a.councilFor(s.ID).Deliberate(ctx, req)
+	}
 	if err != nil {
 		return "", fmt.Errorf("the council could not be reached: %w", err)
 	}

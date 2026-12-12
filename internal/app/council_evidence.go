@@ -44,7 +44,7 @@ func evidenceLine(b toolCallBrief, status, result string) string {
 	if b.name == "read" {
 		head += " [each line is prefixed 'N⇥' by the read tool — that leading number is a line number, not file content]"
 	}
-	return head + ": " + clipLine(result, councilActionCap)
+	return head + ": " + clipEvidenceResult(result, councilActionCap)
 }
 
 // evidenceArgsCap bounds the request shown per line. Long enough that a build command, a path, or a
@@ -310,7 +310,7 @@ func turnToolEvidence(evs []event.Event, k int) string {
 		}
 		var kept []string
 		for _, i := range keep {
-			kept = append(kept, "[kept from before the window — the last "+ents[i].name+" result this turn] "+clipLine(lines[i], evidenceKeptLineCap))
+			kept = append(kept, "[kept from before the window — the last "+ents[i].name+" result this turn] "+clipEvidenceResult(lines[i], evidenceKeptLineCap))
 		}
 		dropped := cut - len(kept)
 		head := []string{fmt.Sprintf("…%d earlier tool results this turn are not shown", dropped)}
