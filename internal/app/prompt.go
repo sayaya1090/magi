@@ -98,7 +98,43 @@ func (a *App) systemFor(agent AgentSpec, workdir string) string {
 	return out
 }
 
+// todoWriteAvailable reports whether the built-in todowrite tool is currently
+// available to the model. When available is provided (per-step tool map), it is
+// authoritative; otherwise fall back to the registry so static callers like
+// systemFor see disabled_tools and plugin unregistrations too.
+func (a *App) todoWriteAvailable(available map[string]bool) bool {
+	if available != nil {
+		return available["todowrite"]
+	}
+	if a.tools == nil {
+		return true
+	}
+	_, ok := a.tools.Get("todowrite")
+	return ok
+}
+
+const todoWritePlanLine = "2. PLAN — for any multi-step task, call todowrite to lay out the steps first, then work them one at a time, marking each in_progress/completed as you go. Skip the todo list only for trivial one-shot edits.\n"
+
+// omitTodoWriteGuidance removes the built-in todowrite planning instruction from
+// the system prompt and renumbers the remaining loop steps so the prompt stays
+// coherent when todowrite is disabled or unregistered.
+func omitTodoWriteGuidance(sys string) string {
+	if !strings.Contains(sys, todoWritePlanLine) {
+		return sys
+	}
+	sys = strings.Replace(sys, todoWritePlanLine, "", 1)
+	sys = strings.Replace(sys, "\n3. IMPLEMENT —", "\n2. IMPLEMENT —", 1)
+	sys = strings.Replace(sys, "\n4. VERIFY —", "\n3. VERIFY —", 1)
+	sys = strings.Replace(sys, "\n5. SUMMARIZE —", "\n4. SUMMARIZE —", 1)
+	sys = strings.Replace(sys, "\n6. DECLARE IT —", "\n5. DECLARE IT —", 1)
+	return sys
+}
+
 func (a *App) systemFragments(agent AgentSpec, workdir string) []contextFragment {
+	return a.systemFragmentsFor(agent, workdir, nil)
+}
+
+func (a *App) systemFragmentsFor(agent AgentSpec, workdir string, available map[string]bool) []contextFragment {
 	var parts []contextFragment
 	mem := ""
 	if agent.trialMemory != nil {
@@ -109,8 +145,12 @@ func (a *App) systemFragments(agent AgentSpec, workdir string) []contextFragment
 	if mem != "" {
 		parts = append(parts, contextFragment{id: "system/project-memory", source: "projectMemory", lane: turnSystem, text: "# Project memory\n" + mem + "\n\n"})
 	}
+	agentSystem := agent.System
+	if !a.todoWriteAvailable(available) {
+		agentSystem = omitTodoWriteGuidance(agentSystem)
+	}
 	parts = append(parts,
-		contextFragment{id: "system/agent", source: "agent", lane: turnSystem, text: agent.System},
+		contextFragment{id: "system/agent", source: "agent", lane: turnSystem, text: agentSystem},
 		contextFragment{id: "system/environment", source: "envInfo", lane: turnSystem, text: "\n\n" + envInfo(workdir)})
 	// A lean child (a reader) keeps its own instructions, the environment and the project memory;
 	// the guides below are written for the main conversation and it will never act on them.
@@ -200,8 +240,10 @@ func (a *App) volatileContext(ctx context.Context, s session.Session, agent Agen
 		add("question-contract", "# Required ask_user report fields\nEach question's report must contain nonempty strings for these keys:"+report.Resolve(body).Spec())
 	}
 	// ── 1. constant within a turn ────────────────────────────────────────────
-	if td := a.Todos(s.ID); len(td) > 0 {
-		add("plan", "# Current plan (TODOs)\n"+formatTodos(td))
+	if available == nil || available["todowrite"] {
+		if td := a.Todos(s.ID); len(td) > 0 {
+			add("plan", "# Current plan (TODOs)\n"+formatTodos(td))
+		}
 	}
 	// Compacted-context RAG (push half): topics an earlier compaction shed that look
 	// lexically relevant to the current task, as one-line pointers into recall_context.

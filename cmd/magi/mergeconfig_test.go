@@ -504,3 +504,16 @@ func TestMergeProjectConfig_PreviouslyDroppedSections(t *testing.T) {
 		t.Error("[subagents] not merged")
 	}
 }
+
+func TestMergeProjectConfigDisabledToolsAppendsAndSurvivesStranger(t *testing.T) {
+	base := config.Config{DisabledTools: []string{"todowrite"}}
+	proj := config.Config{DisabledTools: []string{"WebSearch"}}
+	got := mergeProjectConfig(base, proj)
+	if want := []string{"todowrite", "WebSearch"}; !eqStr(got.DisabledTools, want) {
+		t.Fatalf("DisabledTools = %v, want %v", got.DisabledTools, want)
+	}
+	strangerGot, _ := mergeProjectConfigSaying(base, proj, false)
+	if want := []string{"todowrite", "WebSearch"}; !eqStr(strangerGot.DisabledTools, want) {
+		t.Fatalf("untrusted DisabledTools = %v, want %v", strangerGot.DisabledTools, want)
+	}
+}

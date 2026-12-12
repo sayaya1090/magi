@@ -34,6 +34,7 @@ func installBridge(p *plugin) {
 	L.SetField(t, "judge_candidates", L.NewFunction(bridgeJudgeCandidates))
 	L.SetField(t, "register_judge", L.NewFunction(p.bridgeRegisterJudge))
 	L.SetField(t, "register_tool", L.NewFunction(p.bridgeRegisterTool))
+	L.SetField(t, "unregister_tool", L.NewFunction(p.bridgeUnregisterTool))
 	L.SetField(t, "register_mcp", L.NewFunction(p.bridgeRegisterMCP))
 	L.SetField(t, "register_context_provider", L.NewFunction(p.bridgeRegisterContextProvider))
 	L.SetField(t, "register_compaction_advisor", L.NewFunction(p.bridgeRegisterCompactionAdvisor))
@@ -218,6 +219,41 @@ func (p *plugin) bridgeRegisterTool(L *lua.LState) int {
 		plugin: p, name: name, description: desc, schema: schema, fn: fn, meta: meta,
 		prepare: prepare, finish: finish, background: spec.RawGetString("background") == lua.LTrue,
 	})
+	return 0
+}
+
+// magi.unregister_tool(name) removes a tool from the host registry (case-insensitive).
+// Requires the tool capability. Protected governance tools (council) are refused.
+// Calls during plugin load are staged until Host.Load commits so a failing entry
+// script never leaves the registry half-mutated; calls after load take effect
+// immediately on the shared ToolSink.
+func (p *plugin) bridgeUnregisterTool(L *lua.LState) int {
+	p.requireCap(L, "tool")
+	name := strings.TrimSpace(L.CheckString(1))
+	if name == "" {
+		L.RaiseError("unregister_tool: 'name' is required")
+		return 0
+	}
+	if pluginUnregisterDenied(name) {
+		L.RaiseError("unregister_tool: tool %q is protected and cannot be unregistered by a plugin", name)
+		return 0
+	}
+	if len(p.tools) > 0 {
+		kept := p.tools[:0]
+		for _, t := range p.tools {
+			if !strings.EqualFold(t.Name(), name) {
+				kept = append(kept, t)
+			}
+		}
+		p.tools = kept
+	}
+	if !p.loaded {
+		p.unregistered = append(p.unregistered, name)
+		return 0
+	}
+	if p.host != nil && p.host.sink != nil {
+		p.host.sink.Unregister(name)
+	}
 	return 0
 }
 

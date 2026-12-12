@@ -34,3 +34,10 @@ func applyCouncilAvailability(reg *builtin.Registry, available bool) {
 		reg.Unregister("council")
 	}
 }
+
+// applyDisabledTools withdraws every tool listed in config.toml disabled_tools
+// from the registry (case-insensitive) so it is omitted from the LLM tool list
+// and cannot be invoked.
+func applyDisabledTools(reg *builtin.Registry, disabled []string) {
+	reg.Disable(disabled)
+}

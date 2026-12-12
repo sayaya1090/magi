@@ -44,7 +44,7 @@ func (a *App) run(ctx context.Context, sid session.SessionID) error {
 // a turn so the backend's prefix (KV) cache survives across steps — per-step
 // volatile context (plan/experience/RAG) is injected separately, never here.
 func (a *App) buildStepSystem(sid session.SessionID, agent AgentSpec, workdir string, evs []event.Event, available map[string]bool) string {
-	parts := a.systemFragments(agent, workdir)
+	parts := a.systemFragmentsFor(agent, workdir, available)
 	if !agent.Trial && a.companionStartupNudge(sid, workdir, evs, available) {
 		parts = append(parts, contextFragment{id: "system/companion-introduction", source: "companionStartupNudge", lane: turnSystem, text: companionStartupGuide})
 	}

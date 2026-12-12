@@ -915,6 +915,8 @@ func runWithContext(runCtx context.Context) int {
 		Cache:     companionCache,
 		Ask:       describeCompanion,
 	})
+	applyDisabledTools(reg, cfg.DisabledTools)
+
 	dangerTools := app.DefaultDangerTools()
 	dangerTools["browser"] = true
 
@@ -1599,6 +1601,7 @@ func mergeProjectConfigSaying(cfg, proj config.Config, trusted bool) (config.Con
 	// widens it, and the widening one is a repository writing its own permission to skip the
 	// prompt — for the commands it chose, on a machine it was cloned onto.
 	cfg.Deny = append(cfg.Deny, proj.Deny...)
+	cfg.DisabledTools = append(cfg.DisabledTools, proj.DisabledTools...)
 	cfg.Allow = append(cfg.Allow, proj.Allow...)
 	cfg.AllowDomains = append(cfg.AllowDomains, proj.AllowDomains...)
 	for k, v := range proj.MCP {
