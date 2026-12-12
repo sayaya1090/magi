@@ -172,4 +172,13 @@ func TestAntigravityShimStreamsAndKeepsOneChildPerConversation(t *testing.T) {
 	if pResp.StatusCode != 200 {
 		t.Fatalf("POST /v1/prefill status: %d", pResp.StatusCode)
 	}
+
+	// 9. Oversized history (>160KB) must preserve the newest user request at the tail (CALLME)
+	// instead of letting agy truncate the tail off.
+	huge := strings.Repeat("x", 180000)
+	f9, _, _ := ask(fmt.Sprintf(`{"model":"Gemini 3.8 Flash (High)","messages":[{"role":"system","content":"sys"},{"role":"user","content":"old first request"},{"role":"tool","tool_call_id":"call_big","content":%q},{"role":"user","content":"please CALLME"}],"tools":[{"type":"function","function":{"name":"list_slides","description":"x","parameters":{"type":"object"}}}]}`, huge))
+	all9 := joined(f9)
+	if !strings.Contains(all9, `"name":"list_slides"`) {
+		t.Fatalf("oversized history dropped the newest user request (CALLME):\n%s", all9)
+	}
 }
