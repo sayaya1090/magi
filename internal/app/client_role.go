@@ -57,7 +57,7 @@ func ClientRoleAllows(role, name string) bool {
 		return true
 	}
 	switch name {
-	case "ask_user", "council", "todowrite", "label", "skill", "recall_context", "recall_memory", "search_sessions", "browser", "companions", "companion_can", "hand_off", "rate_handoff":
+	case "ask_user", "council", "todowrite", "label", "skill", "load_tool", "recall_context", "recall_memory", "search_sessions", "browser", "companions", "companion_can", "hand_off", "rate_handoff":
 		return true
 	}
 	// Office decks and documents are built from sources the user points at — an issue, a paper, a

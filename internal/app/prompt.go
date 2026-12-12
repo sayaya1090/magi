@@ -42,16 +42,75 @@ func looksOnlyReads(agent AgentSpec, t port.Tool) bool {
 	return can && ro.ReadOnly()
 }
 
-// toolSpecs returns the tools available to an agent, honoring its allowlist.
-//
-// sid is the conversation being served. A tool attached FOR a conversation is advertised to that
-// one alone — see port.Owned. Every other tool (builtins, config-declared servers) has no owner and
-// is advertised to all, which is what this function did before owners existed.
+// deferredBuiltinTools are non-core built-ins omitted from the opening tool catalog
+// to keep the initial prompt small; they are activated on demand via load_tool or
+// automatically when their context triggers (e.g. background bash, compaction).
+var deferredBuiltinTools = map[string]bool{
+	"bash_input":      true,
+	"bash_kill":       true,
+	"bash_output":     true,
+	"label":           true,
+	"port_owner":      true,
+	"recall_context":  true,
+	"remember":        true,
+	"schedule":        true,
+	"search_sessions": true,
+	"wait_for":        true,
+	"webfetch":        true,
+	"websearch":       true,
+}
+
+func isDeferredBuiltinTool(role, name string) bool {
+	if !deferredBuiltinTools[name] {
+		return false
+	}
+	// Office companions rely on webfetch as their primary source-reading tool.
+	if name == "webfetch" {
+		switch NormalizeClientKind(role) {
+		case ClientPowerPoint, ClientWord, ClientExcel:
+			return false
+		}
+	}
+	return true
+}
+
+func (a *App) toolExcludedByEnv(agent AgentSpec, name string, loaded map[string]bool) bool {
+	if len(agent.Tools) > 0 {
+		// Explicit allowlists opt into every named tool directly.
+		if name == "ask_user" {
+			return !a.cfg.Interactive
+		}
+		return false
+	}
+	switch name {
+	case "ask_user":
+		return !a.cfg.Interactive
+	case "route_interjection":
+		return !a.cfg.Interactive || agent.lean
+	case "coding_task":
+		return a.cfg.CodingTasks == nil || a.cfg.CodingTaskExecution
+	case "recall_memory":
+		return a.cfg.Experience == nil && !loaded["recall_memory"]
+	case "council":
+		return a.cfg.Council == nil
+	}
+	return false
+}
+
+// toolSpecs returns the tools available to an agent, honoring its allowlist,
+// session environment, and lazy-loading state.
 func (a *App) toolSpecs(sid session.SessionID, agent AgentSpec) []port.ToolSpec {
 	var specs []port.ToolSpec
 	a.mu.Lock()
-	terminal := a.stateLocked(sid).terminalDiagram
+	st := a.stateLocked(sid)
+	terminal := st.terminalDiagram
+	loaded := make(map[string]bool, len(st.loadedTools))
+	for k, v := range st.loadedTools {
+		loaded[k] = v
+	}
 	a.mu.Unlock()
+	var deferred []string
+	var loadTool port.Tool
 	for _, t := range a.tools.List() {
 		name := t.Name()
 		if terminal && name == "diagram" {
@@ -66,27 +125,30 @@ func (a *App) toolSpecs(sid session.SessionID, agent AgentSpec) []port.ToolSpec 
 		if !port.VisibleToSession(t, string(sid)) {
 			continue
 		}
-		// An INTERNAL tool is advertised only to an agent whose allowlist names it. allows() reads
-		// an empty list as "everything", which is what the main agent has — so this is what keeps a
-		// plugin's narrow helper off every request the main agent makes while still reaching the
-		// child that was spawned with it.
 		meta := port.ToolMetaOf(t)
 		if meta.Internal && len(agent.Tools) == 0 {
 			continue
 		}
-		// A subagent the user switched off is not offered to the model at all. Advertising is the
-		// gate: there is no second place a disabled one could still be reached from.
 		if meta.Subagent && a.subagentDisabled(name, meta) {
 			continue
 		}
-		switch name {
-		case "ask_user":
-			// Only an interactive session has a human to ask; headless has no one to block on.
-			if !a.cfg.Interactive {
-				continue
-			}
+		if a.toolExcludedByEnv(agent, name, loaded) {
+			continue
+		}
+		if name == "load_tool" && len(agent.Tools) == 0 {
+			loadTool = t
+			continue
+		}
+		if !a.cfg.EagerTools && len(agent.Tools) == 0 && isDeferredBuiltinTool(a.cfg.ClientRole, name) && !loaded[name] {
+			deferred = append(deferred, name)
+			continue
 		}
 		specs = append(specs, port.ToolSpec{Name: name, Description: t.Description(), Schema: t.Schema()})
+	}
+	if loadTool != nil && len(deferred) > 0 {
+		sort.Strings(deferred)
+		desc := loadTool.Description() + " Available: " + strings.Join(deferred, ", ") + "."
+		specs = append(specs, port.ToolSpec{Name: loadTool.Name(), Description: desc, Schema: loadTool.Schema()})
 	}
 	return specs
 }
@@ -98,7 +160,43 @@ func (a *App) systemFor(agent AgentSpec, workdir string) string {
 	return out
 }
 
+// todoWriteAvailable reports whether the built-in todowrite tool is currently
+// available to the model. When available is provided (per-step tool map), it is
+// authoritative; otherwise fall back to the registry so static callers like
+// systemFor see disabled_tools and plugin unregistrations too.
+func (a *App) todoWriteAvailable(available map[string]bool) bool {
+	if available != nil {
+		return available["todowrite"]
+	}
+	if a.tools == nil {
+		return true
+	}
+	_, ok := a.tools.Get("todowrite")
+	return ok
+}
+
+const todoWritePlanLine = "2. PLAN — for any multi-step task, call todowrite to lay out the steps first, then work them one at a time, marking each in_progress/completed as you go. Skip the todo list only for trivial one-shot edits.\n"
+
+// omitTodoWriteGuidance removes the built-in todowrite planning instruction from
+// the system prompt and renumbers the remaining loop steps so the prompt stays
+// coherent when todowrite is disabled or unregistered.
+func omitTodoWriteGuidance(sys string) string {
+	if !strings.Contains(sys, todoWritePlanLine) {
+		return sys
+	}
+	sys = strings.Replace(sys, todoWritePlanLine, "", 1)
+	sys = strings.Replace(sys, "\n3. IMPLEMENT —", "\n2. IMPLEMENT —", 1)
+	sys = strings.Replace(sys, "\n4. VERIFY —", "\n3. VERIFY —", 1)
+	sys = strings.Replace(sys, "\n5. SUMMARIZE —", "\n4. SUMMARIZE —", 1)
+	sys = strings.Replace(sys, "\n6. DECLARE IT —", "\n5. DECLARE IT —", 1)
+	return sys
+}
+
 func (a *App) systemFragments(agent AgentSpec, workdir string) []contextFragment {
+	return a.systemFragmentsFor(agent, workdir, nil)
+}
+
+func (a *App) systemFragmentsFor(agent AgentSpec, workdir string, available map[string]bool) []contextFragment {
 	var parts []contextFragment
 	mem := ""
 	if agent.trialMemory != nil {
@@ -109,8 +207,12 @@ func (a *App) systemFragments(agent AgentSpec, workdir string) []contextFragment
 	if mem != "" {
 		parts = append(parts, contextFragment{id: "system/project-memory", source: "projectMemory", lane: turnSystem, text: "# Project memory\n" + mem + "\n\n"})
 	}
+	agentSystem := agent.System
+	if !a.todoWriteAvailable(available) {
+		agentSystem = omitTodoWriteGuidance(agentSystem)
+	}
 	parts = append(parts,
-		contextFragment{id: "system/agent", source: "agent", lane: turnSystem, text: agent.System},
+		contextFragment{id: "system/agent", source: "agent", lane: turnSystem, text: agentSystem},
 		contextFragment{id: "system/environment", source: "envInfo", lane: turnSystem, text: "\n\n" + envInfo(workdir)})
 	// A lean child (a reader) keeps its own instructions, the environment and the project memory;
 	// the guides below are written for the main conversation and it will never act on them.
@@ -200,8 +302,10 @@ func (a *App) volatileContext(ctx context.Context, s session.Session, agent Agen
 		add("question-contract", "# Required ask_user report fields\nEach question's report must contain nonempty strings for these keys:"+report.Resolve(body).Spec())
 	}
 	// ── 1. constant within a turn ────────────────────────────────────────────
-	if td := a.Todos(s.ID); len(td) > 0 {
-		add("plan", "# Current plan (TODOs)\n"+formatTodos(td))
+	if available == nil || available["todowrite"] {
+		if td := a.Todos(s.ID); len(td) > 0 {
+			add("plan", "# Current plan (TODOs)\n"+formatTodos(td))
+		}
 	}
 	// Compacted-context RAG (push half): topics an earlier compaction shed that look
 	// lexically relevant to the current task, as one-line pointers into recall_context.
@@ -408,6 +512,15 @@ func (a *App) noteMemoryArrivals(sid session.SessionID, mems []port.Memory) {
 		}
 		if !replaced {
 			st.memPending = append(st.memPending, arrival)
+		}
+	}
+	if len(st.memPending) > 0 {
+		if st.loadedTools == nil {
+			st.loadedTools = map[string]bool{}
+		}
+		if !st.loadedTools["recall_memory"] {
+			st.loadedTools["recall_memory"] = true
+			st.toolsFrozen = nil
 		}
 	}
 }

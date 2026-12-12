@@ -44,7 +44,7 @@ func (a *App) run(ctx context.Context, sid session.SessionID) error {
 // a turn so the backend's prefix (KV) cache survives across steps — per-step
 // volatile context (plan/experience/RAG) is injected separately, never here.
 func (a *App) buildStepSystem(sid session.SessionID, agent AgentSpec, workdir string, evs []event.Event, available map[string]bool) string {
-	parts := a.systemFragments(agent, workdir)
+	parts := a.systemFragmentsFor(agent, workdir, available)
 	if !agent.Trial && a.companionStartupNudge(sid, workdir, evs, available) {
 		parts = append(parts, contextFragment{id: "system/companion-introduction", source: "companionStartupNudge", lane: turnSystem, text: companionStartupGuide})
 	}
@@ -64,7 +64,7 @@ func (a *App) buildStepSystem(sid session.SessionID, agent AgentSpec, workdir st
 	// see skillBlock, and skillArrivals for what happens to one that shows up later.
 	skill := contextFragment{id: "system/skills", source: "skillBlockFor", lane: turnSystem, requires: []string{"skill"}}
 	if available["skill"] {
-		skill.text = a.skillBlockFor(sid, workdir)
+		skill.text = a.skillBlockForQuery(sid, workdir, taskSeedText(evs))
 	}
 	parts = append(parts, skill)
 	if core := a.coreBlockFor(sid); core != "" {
@@ -164,6 +164,10 @@ func (a *App) coreBlockFor(sid session.SessionID) string {
 // which costs one line and leaves the prefix whole. Nothing is hidden: the model reads the frozen
 // list plus the notes, and the next session's prompt merges them at no cost.
 func (a *App) skillBlockFor(sid session.SessionID, workdir string) string {
+	return a.skillBlockForQuery(sid, workdir, "")
+}
+
+func (a *App) skillBlockForQuery(sid session.SessionID, workdir, query string) string {
 	sk := a.availableSkills(workdir)
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -175,7 +179,8 @@ func (a *App) skillBlockFor(sid session.SessionID, workdir string) string {
 	for _, x := range sk {
 		st.skillSeen[x.Name] = true
 	}
-	st.skillBlock = renderSkillBlock(sk)
+	shown, omitted := selectPromptSkills(sk, query, a.maxPromptSkills())
+	st.skillBlock = renderSkillBlockSelected(shown, omitted)
 	st.skillBlockSet = true
 	return st.skillBlock
 }
@@ -183,12 +188,19 @@ func (a *App) skillBlockFor(sid session.SessionID, workdir string) string {
 // renderSkillBlock is the skill list as the head carries it — a pure function of the list, so a
 // reading that wants to know its size (assembledParts) can render it without freezing anything.
 func renderSkillBlock(sk []port.Skill) string {
+	return renderSkillBlockSelected(sk, 0)
+}
+
+func renderSkillBlockSelected(sk []port.Skill, omitted int) string {
 	var b strings.Builder
 	for _, x := range sk {
 		b.WriteString("- " + x.Name + ": " + oneLineHint(x.Description) + "\n")
 	}
 	if b.Len() == 0 {
 		return ""
+	}
+	if omitted > 0 {
+		fmt.Fprintf(&b, "- ... (+%d more skills omitted; call skill{query:\"keywords\"} to search or skill{name:\"...\"} to load directly)\n", omitted)
 	}
 	return "\n\n# Available skills (use the skill tool to load one)\n" + strings.TrimRight(b.String(), "\n")
 }

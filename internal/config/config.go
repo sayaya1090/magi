@@ -97,6 +97,11 @@ type Config struct {
 	Allow        []string `toml:"allow"`
 	Deny         []string `toml:"deny"`
 	AllowDomains []string `toml:"allow_domains"`
+	// DisabledTools names tools (case-insensitive) withdrawn from the registry at
+	// startup so they are excluded from the LLM tool list (e.g. ["todowrite"] when
+	// an upstream orchestrator provides its own todo tool via MCP). Accumulated
+	// across config layers.
+	DisabledTools []string `toml:"disabled_tools"`
 
 	LLM      LLMConfig      `toml:"llm"`      // LLM backend tuning (custom headers, …)
 	Theme    ThemeConfig    `toml:"theme"`    // TUI color overrides (dark/light)
@@ -466,7 +471,8 @@ const defaultConfigTemplate = `# magi configuration. Everything here is optional
 # sandbox    = "workspace-write"
 # allow         = ["Bash(git status:*)"]
 # deny          = ["Read(**/.env)"]
-# allow_domains = ["api.github.com"]
+# allow_domains  = ["api.github.com"]
+# disabled_tools = ["todowrite"]   # omit named built-in tools from the LLM tool list
 
 # Named backends: an agent routed to a profile — a subagent (/subagents), a
 # council member, the completion helpers below — runs on its own endpoint, key,

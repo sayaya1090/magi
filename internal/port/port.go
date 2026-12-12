@@ -651,6 +651,12 @@ type ToolEnv struct {
 	Propose func(c Contribution) error
 	// LoadSkill returns a named skill's instructions; nil when unavailable.
 	LoadSkill func(name string) (string, bool)
+	// SearchSkills searches all available skills (including ones omitted from the
+	// capped system-prompt list) by keyword; nil when unavailable.
+	SearchSkills func(query string) []Skill
+	// LoadTools activates deferred tools by name for the current session or searches
+	// available deferred tools by keyword; nil when unavailable.
+	LoadTools func(names []string, query string) (string, error)
 	// Recall re-hydrates a topic's full detail that an earlier compaction shed from
 	// context, looked up by topic/keywords against the compaction shards; nil when
 	// unavailable. (recall_context)
@@ -941,6 +947,9 @@ type Skill struct {
 	Name               string
 	Description        string
 	Body               string
+	// Prompt-ranking metadata only; never serialized so digests stay byte-identical.
+	Priority     int `json:"-"`
+	Observations int `json:"-"`
 }
 
 // Contribution is a proposed addition to the shared experience.

@@ -30,9 +30,16 @@ type perms struct {
 // council is here because council.verify is a shell command magi runs at the finish gate — a
 // config:write plugin setting it would be code execution by the same route hooks/mcp are denied for.
 var denyConfigSections = map[string]bool{
-	"mcp": true, "hooks": true, "allow": true, "deny": true,
+	"mcp": true, "hooks": true, "allow": true, "deny": true, "disabled_tools": true,
 	"permission": true, "sandbox": true, "profile": true, "allow_domains": true,
 	"council": true,
+}
+
+// pluginUnregisterDenied reports whether a tool is protected from plugin removal.
+// council is the consensus termination gate; plugins may not silently withdraw it
+// (operators disable it via [council] enabled = false or config.toml).
+func pluginUnregisterDenied(name string) bool {
+	return strings.EqualFold(strings.TrimSpace(name), "council")
 }
 
 // configKeyRe is the strict charset a config key must match: dot-separated segments of

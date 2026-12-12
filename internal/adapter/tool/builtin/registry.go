@@ -2,6 +2,7 @@ package builtin
 
 import (
 	"sort"
+	"strings"
 	"sync"
 
 	"github.com/sayaya1090/magi/internal/port"
@@ -25,11 +26,31 @@ func (r *Registry) Register(t port.Tool) {
 	r.tools[t.Name()] = t
 }
 
-// Unregister removes a tool by name (used by the plugin host on unload/reload).
+// Unregister removes a tool by name, matching case-insensitively (used by
+// disabled_tools and the plugin host on unload/reload).
 func (r *Registry) Unregister(name string) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	delete(r.tools, name)
+	if _, ok := r.tools[name]; ok {
+		delete(r.tools, name)
+		return
+	}
+	for k := range r.tools {
+		if strings.EqualFold(k, name) {
+			delete(r.tools, k)
+		}
+	}
+}
+
+// Disable removes every named tool from the registry (case-insensitive).
+func (r *Registry) Disable(names []string) {
+	for _, name := range names {
+		r.Unregister(name)
+	}
 }
 
 // Get returns the tool registered under name.
@@ -79,6 +100,7 @@ func Default() *Registry {
 	r.Register(WebSearch{})
 	r.Register(Remember{})
 	r.Register(Skill{})
+	r.Register(LoadTool{})
 	r.Register(Mermaid{})
 	r.Register(RecallContext{})
 	r.Register(RecallMemory{})

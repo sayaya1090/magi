@@ -22,14 +22,10 @@ type recallMemoryArgs struct {
 
 func (RecallMemory) Name() string { return "recall_memory" }
 func (RecallMemory) Description() string {
-	return "Pull saved team memories/skills from the shared experience store by keyword. " +
-		"Call this when the prompt notes that relevant entries exist, or whenever a past convention, " +
-		"pitfall, or reusable procedure might apply to what you are doing now. Pass {query} — keywords " +
-		"describing the current task. (Different from recall_context, which restores this session's own " +
-		"compacted-out detail.)"
+	return "Recall saved team memories/skills from the shared experience store by {query} keywords (distinct from recall_context)."
 }
 func (RecallMemory) Schema() json.RawMessage {
-	return json.RawMessage(`{"type":"object","properties":{"query":{"type":"string","description":"keywords describing what you need to recall"}},"required":["query"]}`)
+	return json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}`)
 }
 
 func (RecallMemory) Execute(ctx context.Context, raw json.RawMessage, env port.ToolEnv) (session.ToolResult, error) {

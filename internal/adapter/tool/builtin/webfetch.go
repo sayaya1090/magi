@@ -61,14 +61,10 @@ const webFetchPage = 100 * 1024
 
 func (WebFetch) Name() string { return "webfetch" }
 func (WebFetch) Description() string {
-	return "Fetch an http(s) URL. Text comes back as readable text (HTML stripped; the page's image URLs are listed after it, " +
-		"so a figure can be fetched next); long text is paged — call again with `offset`. A picture (PNG/JPEG/GIF/BMP) or any " +
-		"other binary file is SAVED on this machine and the answer gives its path — pass that path to an image tool to place it. " +
-		"GitHub (github.com, api.github.com, raw.githubusercontent.com) is fetched with this machine's GitHub login (GH_TOKEN, GITHUB_TOKEN or `gh`), so private " +
-		"repositories open too: an issue or pull request URL returns its title, body and all comments; a …/blob/REF/PATH URL returns that file."
+	return "Fetch an http(s) URL. HTML returns readable text + image URLs (paged via {offset}); binary/images are saved locally and their path returned. GitHub URLs use local GH_TOKEN/GITHUB_TOKEN/gh auth (issues/PRs include comments; /blob/ returns file)."
 }
 func (WebFetch) Schema() json.RawMessage {
-	return json.RawMessage(`{"type":"object","properties":{"url":{"type":"string"},"offset":{"type":"integer","description":"For long text: the character to start from (from the previous answer). Default 0."}},"required":["url"]}`)
+	return json.RawMessage(`{"type":"object","properties":{"url":{"type":"string"},"offset":{"type":"integer","description":"char offset (default 0)"}},"required":["url"]}`)
 }
 
 func (w WebFetch) Execute(ctx context.Context, raw json.RawMessage, env port.ToolEnv) (session.ToolResult, error) {

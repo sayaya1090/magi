@@ -799,14 +799,24 @@ build" > clean.sh`도 걸리고, 따옴표 친 경로는 공백에서 쪼개지�
 
 내장 툴(`builtin.Default()`): `read`, `write`, `edit`, `multiedit`, `grep`, `glob`, `list`,
 `bash`, `bash_output`, `bash_kill`, `bash_input`, `wait_for`, `port_owner`, `todowrite`,
-`council`, `webfetch`, `websearch`, `remember`, `skill`, `recall_context`, `recall_memory`,
-`label`, `search_sessions`, `schedule` — 스물넷이고, 그중 `port_owner`는 포트를 읽을 수 있는
+`council`, `webfetch`, `websearch`, `remember`, `skill`, `load_tool`, `recall_context`, `recall_memory`,
+`label`, `search_sessions`, `schedule` — 스물다섯이고, 그중 `port_owner`는 포트를 읽을 수 있는
 곳에서만 제공됩니다(리눅스의 `/proc`, macOS의 `lsof`). 매 호출을 거절할 툴은 등록하지 않습니다 —
 아래 둘을 답할 사람이 없을 때 거두는 것과 같은 이유입니다.
 대화형 런에만 `builtin.RegisterOrchestration(r, headless)`가 더합니다: `ask_user`,
 `route_interjection`. 이 함수가 호출 지점마다가 아니라 `Default` 옆에 있는 이유는, 손으로 관리하는
 두 번째 복사본은 뒤처져도 빌드를 실패시킬 수 없기 때문입니다 — 그리고 이 함수가 생기기 전에 실제로
 두 개 뒤처져 있었습니다.
+
+초기 프롬프트 부담을 줄이기 위해 `internal/app`은 기능을 없애지 않고 첫 스텝 광고 범위를 경량화합니다:
+(1) 환경 조건 툴(`ask_user`, `route_interjection`, `coding_task`, `recall_memory`, `council`)은 해당 기능이
+비활성일 때 생략하고, (2) 비핵심 내장 툴(`bash_output`, `bash_kill`, `bash_input`, `wait_for`, `port_owner`,
+`label`, `remember`, `recall_context`, `search_sessions`, `schedule`, `webfetch`, `websearch`)은 기본적으로
+`load_tool` 뒤로 지연 로딩하며(오피스 역할은 `webfetch`를 기본 노출, `Config.EagerTools`로 비활성화 가능)
+백그라운드 `bash`·컴팩션·메모리 도착 시 자동 활성화됩니다(직접 호출도 허용 유지). (3) 초기 `# Available skills`
+목록은 상위 k개(기본 20개, `Config.MaxPromptSkills`, 질의 일치 및 작성 스킬 우선)로 제한하되 생략된 스킬도
+`skill{query}` 검색과 `skill{name}` 직접 호출로 접근할 수 있고, (4) `companionpolicy.Guide`는 컴패니언
+목적·책임·제약을 압축 요약해 주입합니다.
 
 툴은 magi에게 bash가 줄 수 없는 것을 주거나, 모델에게 bash가 줄 수 없는 것을 줄 때만 자리를 얻습니다.
 기록된 모든 벤치 런에서 세어본 결과, 둘 다 못 한 툴은 빠졌습니다:

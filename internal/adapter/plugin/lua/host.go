@@ -491,10 +491,16 @@ func (h *Host) Load(ctx context.Context, dir string) (port.PluginInfo, error) {
 	}
 	h.plugins[p.name] = p
 	if h.sink != nil {
+		for _, name := range p.unregistered {
+			h.sink.Unregister(name)
+		}
 		for _, t := range p.tools {
 			h.sink.Register(t)
 		}
 	}
+	p.mu.Lock()
+	p.loaded = true
+	p.mu.Unlock()
 	return port.PluginInfo{Name: p.name, Version: p.manifest.Version, Capabilities: p.manifest.Capabilities}, nil
 }
 

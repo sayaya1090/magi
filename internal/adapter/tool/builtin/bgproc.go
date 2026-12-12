@@ -414,10 +414,10 @@ type BashOutput struct{}
 
 func (BashOutput) Name() string { return "bash_output" }
 func (BashOutput) Description() string {
-	return "Read new output from a background command started with bash (background=true), since the last read. Returns a status header ([id running …] or [id exited N]) and any new output. When running with no unread output, waits up to 30 seconds inside this tool for output or exit; wait:0 reads immediately. A running job is not a failure. For builds/tests, prefer wait_for{job:ID} (default 300 seconds) until completion; do not relaunch the job or repeatedly poll unchanged output."
+	return "Read unread output from a background bash job (returns status header + output). Running is not a failure; prefer wait_for{job:ID} for builds/tests instead of poll loops."
 }
 func (BashOutput) Schema() json.RawMessage {
-	return json.RawMessage(`{"type":"object","properties":{"id":{"type":"string","description":"the background process id, e.g. bg_1"},"wait":{"type":"integer","minimum":0,"maximum":60,"description":"wait seconds when no output is buffered (default 30); 0 reads immediately. Does not stop the job."}},"required":["id"]}`)
+	return json.RawMessage(`{"type":"object","properties":{"id":{"type":"string","description":"job id (e.g. bg_1)"},"wait":{"type":"integer","minimum":0,"maximum":60,"description":"seconds to wait if idle (default 30, 0=immediate)"}},"required":["id"]}`)
 }
 func (BashOutput) Execute(ctx context.Context, raw json.RawMessage, env port.ToolEnv) (session.ToolResult, error) {
 	var a struct {
@@ -509,10 +509,10 @@ type BashKill struct{}
 
 func (BashKill) Name() string { return "bash_kill" }
 func (BashKill) Description() string {
-	return "Stop a background command (bash background=true) by its id. Default is a hard stop. Set signal=\"int\" (Ctrl-C) or \"term\" for a GRACEFUL interrupt: the process runs cleanup handlers and prints what it knows — read it with bash_output after. Prefer signal=\"int\" first on a hung test you still want answers from; hard-kill only when it ignores the interrupt. (Unix only; Windows uses the default hard stop.)"
+	return "Stop a background bash job by {id}. Default hard stop; on Unix try signal=\"int\" first on hung tests (then read bash_output) or \"term\"."
 }
 func (BashKill) Schema() json.RawMessage {
-	return json.RawMessage(`{"type":"object","properties":{"id":{"type":"string","description":"the background process id, e.g. bg_1"},"signal":{"type":"string","enum":["int","term"],"description":"optional graceful signal (Ctrl-C equivalent); omit for the default hard stop"}},"required":["id"]}`)
+	return json.RawMessage(`{"type":"object","properties":{"id":{"type":"string","description":"job id (e.g. bg_1)"},"signal":{"type":"string","enum":["int","term"],"description":"graceful signal; omit for hard kill"}},"required":["id"]}`)
 }
 func (BashKill) Execute(ctx context.Context, raw json.RawMessage, env port.ToolEnv) (session.ToolResult, error) {
 	var a struct {
@@ -582,10 +582,10 @@ type BashInput struct{}
 
 func (BashInput) Name() string { return "bash_input" }
 func (BashInput) Description() string {
-	return "Send input to the stdin of a background command (bash background=true), then read its reply with bash_output. Drives line-oriented interactive programs — a REPL (python3, psql), a line debugger (gdb, pdb). A trailing newline is appended by default; set newline=false for raw/partial input, or eof=true to close stdin (some tools only flush/exit on EOF). This is a pipe, not a terminal — programs needing a TTY (curses UIs, password prompts) won't work."
+	return "Write stdin to a line-oriented background bash job (REPL/debugger; pipe, not TTY), then read bash_output."
 }
 func (BashInput) Schema() json.RawMessage {
-	return json.RawMessage(`{"type":"object","properties":{"id":{"type":"string","description":"the background process id, e.g. bg_1"},"input":{"type":"string","description":"text to write to stdin"},"newline":{"type":"boolean","description":"append a newline (default true)"},"eof":{"type":"boolean","description":"close stdin instead of writing (end-of-input)"}},"required":["id"]}`)
+	return json.RawMessage(`{"type":"object","properties":{"id":{"type":"string","description":"job id"},"input":{"type":"string"},"newline":{"type":"boolean","description":"append newline (default true)"},"eof":{"type":"boolean","description":"close stdin"}},"required":["id"]}`)
 }
 func (BashInput) Execute(ctx context.Context, raw json.RawMessage, env port.ToolEnv) (session.ToolResult, error) {
 	var a struct {
