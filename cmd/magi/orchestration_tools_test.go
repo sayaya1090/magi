@@ -112,3 +112,19 @@ func TestADaemonCanBeAskedWhateverModeItStartedIn(t *testing.T) {
 		t.Error("a headless run with no daemon claims somebody can be asked")
 	}
 }
+
+func TestApplyDisabledToolsWithdrawsNamedToolsCaseInsensitively(t *testing.T) {
+	reg := builtin.Default()
+	applyDisabledTools(reg, []string{"TodoWrite", "label"})
+	for _, gone := range []string{"todowrite", "label"} {
+		if _, ok := reg.Get(gone); ok {
+			t.Errorf("%q should be unregistered by applyDisabledTools", gone)
+		}
+	}
+	if _, ok := reg.Get("read"); !ok {
+		t.Error("unrelated tool read should remain registered")
+	}
+	if !builtin.KnownNames()["todowrite"] {
+		t.Error("disabling todowrite must not remove it from KnownNames")
+	}
+}

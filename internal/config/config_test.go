@@ -153,3 +153,22 @@ func TestLoadWithUnknownParseErrorSurfaces(t *testing.T) {
 		t.Fatal("expected a parse error for a duplicate top-level key, got nil")
 	}
 }
+
+func TestLoadDisabledTools(t *testing.T) {
+	dir := t.TempDir()
+	content := `disabled_tools = ["todowrite", "WebSearch"]` + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "config.toml"), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, unknown, err := LoadWithUnknown(dir)
+	if err != nil {
+		t.Fatalf("LoadWithUnknown: %v", err)
+	}
+	if len(unknown) != 0 {
+		t.Errorf("disabled_tools reported as unknown: %v", unknown)
+	}
+	want := []string{"todowrite", "WebSearch"}
+	if len(cfg.DisabledTools) != len(want) || cfg.DisabledTools[0] != want[0] || cfg.DisabledTools[1] != want[1] {
+		t.Fatalf("DisabledTools = %v, want %v", cfg.DisabledTools, want)
+	}
+}

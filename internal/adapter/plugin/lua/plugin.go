@@ -25,11 +25,13 @@ type plugin struct {
 	caps     map[string]bool // declared capabilities (gate the register_* bridge calls)
 	host     *Host           // back-reference to host for MCP registration
 
-	mu       sync.Mutex
-	L        *lua.LState
-	tools    []port.Tool
-	gates    []*lua.LFunction // declaration gates (magi.register_declaration_gate)
-	commands []*luaCommand    // slash commands registered via magi.register_command
+	mu           sync.Mutex
+	L            *lua.LState
+	loaded       bool
+	tools        []port.Tool
+	unregistered []string
+	gates        []*lua.LFunction // declaration gates (magi.register_declaration_gate)
+	commands     []*luaCommand    // slash commands registered via magi.register_command
 	// capture collects magi.log lines while a command runs for RunCommand. Set and cleared under mu,
 	// which the command holds for its whole run, so no line from another caller lands in it.
 	capture *strings.Builder

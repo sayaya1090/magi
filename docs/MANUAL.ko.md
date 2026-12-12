@@ -572,7 +572,7 @@ flowchart LR
 
 가드레일 posture(`--profile`/`MAGI_PROFILE`)는 두 축(**권한 승인** × **OS 샌드박스**)을 한 번에 잡는 프리셋입니다: `safe`=`ask`+`read-only`, `standard`(권장)=`auto`+`workspace-write`(편집 자동승인·명령/네트워크 확인·쓰기는 워크스페이스로 제한), `yolo`=`allow`+`full`. `--permission`/`sandbox`를 따로 주면 프리셋보다 우선합니다. profile 미지정 시 샌드박스는 opt-in(무제한)으로 남고 권한만 기본 적용됩니다 — 기존 사용자의 네트워크/트리 밖 쓰기를 조용히 끊지 않기 위함. 샌드박스 축(`sandbox = "read-only"|"workspace-write"|"full"`)은 `config.toml`에서 직접 지정할 수도 있습니다.
 
-**세밀 규칙(`config.toml`).** 모드 외에 세 리스트 키로 정책을 좁힙니다: `allow`/`deny`는 툴 호출에 대한 글롭 규칙(예: `Bash(git push:*)`는 그 명령 자동승인, `Read(**/.env)`는 시크릿 읽기 차단)으로 — `p` 권한 선택(§4)이 영속하는 것이 바로 이것 — `deny`가 `allow`보다 우선합니다. `allow_domains`는 **네트워크 egress를 호스트 허용목록으로 제한**한다(예: `["api.github.com"]`); 비우면 호스트 제한 없음. 강도는 둘로 정직하게 갈립니다: 허용목록 밖 호스트로의 `webfetch`와, 그 호스트를 **리터럴 URL**로 적은 bash 명령은 하드 거부되고, 그 밖의 bash egress 명령(맨 호스트명, 변수, 파일에서 읽은 호스트 — 문자열 스캔이 풀 수 없는 것들)은 **확인 프롬프트를 강제**합니다 — 헤드리스 `--permission allow`에선 그 프롬프트가 allow로 해소되는데, 그 자세가 전면 신뢰를 뜻하기 때문입니다. 셋 다 전역·프로젝트 config에서 덮어쓰지 않고 **누적(append)**되며, 플러그인의 `set_config_key`가 절대 건드릴 수 없는 고정 deny-list에 있다(EXTENDING §플러그인).
+**세밀 규칙(`config.toml`).** 모드 외에 세 리스트 키로 정책을 좁힙니다: `allow`/`deny`는 툴 호출에 대한 글롭 규칙(예: `Bash(git push:*)`는 그 명령 자동승인, `Read(**/.env)`는 시크릿 읽기 차단)으로 — `p` 권한 선택(§4)이 영속하는 것이 바로 이것 — `deny`가 `allow`보다 우선합니다. `allow_domains`는 **네트워크 egress를 호스트 허용목록으로 제한**한다(예: `["api.github.com"]`); 비우면 호스트 제한 없음. 강도는 둘로 정직하게 갈립니다: 허용목록 밖 호스트로의 `webfetch`와, 그 호스트를 **리터럴 URL**로 적은 bash 명령은 하드 거부되고, 그 밖의 bash egress 명령(맨 호스트명, 변수, 파일에서 읽은 호스트 — 문자열 스캔이 풀 수 없는 것들)은 **확인 프롬프트를 강제**합니다 — 헤드리스 `--permission allow`에선 그 프롬프트가 allow로 해소되는데, 그 자세가 전면 신뢰를 뜻하기 때문입니다. 셋 다 전역·프로젝트 config에서 덮어쓰지 않고 **누적(append)**되며, 플러그인의 `set_config_key`가 절대 건드릴 수 없는 고정 deny-list에 있다(EXTENDING §플러그인). 네 번째 리스트 키 `disabled_tools`(예: `["todowrite"]`)는 시작 시 지정한 내장 툴을 레지스트리에서 제거해(대소문자 무시, 계층 간 append, `set_config_key` 고정 deny-list 포함) LLM 도구 목록에서 완전히 제외한다 — `todowrite`를 제외하면 시스템 프롬프트의 내장 plan/todowrite 안내 문구도 함께 생략된다.
 
 설정 파일 `<config>/config.toml` (macOS `~/Library/Application Support/magi`, Linux `~/.config/magi`):
 ```toml
@@ -740,7 +740,7 @@ flowchart LR
 
 | 어느 워크스페이스에서든 | **신뢰한** 곳에서만 |
 |---|---|
-| `deny`, 그리고 `permission`/`sandbox`/`profile`이 이 기계가 주는 것보다 **더** 조심하자고 할 때(`sandbox = "read-only"`는 채택, `permission = "allow"`는 거부하고 그렇다고 말함) | `[[hooks]]` — 툴 이벤트에 붙는 셸 명령 · `[mcp.*]` — 데몬이 띄우는 프로세스와 그것이 보내는 헤더 · `[cron.*]` — 무인 프롬프트 · `allow`, `allow_domains` · `[plugins.*]` · `base_url`, `experience_dir` · 그리고 `.magi/plugins/` |
+| `deny`, `disabled_tools`, 그리고 `permission`/`sandbox`/`profile`이 이 기계가 주는 것보다 **더** 조심하자고 할 때(`sandbox = "read-only"`는 채택, `permission = "allow"`는 거부하고 그렇다고 말함) | `[[hooks]]` — 툴 이벤트에 붙는 셸 명령 · `[mcp.*]` — 데몬이 띄우는 프로세스와 그것이 보내는 헤더 · `[cron.*]` — 무인 프롬프트 · `allow`, `allow_domains` · `[plugins.*]` · `base_url`, `experience_dir` · 그리고 `.magi/plugins/` |
 
 **다른 머신의 컴패니언에 접근하기.** 기계를 건너는 경로는 `magi --fleet-door`로 연결되는 SSH 파이프입니다. 이 도어는 네 가지 메서드 — 컴패니언 정보 질의, 공개 기능 목록 조회, 기능 상세 조회, 기능 직접 호출 — 만 처리하며, 해당 계정이 외부에 공개(publish)한 컴패니언만 열어줍니다. A2A 전환 뒤로 작업 전달은 여기에 없습니다: 구버전 magi가 `hand`·`hand-state`·`watch`를 보내면 magi를 올리라는 한 줄을 받습니다. 머신 간 작업 전달은 A2A 문으로 하며, 상대 머신이 `--fleet-listen`으로 문을 열고 이쪽이 그 주소와 함께 승인합니다. 이 작업 외에는 아무것도 할 수 없는 전용 SSH 키를 발급할 수 있습니다:
 

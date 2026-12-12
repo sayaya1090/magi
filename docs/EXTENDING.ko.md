@@ -49,7 +49,7 @@ flowchart TD
 
 | 키 | 병합 방식 |
 |---|---|
-| `hooks`, `allow`, `deny`, `allow_domains` | **append**(전역 + 프로젝트) |
+| `hooks`, `allow`, `deny`, `allow_domains`, `disabled_tools` | **append**(전역 + 프로젝트) |
 | `experience_dir`, `profile`, `sandbox` 등 스칼라 | 프로젝트가 **override** |
 | `[mcp.*]` 맵 | **키 단위 병합** — 같은 키는 프로젝트가 override |
 
@@ -602,7 +602,7 @@ RAG를 HTTP로 가져오거나, SSO 로그인 흐름을 플러그인이 직접 �
 | `magi.get_config_key(key, default?)` | `config:read:<key>` | 사용자 **config.toml**에서 dotted 키(`templates.commit`, `plugins.<name>.token`) 읽기. 자기 섹션(`plugins.<name>.*`)은 권한 없이 허용. **키 부재 → `default`; 파일 파싱 실패 → `(nil, err)`**(둘을 구분하니, 깨진 config를 덮어쓰는 악순환을 피하려면 err를 확인하라) |
 | `magi.set_config_key(key, value)` | `config:write:<key>` | config.toml에 dotted 키 쓰기(**주석 보존**, `config.SetKey`). 값은 문자열, 빈 문자열이면 키 삭제. 자기 섹션은 권한 없이 허용. top-level 키는 기존 활성 줄을 갱신하고 주석 처리된 템플릿 기본값은 건드리지 않음(중복 키 생성 방지) |
 
-> 🔑 **store_get/store_set vs get/set_config_key**: 앞쪽(`store_get`/`store_set`)은 플러그인 **자체 격리 JSON 저장소**(`config:` 권한 불필요). 뒤쪽(`get/set_config_key`)은 **사용자 config.toml** 직접 접근으로, **권한 게이트**됩니다. 권한은 `config:read:<key>` / `config:write:<key>`이며 **끝에 `*`로 prefix 와일드카드**(예: `config:write:templates.*`, `config:write:*`). 자기 섹션 `plugins.<name>.*`는 암묵 허용. 키는 `[A-Za-z0-9_-]` dotted segment만 허용(주입 방지). **고정 deny-list**(권한이 있어도 차단): `mcp`·`hooks`·`allow`·`deny`·`permission`·`sandbox`·`profile`·`allow_domains` (명령 실행/보안 포스처 변경 영역).
+> 🔑 **store_get/store_set vs get/set_config_key**: 앞쪽(`store_get`/`store_set`)은 플러그인 **자체 격리 JSON 저장소**(`config:` 권한 불필요). 뒤쪽(`get/set_config_key`)은 **사용자 config.toml** 직접 접근으로, **권한 게이트**됩니다. 권한은 `config:read:<key>` / `config:write:<key>`이며 **끝에 `*`로 prefix 와일드카드**(예: `config:write:templates.*`, `config:write:*`). 자기 섹션 `plugins.<name>.*`는 암묵 허용. 키는 `[A-Za-z0-9_-]` dotted segment만 허용(주입 방지). **고정 deny-list**(권한이 있어도 차단): `mcp`·`hooks`·`allow`·`deny`·`disabled_tools`·`permission`·`sandbox`·`profile`·`allow_domains`·`council` (명령 실행/보안 포스처 변경 영역).
 
 **예: ADSSO 로그인 → 토큰을 LLM 인증헤더로 (플러그인이 흐름까지 구동)**
 ```toml
@@ -779,6 +779,7 @@ magi.store_set('provider_models', ids)         -- 선택: 마지막으로 본 �
 
 이 중에서 가장 근본적이고, 이 절의 나머지가 그 위에 서는 것입니다. 플러그인이 툴을 등록하면 에이전트는
 그것을 빌트인 옆에서 봅니다. 스키마 모양도, 디스패치도, 권한 게이트도 같습니다(capability `"tool"`).
+같은 `"tool"` capability를 가진 플러그인은 `magi.unregister_tool(name)`으로 레지스트리에서 툴을 제거할 수도 있습니다(대소문자 무시; `council` 같은 보호 대상 거버넌스 툴은 거부).
 
 ```lua
 magi.register_tool{

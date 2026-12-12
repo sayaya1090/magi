@@ -54,7 +54,7 @@ Merge rules:
 
 | Key | How it merges |
 |---|---|
-| `hooks`, `allow`, `deny`, `allow_domains` | **append** (global + project) |
+| `hooks`, `allow`, `deny`, `allow_domains`, `disabled_tools` | **append** (global + project) |
 | scalars such as `experience_dir`, `profile`, `sandbox` | project **overrides** |
 | the `[mcp.*]` map | **merged per key** — the project wins on a shared key |
 
@@ -653,7 +653,7 @@ fetching RAG over HTTP, or driving an SSO login flow from a plugin, needs.
 > wildcard (`config:write:templates.*`, `config:write:*`). A plugin's own `plugins.<name>.*` section is
 > implicitly allowed. Keys accept only `[A-Za-z0-9_-]` dotted segments (to prevent injection). A
 > **fixed deny-list** is blocked even with permission: `mcp`, `hooks`, `allow`, `deny`, `permission`,
-> `sandbox`, `profile`, `allow_domains` — the keys that change command execution and the security
+> `sandbox`, `profile`, `allow_domains`, `disabled_tools`, `council` — the keys that change command execution and the security
 > posture.
 
 **Example: SSO login → the token as the LLM auth header (the plugin drives the whole flow)**
@@ -855,7 +855,9 @@ The rules the roster applies, and why:
 
 The most fundamental of these, and the one the rest of this section builds on. A plugin registers a
 tool and the agent sees it beside every built-in: same schema shape, same dispatch, same permission
-gate (capability `"tool"`).
+gate (capability `"tool"`). A plugin with capability `"tool"` can also withdraw a tool from the
+registry via `magi.unregister_tool(name)` (case-insensitive; protected governance tools such as
+`council` are refused).
 
 ```lua
 magi.register_tool{
