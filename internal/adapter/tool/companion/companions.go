@@ -87,18 +87,11 @@ type List struct {
 func (List) Name() string { return "companions" }
 
 func (List) Description() string {
-	return "List the other magi running on this machine — each one's workspace, what it is for, " +
-		"what it is doing right now, whether it is blocked waiting for a person, and what it has " +
-		"learned. Pass `matching` with a few words from the work you want done and only the " +
-		"companions who could plausibly do it come back, which on a large team is the difference " +
-		"between a page and a paragraph; leave it out to see everyone. It only reads: it cannot " +
-		"send work to them or interrupt them."
+	return "List running magi companions (workspace, purpose, status, learnings). Pass {matching} keywords to filter; read-only."
 }
 
 func (List) Schema() json.RawMessage {
-	return json.RawMessage(`{"type":"object","properties":{
-		"matching":{"type":"string","description":"a few words from the work, to narrow the list; omit for everyone"}
-	},"additionalProperties":false}`)
+	return json.RawMessage(`{"type":"object","properties":{"matching":{"type":"string","description":"optional filter keywords"}},"additionalProperties":false}`)
 }
 
 // Execute answers with the same derivation the dashboard draws, rendered as lines.

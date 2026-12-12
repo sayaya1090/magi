@@ -38,11 +38,7 @@ type Label struct{}
 func (Label) Name() string { return "label" }
 
 func (Label) Description() string {
-	return "Say what this piece of work is about, in a word or two — 'billing', 'flaky-test', " +
-		"'perf'. It is recorded with the session and shown on the board, so somebody looking back " +
-		"at a week can find this without reading it. Pass the WHOLE set each time; passing an " +
-		"empty list clears them. Reuse a label that already exists rather than coining a near-" +
-		"synonym: the answer names the ones in use."
+	return "Set short session labels (e.g. 'billing', 'perf') for the board. Pass the full set ([] clears); reuse existing labels returned in the reply."
 }
 
 func (Label) Schema() json.RawMessage {

@@ -33,14 +33,7 @@ type askUserArgs struct {
 
 func (AskUser) Name() string { return "ask_user" }
 func (AskUser) Description() string {
-	return "Ask the USER to choose between concrete options (a selection modal, one question at a time). Use " +
-		"when a decision is genuinely the user's — approach, scope, naming, destructive vs safe — with 2-4 real " +
-		"alternatives (short labels). Not for decisions with an obvious default, or permission the tool system " +
-		"handles. Each question also needs {report}: the grounds the person decides ON, one entry per section " +
-		"the decision-report skill asks for — the call is refused with the section list if any is missing, so " +
-		"you never have to guess the shape. Each answer is the chosen option's text; empty = dismissed, so " +
-		"proceed on your best judgment and say so. Act on the answers directly; if asking was the whole " +
-		"request, restate the pick and finish."
+	return "Ask the user to pick among 2-4 concrete options when a decision is genuinely theirs (approach, scope, naming, destructive vs safe; not obvious defaults or tool permissions). Include {report} with every section required by the decision-report skill (missing keys are refused with the list). Empty answer = dismissed (proceed on best judgment and note it)."
 }
 func (AskUser) Schema() json.RawMessage {
 	// report is an open object rather than named properties: which sections exist is read from the

@@ -262,6 +262,13 @@ type Config struct {
 	// /context all pass through — rather than baked into one registry entry at startup, which
 	// left a model reached later by /route still on its seeded number.
 	ContextTokens int
+	// MaxPromptSkills caps how many skills are listed in the opening system prompt.
+	// 0 uses the default cap (20); negative disables the cap. Omitted skills remain
+	// reachable via skill{query:...} and direct skill{name:...}.
+	MaxPromptSkills int
+	// EagerTools disables deferred loading of non-core built-in tools so every
+	// registered built-in schema is advertised from the first step.
+	EagerTools bool
 
 	// Agents carry per-agent model routing. Nothing spawns them — the roster is what /route edits.
 	Agents map[string]AgentSpec

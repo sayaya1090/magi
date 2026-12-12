@@ -309,29 +309,60 @@ func fail(s string) session.ToolResult {
 	return session.ToolResult{IsError: true, Content: b}
 }
 
-// Guide tells the agent what the user declared without claiming a process sandbox exists.
+// Guide renders a compact summary of the user-declared companion contract for
+// the opening system prompt without claiming a process sandbox exists.
 func Guide(c companion.Contract) string {
 	if c.Purpose == "" && len(c.Instructions) == 0 && len(c.Tasks) == 0 && len(c.Access) == 0 && len(c.Responsibilities) == 0 {
 		return ""
 	}
-	var b strings.Builder
-	b.WriteString("\n\n# User-declared companion purpose\n" + c.Purpose + "\n")
-	for _, s := range c.Responsibilities {
-		b.WriteString("Responsibility: " + s + "\n")
+	compact := func(s string, max int) string {
+		s = strings.Join(strings.Fields(s), " ")
+		r := []rune(s)
+		if max > 0 && len(r) > max {
+			return string(r[:max-1]) + "…"
+		}
+		return s
 	}
-	for _, task := range c.Tasks {
-		b.WriteString("Offered task " + task.ID + ": " + task.Description + "\n")
-		for _, s := range task.Constraints {
-			b.WriteString("  Constraint: " + s + "\n")
+	var b strings.Builder
+	b.WriteString("\n\n# Companion purpose\n")
+	if p := compact(c.Purpose, 240); p != "" {
+		b.WriteString(p + "\n")
+	}
+	if len(c.Responsibilities) > 0 {
+		parts := make([]string, 0, len(c.Responsibilities))
+		for _, s := range c.Responsibilities {
+			if t := compact(s, 160); t != "" {
+				parts = append(parts, t)
+			}
+		}
+		if len(parts) > 0 {
+			b.WriteString("Scope: " + strings.Join(parts, "; ") + "\n")
 		}
 	}
+	for _, task := range c.Tasks {
+		line := "Task " + task.ID + ": " + compact(task.Description, 140)
+		if len(task.Constraints) > 0 {
+			cs := make([]string, 0, len(task.Constraints))
+			for _, s := range task.Constraints {
+				if t := compact(s, 100); t != "" {
+					cs = append(cs, t)
+				}
+			}
+			if len(cs) > 0 {
+				line += " [" + strings.Join(cs, "; ") + "]"
+			}
+		}
+		b.WriteString("- " + line + "\n")
+	}
 	for _, a := range c.Access {
-		b.WriteString("User-declared access: " + a.Mode + " " + a.Resource + " " + a.Description + "\n")
+		b.WriteString("- Access (" + a.Mode + " " + a.Resource + "): " + compact(a.Description, 120) + "\n")
 	}
 	for _, s := range c.Instructions {
-		b.WriteString("- " + s + "\n")
+		if t := compact(s, 160); t != "" {
+			b.WriteString("- " + t + "\n")
+		}
 	}
-	b.WriteString("These operating instructions apply to your work. Published operations grant peers only their declared access; they do not expand your own tool permissions.\n")
+	b.WriteString("Follow these rules; published operations never expand your tool permissions.\n")
 	return b.String()
 }
 

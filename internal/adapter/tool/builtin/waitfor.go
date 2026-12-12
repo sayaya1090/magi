@@ -33,10 +33,10 @@ type waitForArgs struct {
 
 func (WaitFor) Name() string { return "wait_for" }
 func (WaitFor) Description() string {
-	return "Wait up to timeout and report the observed state. Give `job` to wait for a background job (bash background=true) to exit — exact, and it ends the moment the job does. Give `condition` for an external readiness signal magi did not start (a port opening, a file appearing): a shell command re-run each interval; the first exit 0 ends the wait. A job still running at the deadline is a normal status, not a failure: timeout never kills it, so wait again rather than restarting it. Prefer this to a bash sleep/poll loop. For something a background job produces, wait on the job: a condition cannot tell that the job died."
+	return "Wait up to timeout for a background job ({job}) to exit, or an external readiness check ({condition}, exit 0 stops wait). Prefer over sleep/poll loops; wait on {job} for background-job output. Timeout never kills the job — wait again instead of restarting."
 }
 func (WaitFor) Schema() json.RawMessage {
-	return json.RawMessage(`{"type":"object","properties":{"condition":{"type":"string","description":"shell command re-run each interval; exit 0 ends the wait. Omit when using job."},"job":{"type":"string","description":"background job id (e.g. bg_1) to wait for; the wait ends when it exits, with its status. Omit when using condition."},"timeout":{"type":"integer","description":"max seconds for THIS WAIT only (default 300, max 1800); does not stop a job. A still-running result means wait again, not rebuild/restart."},"interval":{"type":"integer","description":"seconds between checks (default 5, max 60)"}}}`)
+	return json.RawMessage(`{"type":"object","properties":{"job":{"type":"string","description":"background job id (e.g. bg_1)"},"condition":{"type":"string","description":"shell check polled each interval (exit 0 ends wait)"},"timeout":{"type":"integer","description":"wait seconds (default 300, max 1800; never kills job)"},"interval":{"type":"integer","description":"poll seconds (default 5, max 60)"}}}`)
 }
 
 const (

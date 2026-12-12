@@ -31,21 +31,11 @@ type Rate struct{}
 func (Rate) Name() string { return "rate_handoff" }
 
 func (Rate) Description() string {
-	return "Say what a companion's answer was worth, after you have used it (or found you could " +
-		"not). One call per companion you heard back from.\n\n" +
-		"This is a record for whoever chooses next — including you, later. It changes nothing " +
-		"about who work goes to now, and nobody is ranked by it. Judge the ANSWER, not whether " +
-		"it arrived: an answer that came back quickly and was not what you asked for is a " +
-		"\"missed\", and a slow one you used is a \"good\"."
+	return "Rate a companion's reply once per handoff. Judge the ANSWER, not speed: fast but unhelpful is \"missed\"; slow but used is \"good\"."
 }
 
 func (Rate) Schema() json.RawMessage {
-	return json.RawMessage(`{"type":"object","properties":{
-		"who":{"type":"string","description":"the companion whose answer you are judging, as they were named when it arrived"},
-		"verdict":{"type":"string","enum":["good","missed"],"description":"good — you used it; missed — it came back but was not what you needed"},
-		"why":{"type":"string","description":"one sentence, for whoever reads this later: what made it useful, or what was missing"},
-		"asked":{"type":"string","description":"optional: what you had asked them, so the record says what the verdict was about"}
-	},"required":["who","verdict","why"],"additionalProperties":false}`)
+	return json.RawMessage(`{"type":"object","properties":{"who":{"type":"string"},"verdict":{"type":"string","enum":["good","missed"]},"why":{"type":"string","description":"1 sentence"},"asked":{"type":"string","description":"optional summary of request"}},"required":["who","verdict","why"],"additionalProperties":false}`)
 }
 
 func (r Rate) Execute(_ context.Context, args json.RawMessage, env port.ToolEnv) (session.ToolResult, error) {

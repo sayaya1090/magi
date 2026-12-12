@@ -79,6 +79,7 @@ func Default() *Registry {
 	r.Register(WebSearch{})
 	r.Register(Remember{})
 	r.Register(Skill{})
+	r.Register(LoadTool{})
 	r.Register(Mermaid{})
 	r.Register(RecallContext{})
 	r.Register(RecallMemory{})

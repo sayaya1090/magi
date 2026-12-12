@@ -879,14 +879,26 @@ implement↔verify up to `WorkflowMaxLoops`. Emits `workflow.phase` events.
 
 Built-ins (`builtin.Default()`): `read`, `write`, `edit`, `multiedit`, `grep`, `glob`, `list`,
 `bash`, `bash_output`, `bash_kill`, `bash_input`, `wait_for`, `port_owner`, `todowrite`, `label`,
-`council`, `webfetch`, `websearch`, `remember`, `skill`, `recall_context`, `recall_memory`,
-`search_sessions`, `schedule` — twenty-four, of which `port_owner` is offered only where ports can
+`council`, `webfetch`, `websearch`, `remember`, `skill`, `load_tool`, `recall_context`, `recall_memory`,
+`search_sessions`, `schedule` — twenty-five, of which `port_owner` is offered only where ports can
 be read (`/proc` on Linux, `lsof` on macOS): a tool that would refuse every call is not registered,
 for the same reason the two below are withdrawn when nobody can answer.
 Added by `builtin.RegisterOrchestration(r, headless)` for interactive runs only: `ask_user`,
 `route_interjection`. It sits beside `Default` instead of at each call site because a hand-kept
 second copy cannot fail a build when it falls behind — and one had, by two tools, before the
 function existed.
+
+To keep the opening prompt light, `internal/app` also trims what is advertised on step 1 without
+removing capabilities: (1) environment-gated built-ins (`ask_user`, `route_interjection`,
+`coding_task`, `recall_memory`, `council`) are omitted when their backing feature is inactive;
+(2) non-core built-ins (`bash_output`, `bash_kill`, `bash_input`, `wait_for`, `port_owner`, `label`,
+`remember`, `recall_context`, `search_sessions`, `schedule`, `webfetch`, `websearch`) are deferred
+behind `load_tool` (office roles keep `webfetch` eager; `Config.EagerTools` disables deferral) and
+auto-activate when their context triggers (e.g., background `bash`, compaction, memory arrivals),
+while direct calls remain permitted; (3) the opening `# Available skills` list is capped at top-k
+(default 20 via `Config.MaxPromptSkills`, prioritizing query matches and authored skills over
+auto-generated engram skills) with omitted skills reachable through `skill{query}` and direct
+`skill{name}`; and (4) `companionpolicy.Guide` renders a compact summary of the companion contract.
 
 A tool earns its place only when it gives magi something bash cannot, or gives the model something
 bash cannot. Counted across every recorded bench run, the tools that failed both came out:
