@@ -19,13 +19,10 @@ type recallArgs struct {
 
 func (RecallContext) Name() string { return "recall_context" }
 func (RecallContext) Description() string {
-	return "Retrieve the full original detail of an earlier topic that was compacted out of context. " +
-		"After a compaction notice lists recoverable topics, pass {topic} — a topic name or keywords " +
-		"(a file path works well, e.g. recall_context with topic \"internal/app/loop.go\"). " +
-		"Returns the original messages verbatim; if nothing matches, returns the list of available topics."
+	return "Restore verbatim messages of a compacted topic in this session by {topic} (topic name, file path, or keywords; miss lists available topics)."
 }
 func (RecallContext) Schema() json.RawMessage {
-	return json.RawMessage(`{"type":"object","properties":{"topic":{"type":"string","description":"topic name or keywords to recall"}},"required":["topic"]}`)
+	return json.RawMessage(`{"type":"object","properties":{"topic":{"type":"string"}},"required":["topic"]}`)
 }
 
 func (RecallContext) Execute(ctx context.Context, raw json.RawMessage, env port.ToolEnv) (session.ToolResult, error) {

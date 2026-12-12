@@ -764,6 +764,12 @@ func (a *App) executeTool(ctx context.Context, s session.Session, agent AgentSpe
 			}
 			return body, ok
 		},
+		SearchSkills: func(query string) []port.Skill {
+			return a.searchSkills(s.Workdir, query, 20)
+		},
+		LoadTools: func(names []string, query string) (string, error) {
+			return a.loadDeferredTools(sid, agent, names, query)
+		},
 		Recall: func(query string) (string, error) {
 			// Budget/dedupe is applied inside recallContext, keyed on the RESOLVED topic
 			// (so two phrasings of one topic don't both spend it, and a miss is free).
@@ -820,6 +826,9 @@ func (a *App) executeTool(ctx context.Context, s session.Session, agent AgentSpe
 		return
 	}
 	res.CallID = tc.CallID
+	if tc.Name == "bash" && !res.IsError && res.Background {
+		a.activateTools(sid, []string{"bash_output", "bash_input", "bash_kill", "wait_for"})
+	}
 	var producedInventory string
 	if tc.Parent == "" && depth == 0 && !agent.Trial && guard != nil {
 		if planner, ok := a.cfg.Observer.(inventoryRoutinePlanner); ok {

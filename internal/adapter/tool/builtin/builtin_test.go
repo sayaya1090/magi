@@ -283,6 +283,7 @@ func TestDefaultRegistry(t *testing.T) {
 		"recall_context", "recall_memory", "search_sessions", "schedule", "council",
 		"coding_task", // prepares isolated workspaces without promoting source changes
 		"diagram",     // prepares diagrams for graphical clients; local TUI replaces it after capability probing
+		"load_tool",   // activates deferred built-in tools on demand to shrink initial prompts
 	}
 	if portOwnerSupported {
 		want = append(want, "port_owner")

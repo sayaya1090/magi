@@ -5,7 +5,9 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/sayaya1090/magi/internal/port"
 )
@@ -87,7 +89,7 @@ func (a *App) loadSkills(workdir string) []port.Skill {
 				}
 			}
 			seen[name] = true
-			skills = append(skills, port.Skill{Name: name, Description: desc, Body: text})
+			skills = append(skills, port.Skill{Name: name, Description: desc, Body: text, Priority: skillPriority(text), Observations: frontmatterObserved(text)})
 		}
 	}
 	// skill-creator layout: .claude/skills/<slug>/SKILL.md, description in frontmatter.
@@ -117,9 +119,11 @@ func (a *App) loadSkills(workdir string) []port.Skill {
 				text += "\n\n" + manifest
 			}
 			skills = append(skills, port.Skill{
-				Name:        e.Name(),
-				Description: frontmatterDescription(text),
-				Body:        text,
+				Name:         e.Name(),
+				Description:  frontmatterDescription(text),
+				Body:         text,
+				Priority:     skillPriority(text),
+				Observations: frontmatterObserved(text),
 			})
 		}
 	}
@@ -181,7 +185,7 @@ func discoveredExperienceSkill(name, text string) (port.Skill, bool) {
 	if description == "" || isAutomaticRoutine(text) {
 		return port.Skill{}, false
 	}
-	return port.Skill{Name: name, Description: "[workspace experience" + observed + "] " + description, Body: text}, true
+	return port.Skill{Name: name, Description: "[workspace experience" + observed + "] " + description, Body: text, Priority: 1, Observations: frontmatterObserved(text)}, true
 }
 
 // dirSignature fingerprints the skill source dirs by mtime + entry count, so the
@@ -342,9 +346,172 @@ func (a *App) availableSkills(workdir string) []port.Skill {
 	}
 	for name, b := range builtinsFor(a.ClientKind(), builtinSkills) {
 		if !seen[name] {
-			out = append(out, port.Skill{Name: name, Description: b.description, Body: b.body})
+			out = append(out, port.Skill{Name: name, Description: b.description, Body: b.body, Priority: 2})
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+const defaultMaxPromptSkills = 20
+
+func (a *App) maxPromptSkills() int {
+	if a.cfg.MaxPromptSkills < 0 {
+		return 0 // explicitly unlimited
+	}
+	if a.cfg.MaxPromptSkills > 0 {
+		return a.cfg.MaxPromptSkills
+	}
+	return defaultMaxPromptSkills
+}
+
+// skillPriority distinguishes explicitly authored skills (2) from auto-extracted
+// engram skills (1) so curated skills stay visible when the prompt list is capped.
+func skillPriority(text string) int {
+	if strings.Contains(text, "<!-- engram:") {
+		return 1
+	}
+	return 2
+}
+
+func frontmatterObserved(text string) int {
+	rest, ok := strings.CutPrefix(strings.TrimSpace(text), "---\n")
+	if !ok {
+		return 0
+	}
+	header, _, closed := strings.Cut(rest, "\n---")
+	if !closed {
+		return 0
+	}
+	for _, line := range strings.Split(header, "\n") {
+		key, value, _ := strings.Cut(line, ":")
+		if strings.ToLower(strings.TrimSpace(key)) == "observed" {
+			if n, err := strconv.Atoi(strings.TrimSpace(value)); err == nil && n > 0 {
+				return n
+			}
+		}
+	}
+	return 0
+}
+
+func skillTokens(s string) []string {
+	seen := map[string]bool{}
+	var out []string
+	fields := strings.FieldsFunc(strings.ToLower(s), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	})
+	for _, f := range fields {
+		if len([]rune(f)) < 2 || seen[f] {
+			continue
+		}
+		seen[f] = true
+		out = append(out, f)
+	}
+	return out
+}
+
+func skillMatchScore(s port.Skill, tokens []string, includeBody bool) int {
+	if len(tokens) == 0 {
+		return 0
+	}
+	nameL := strings.ToLower(s.Name)
+	descL := strings.ToLower(s.Description)
+	bodyL := ""
+	if includeBody {
+		bodyL = strings.ToLower(s.Body)
+	}
+	score := 0
+	for _, tok := range tokens {
+		if strings.Contains(nameL, tok) {
+			score += 6
+		}
+		if strings.Contains(descL, tok) {
+			score += 2
+		}
+		if includeBody && strings.Contains(bodyL, tok) {
+			score += 1
+		}
+	}
+	return score
+}
+
+// selectPromptSkills chooses up to limit skills for the opening system prompt,
+// prioritizing lexical relevance to query, then authored/built-in priority, then
+// usage observations, then deterministic name order. The returned slice is sorted
+// by Name for cache-stable prompt rendering.
+func selectPromptSkills(all []port.Skill, query string, limit int) (shown []port.Skill, omitted int) {
+	if limit <= 0 || len(all) <= limit {
+		return all, 0
+	}
+	tokens := skillTokens(query)
+	type scored struct {
+		skill port.Skill
+		rel   int
+	}
+	ranked := make([]scored, len(all))
+	for i, s := range all {
+		ranked[i] = scored{skill: s, rel: skillMatchScore(s, tokens, false)}
+	}
+	sort.SliceStable(ranked, func(i, j int) bool {
+		if ranked[i].rel != ranked[j].rel {
+			return ranked[i].rel > ranked[j].rel
+		}
+		if ranked[i].skill.Priority != ranked[j].skill.Priority {
+			return ranked[i].skill.Priority > ranked[j].skill.Priority
+		}
+		if ranked[i].skill.Observations != ranked[j].skill.Observations {
+			return ranked[i].skill.Observations > ranked[j].skill.Observations
+		}
+		return ranked[i].skill.Name < ranked[j].skill.Name
+	})
+	shown = make([]port.Skill, limit)
+	for i := 0; i < limit; i++ {
+		shown[i] = ranked[i].skill
+	}
+	sort.Slice(shown, func(i, j int) bool { return shown[i].Name < shown[j].Name })
+	return shown, len(all) - limit
+}
+
+// searchSkills searches all available skills for workdir (including skills omitted
+// from the capped system prompt). Query "*" or "all" returns the full catalog up to limit.
+func (a *App) searchSkills(workdir, query string, limit int) []port.Skill {
+	all := a.availableSkills(workdir)
+	q := strings.TrimSpace(query)
+	if q == "*" || strings.EqualFold(q, "all") {
+		if limit > 0 && len(all) > limit {
+			return all[:limit]
+		}
+		return all
+	}
+	tokens := skillTokens(q)
+	if len(tokens) == 0 {
+		return nil
+	}
+	type scored struct {
+		skill port.Skill
+		score int
+	}
+	var hits []scored
+	for _, s := range all {
+		if sc := skillMatchScore(s, tokens, true); sc > 0 {
+			hits = append(hits, scored{skill: s, score: sc})
+		}
+	}
+	sort.SliceStable(hits, func(i, j int) bool {
+		if hits[i].score != hits[j].score {
+			return hits[i].score > hits[j].score
+		}
+		if hits[i].skill.Priority != hits[j].skill.Priority {
+			return hits[i].skill.Priority > hits[j].skill.Priority
+		}
+		return hits[i].skill.Name < hits[j].skill.Name
+	})
+	if limit > 0 && len(hits) > limit {
+		hits = hits[:limit]
+	}
+	out := make([]port.Skill, len(hits))
+	for i, h := range hits {
+		out[i] = h.skill
+	}
 	return out
 }

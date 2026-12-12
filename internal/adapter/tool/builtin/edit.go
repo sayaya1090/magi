@@ -33,10 +33,10 @@ type editArgs struct {
 
 func (Edit) Name() string { return "edit" }
 func (Edit) Description() string {
-	return "Replace text in a file. Default: give `old` (a unique snippet) and `new`; matching tolerates line-ending and trailing-whitespace drift but leading indentation must match. When `old` is ambiguous (appears more than once), anchor instead: give `at` a line number \"N\" from a read (optionally `to` a second number for a range) and `new` to replace those whole lines. Use `at` alone, not with `old`." + fileToolScope
+	return "Replace text in a file: pass unique {old} and {new} (leading indentation must match), or anchor whole lines with {at} (optional {to}) and {new} without {old}." + fileToolScope
 }
 func (Edit) Schema() json.RawMessage {
-	return json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"},"at":{"type":"string","description":"line number N from a read to anchor the edit; replaces line N (through ` + "`to`" + ` if given)"},"to":{"type":"string","description":"end line number N for a range replace with ` + "`at`" + `"},"replaceAll":{"type":"boolean"}},"required":["path"]}`)
+	return json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"},"at":{"type":"string","description":"anchor start line N"},"to":{"type":"string","description":"anchor end line N"},"replaceAll":{"type":"boolean"}},"required":["path"]}`)
 }
 
 func (Edit) Execute(ctx context.Context, raw json.RawMessage, env port.ToolEnv) (session.ToolResult, error) {

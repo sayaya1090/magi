@@ -29,20 +29,11 @@ type searchSessionsArgs struct {
 func (SearchSessions) Name() string { return "search_sessions" }
 
 func (SearchSessions) Description() string {
-	return "Search this workspace's earlier sessions by keyword — conversations from other days, " +
-		"as they happened. Pass {query} with words that would have appeared: a file path, an error " +
-		"string, a library name. You get back matching sessions with a line of each matching turn " +
-		"and an id like s_abc123#42; pass that as {open} to read the whole turn verbatim. " +
-		"Use it when something was decided, tried, or ruled out before and you need what was " +
-		"actually said. (Different from recall_context, which restores this session's own " +
-		"compacted-out detail, and from recall_memory, which reads only what was deliberately saved.)"
+	return "Search earlier workspace sessions by {query} (returns s_id#seq hits) or pass {open} ('s_id#seq') to read a turn verbatim. Distinct from recall_context and recall_memory."
 }
 
 func (SearchSessions) Schema() json.RawMessage {
-	return json.RawMessage(`{"type":"object","properties":{` +
-		`"query":{"type":"string","description":"keywords that would have appeared in the earlier work"},` +
-		`"open":{"type":"string","description":"a turn id from a previous search (\"s_abc123#42\") to read that turn whole"}` +
-		`}}`)
+	return json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"},"open":{"type":"string","description":"turn id e.g. s_abc123#42"}}}`)
 }
 
 func (SearchSessions) Execute(ctx context.Context, raw json.RawMessage, env port.ToolEnv) (session.ToolResult, error) {

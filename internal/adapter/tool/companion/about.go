@@ -51,17 +51,11 @@ type About struct {
 func (About) Name() string { return "companion_can" }
 
 func (a About) Description() string {
-	return "Ask what another companion can actually do, before handing it work. The roster in " +
-		"hand_off names their capabilities; this says what each name means, in the words of " +
-		"whoever wrote it, and works the same whether they are on this machine or another one.\n\n" +
-		"Worth one call before a request you are unsure about. Not worth a call to confirm " +
-		"something the roster line already told you."
+	return "Inspect what another companion can do before you hand it work (details beyond hand_off's roster; local or remote). Skip if the roster line suffices."
 }
 
 func (About) Schema() json.RawMessage {
-	return json.RawMessage(`{"type":"object","properties":{
-		"who":{"type":"string","description":"which companion, by the name listed in hand_off's description"}
-	},"required":["who"],"additionalProperties":false}`)
+	return json.RawMessage(`{"type":"object","properties":{"who":{"type":"string","description":"companion name from hand_off roster"}},"required":["who"],"additionalProperties":false}`)
 }
 
 func (a About) Execute(ctx context.Context, args json.RawMessage, _ port.ToolEnv) (session.ToolResult, error) {

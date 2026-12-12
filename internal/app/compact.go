@@ -420,6 +420,7 @@ func (a *App) compactNowHeld(ctx context.Context, s session.Session, agent Agent
 		co.ContextCompacted(string(s.ID), summary)
 	}
 	a.resetMemoryDelivery(s.ID)
+	a.activateTools(s.ID, []string{"recall_context"})
 	tokensBefore, tokensAfter := compaction.TokensBefore, compaction.TokensAfter
 	// And say what it cost. The numbers are the ones the fact carries, so the line and the record
 	// cannot disagree — and "what did I just lose" is the question somebody has when they see the

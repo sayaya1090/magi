@@ -33,10 +33,10 @@ type webSearchArgs struct {
 
 func (WebSearch) Name() string { return "websearch" }
 func (WebSearch) Description() string {
-	return "Search the web and return the top results (title, url, snippet). Use to find documentation, library APIs, or fixes for errors. Use webfetch afterward to read a result in full. Uses Brave or Tavily when BRAVE_API_KEY / TAVILY_API_KEY is set, else keyless DuckDuckGo."
+	return "Web search returning title/url/snippet (use webfetch to read full pages; Brave/Tavily if configured, else DuckDuckGo)."
 }
 func (WebSearch) Schema() json.RawMessage {
-	return json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"},"count":{"type":"integer","description":"max results (default 5, max 10)"}},"required":["query"]}`)
+	return json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"},"count":{"type":"integer","description":"1-10 (default 5)"}},"required":["query"]}`)
 }
 
 func (w WebSearch) Execute(ctx context.Context, raw json.RawMessage, env port.ToolEnv) (session.ToolResult, error) {

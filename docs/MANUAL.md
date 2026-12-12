@@ -1330,7 +1330,8 @@ reporting work it never did.
 | `recall_memory` | pull saved team memories/skills — and **wiki pages** (a title match fetches the page, with its editor, tier and staleness) — from the shared experience store by keyword | — |
 | `remember` | contribute a lesson to shared memory, or — with `page` — write/update a canonical **wiki page in place** (team-wide by default; `summary` says what changed) | — |
 | `judge` | With dummy-plug loaded, answer a bounded question using the supplied choices or JSON schema. A single choice needs no model request. | plug-in tool |
-| `skill` | load a named skill's body to follow it | — |
+| `skill` | load a named skill's body (`name`) or search omitted/workspace skills (`query`) | — |
+| `load_tool` | search or activate deferred non-core built-in tools on demand (`names` / `query`) | — |
 | `search_sessions` | search **this workspace's earlier sessions** by keyword — chats from other days, with the matching turns restorable verbatim | — |
 
 The three recall tools are deliberately different questions: `recall_context` is detail compaction
@@ -1635,7 +1636,7 @@ down.
 ## 8. Skills
 
 `<config>/skills/*.md` or `<workdir>/.magi/skills/*.md` (first line = description, rest = body), plus the **skill-creator layout** `<workdir>/.claude/skills/<slug>/SKILL.md` (frontmatter `description` = trigger) — the standard skill-creator format that common agent tooling and the bundled engram plugin produce, readable without conversion.
-The list is exposed in the system prompt, and the model loads a body with the `skill` tool to follow it. The list is fixed when a session starts and again after each compaction, so the head of the request is not rewritten mid-session. A skill saved in between (by engram, the agent or a person) is announced once as a one-line note and can be loaded on the next turn without a restart; a skill removed in between stays named until the next fixing, and loading it then fails.
+The opening system prompt lists up to the top-k skills (default 20, prioritizing query matches and authored skills over auto-generated engram skills), and the model loads any skill by name with `skill{name}` or searches omitted ones with `skill{query}`. The list is fixed when a session starts and again after each compaction, so the head of the request is not rewritten mid-session. A skill saved in between (by engram, the agent or a person) is announced once as a one-line note and can be loaded on the next turn without a restart; a skill removed in between stays named until the next fixing, and loading it then fails.
 
 Learned workspace skills appear in the same catalog. It reads `.magi/skills/learned/` and the older `.magi/experience/skills/` location, with authored skills taking precedence on a name collision. Group-restricted experience skills remain available through recall for their assigned groups. Routines live under `.magi/routines/<name>/routine.md`. [Routine guide](DUMMY_PLUG.md#12-routines)
 

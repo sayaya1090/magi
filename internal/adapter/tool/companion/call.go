@@ -29,10 +29,10 @@ type Call struct {
 
 func (Call) Name() string { return "companion_call" }
 func (Call) Description() string {
-	return "Discover and directly invoke a companion's user-published operations without asking its model. Use companions or hand_off's roster to find who, list for operation summaries, describe for the full input/output contract, then call with its ID and arguments. This is separate from skills and hand_off. Only read_file operations are supported initially. An unavailable operation is refused; this never falls back to delegation."
+	return "Invoke a companion's user-published operations directly without its model (list → describe → call; read_file only; never falls back to hand_off)."
 }
 func (Call) Schema() json.RawMessage {
-	return json.RawMessage(`{"type":"object","properties":{"who":{"type":"string"},"action":{"type":"string","enum":["list","describe","call"]},"id":{"type":"string","description":"Operation ID, required for describe and call."},"arguments":{"type":"object","description":"Arguments matching the described input schema; required for call."}},"required":["who","action"],"additionalProperties":false}`)
+	return json.RawMessage(`{"type":"object","properties":{"who":{"type":"string"},"action":{"type":"string","enum":["list","describe","call"]},"id":{"type":"string","description":"for describe/call"},"arguments":{"type":"object","description":"for call"}},"required":["who","action"],"additionalProperties":false}`)
 }
 
 // No ReadOnly marker: future mutation support must not enter looking mode through a generic door.

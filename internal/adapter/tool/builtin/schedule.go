@@ -32,26 +32,11 @@ type scheduleArgs struct {
 func (Schedule) Name() string { return "schedule" }
 
 func (Schedule) Description() string {
-	return "See or change the work this workspace does on a timer, unattended. " +
-		"{action} is \"list\" (the default), \"set\", or \"remove\". " +
-		"To set one, pass {name} (short, no spaces or dots), {schedule} as a crontab line " +
-		"(\"0 9 * * 1-5\" is weekdays at nine) or a shorthand (@daily, @hourly, @weekly), and " +
-		"{prompt} — the words to ask when it runs, written so they make sense to someone with no " +
-		"memory of this conversation. {enabled} false switches a job off without deleting it. " +
-		"Setting a job leaves it running every time it comes round, for as long as the workspace " +
-		"exists, so use it for standing work (a nightly check, a Monday report) rather than for " +
-		"something to do once. It only runs while a daemon holds this workspace, and never catches " +
-		"up on times that went by while nothing was running."
+	return "List, set, or remove standing unattended timer jobs for this workspace (runs only while daemon holds workspace; no catch-up). Write self-contained prompts."
 }
 
 func (Schedule) Schema() json.RawMessage {
-	return json.RawMessage(`{"type":"object","properties":{` +
-		`"action":{"type":"string","enum":["list","set","remove"],"description":"what to do; defaults to list"},` +
-		`"name":{"type":"string","description":"short name for the job — no spaces, quotes, brackets or dots"},` +
-		`"schedule":{"type":"string","description":"crontab line (\"0 9 * * 1-5\") or shorthand (@daily); on an existing job, omit to keep its current time"},` +
-		`"prompt":{"type":"string","description":"what to ask when it runs; on an existing job, omit to keep its current words"},` +
-		`"enabled":{"type":"boolean","description":"false switches the job off without removing it; omit to leave it as it is"}` +
-		`}}`)
+	return json.RawMessage(`{"type":"object","properties":{"action":{"type":"string","enum":["list","set","remove"],"description":"default list"},"name":{"type":"string","description":"short job id (no spaces/dots)"},"schedule":{"type":"string","description":"cron expr or @hourly/@daily/@weekly"},"prompt":{"type":"string","description":"self-contained prompt to run"},"enabled":{"type":"boolean","description":"false disables without deleting"}}}`)
 }
 
 func (Schedule) Execute(ctx context.Context, raw json.RawMessage, env port.ToolEnv) (session.ToolResult, error) {

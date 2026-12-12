@@ -1,6 +1,8 @@
 package app
 
 import (
+	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/sayaya1090/magi/internal/core/event"
@@ -153,4 +155,128 @@ func measureMessages(sh *event.PromptShape, msgs []session.Message) {
 		}
 	}
 	sh.Talk, sh.Calls, sh.Results = sh.Talk/4, sh.Calls/4, sh.Results/4
+}
+
+// activateTools enables deferred built-in tools for sid and refreshes the frozen
+// tool catalog when at least one new tool is activated.
+func (a *App) activateTools(sid session.SessionID, names []string) []string {
+	if len(names) == 0 {
+		return nil
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	st := a.stateLocked(sid)
+	if st.loadedTools == nil {
+		st.loadedTools = map[string]bool{}
+	}
+	var added []string
+	for _, n := range names {
+		n = strings.TrimSpace(n)
+		if n == "" || st.loadedTools[n] {
+			continue
+		}
+		st.loadedTools[n] = true
+		added = append(added, n)
+	}
+	if len(added) > 0 {
+		st.toolsFrozen = nil
+	}
+	return added
+}
+
+// loadDeferredTools serves the load_tool built-in: activates named deferred tools
+// (returning their descriptions and schemas) or searches deferred tools by query.
+func (a *App) loadDeferredTools(sid session.SessionID, agent AgentSpec, names []string, query string) (string, error) {
+	a.mu.Lock()
+	st := a.stateLocked(sid)
+	loaded := make(map[string]bool, len(st.loadedTools))
+	for k, v := range st.loadedTools {
+		loaded[k] = v
+	}
+	a.mu.Unlock()
+	allowed := map[string]port.Tool{}
+	for _, t := range a.tools.List() {
+		name := t.Name()
+		if name == "load_tool" {
+			continue
+		}
+		if !ClientRoleAllows(a.cfg.ClientRole, name) || (!agent.allows(name) && !looksOnlyReads(agent, t)) {
+			continue
+		}
+		if !port.VisibleToSession(t, string(sid)) || a.toolExcludedByEnv(agent, name, loaded) {
+			continue
+		}
+		meta := port.ToolMetaOf(t)
+		if meta.Internal && len(agent.Tools) == 0 {
+			continue
+		}
+		if meta.Subagent && a.subagentDisabled(name, meta) {
+			continue
+		}
+		allowed[name] = t
+	}
+	if len(names) > 0 {
+		var valid []string
+		var missing []string
+		seen := map[string]bool{}
+		for _, raw := range names {
+			n := strings.TrimSpace(raw)
+			if n == "" || seen[n] {
+				continue
+			}
+			seen[n] = true
+			if _, ok := allowed[n]; ok {
+				valid = append(valid, n)
+			} else {
+				missing = append(missing, n)
+			}
+		}
+		if len(valid) == 0 {
+			return "", fmt.Errorf("unknown or unavailable tool(s): %s", strings.Join(missing, ", "))
+		}
+		a.activateTools(sid, valid)
+		var b strings.Builder
+		for _, n := range valid {
+			t := allowed[n]
+			fmt.Fprintf(&b, "Loaded %s: %s\nSchema: %s\n", n, t.Description(), string(t.Schema()))
+		}
+		if len(missing) > 0 {
+			fmt.Fprintf(&b, "Unavailable: %s\n", strings.Join(missing, ", "))
+		}
+		return strings.TrimRight(b.String(), "\n"), nil
+	}
+	if query == "" {
+		return "", fmt.Errorf("provide names to enable tools or query to search deferred tools")
+	}
+	var deferredNames []string
+	for name := range allowed {
+		if isDeferredBuiltinTool(a.cfg.ClientRole, name) {
+			deferredNames = append(deferredNames, name)
+		}
+	}
+	sort.Strings(deferredNames)
+	tokens := skillTokens(query)
+	listAll := query == "*" || strings.EqualFold(query, "all")
+	var b strings.Builder
+	for _, name := range deferredNames {
+		t := allowed[name]
+		if !listAll {
+			hay := strings.ToLower(name + " " + t.Description())
+			matched := false
+			for _, tok := range tokens {
+				if strings.Contains(hay, tok) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+		}
+		fmt.Fprintf(&b, "- %s: %s\n", name, oneLineHint(t.Description()))
+	}
+	if b.Len() == 0 {
+		return "no deferred tools matched: " + query, nil
+	}
+	return strings.TrimRight(b.String(), "\n"), nil
 }

@@ -124,28 +124,13 @@ func (h Hand) Description() string {
 			past = "\n" + r + "\n"
 		}
 	}
-	return "Hand a piece of THIS task to another companion and keep working. It returns at once; " +
-		"their answer arrives in this conversation when they finish, and you fold it into what you " +
-		"have. Do not wait for it and do not ask twice.\n\n" +
-		"Who there is:\n" + who + "\n" + past + "\n" +
-		"They do not see your conversation, your files or your reasoning — only the words you " +
-		"write here and their own workspace — so write a complete instruction that stands on its " +
-		"own. Refused if the name matches nobody or several, if they are mid-turn, or if this turn " +
-		"was itself handed to you by somebody else.\n\n" +
-		"When their answer arrives, QUOTE IT AS IT STANDS. You will not be able to see the " +
-		"workspace it came from, so you cannot tell which detail is load-bearing — a version, a " +
-		"path, a flag, an error string. Leave whole parts out if you must, and say you did; never " +
-		"reword what you keep. The answer arrives with a digest of itself so a quote can be checked."
+	return "Delegate a subtask to another companion asynchronously (returns immediately; do not wait or duplicate).\nRoster:\n" + who + "\n" + past +
+		"Write a self-contained request (they cannot see your chat/files). Refused on ambiguous/busy target or nested hand_off. " +
+		"When their reply arrives, QUOTE IT AS IT STANDS (never reword kept parts; state if omitting sections; verified by digest)."
 }
 
 func (Hand) Schema() json.RawMessage {
-	return json.RawMessage(`{"type":"object","properties":{
-		"to":{"type":"string","description":"which companion, by the name listed in this tool's description"},
-		"request":{"type":"string","description":"the whole instruction, standing on its own"},
-		"so_that":{"type":"string","description":"what this is for — the thing you will do with their answer. One clause. It is what lets them adapt when they hit something you did not foresee, which they cannot ask you about."},
-		"answer_as":{"type":"string","description":"the form the answer must come back in: write out the headings or fields you want filled, in the order you will read them. They fill it in. Not how to do the work — what the finished answer looks like. For example: \"- token name:\\n- hex value:\\n- contrast ratio, or why you could not measure it:\""},
-		"looking":{"type":"boolean","description":"true when this is a QUESTION about their workspace and nothing in it should change. They answer it with the tools that only read — the four file ones, and any tool their own add-ins declare read-only (so a question about a workbook or a deck can be answered), and — because such a turn cannot collide with anything — they can answer it while they are busy with something else. Set it whenever you are asking rather than asking for work: it is the difference between an answer now and an answer after their current turn."}
-	},"required":["to","request","so_that","answer_as"],"additionalProperties":false}`)
+	return json.RawMessage(`{"type":"object","properties":{"to":{"type":"string","description":"companion name"},"request":{"type":"string","description":"self-contained instruction"},"so_that":{"type":"string","description":"1-clause goal for using their answer"},"answer_as":{"type":"string","description":"exact output headings/fields to fill"},"looking":{"type":"boolean","description":"true for read-only questions (can run even while busy)"}},"required":["to","request","so_that","answer_as"],"additionalProperties":false}`)
 }
 
 // fillable reports whether a form has anywhere to put an answer.

@@ -60,6 +60,7 @@ type sessionState struct {
 	// nothing on any screen says why.
 	unattended      bool
 	terminalDiagram bool
+	loadedTools     map[string]bool
 	providerRoute   string // session-private runtime provider key
 	providerName    string
 	providerBase    string

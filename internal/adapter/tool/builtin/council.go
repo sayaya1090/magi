@@ -27,10 +27,10 @@ type councilArgs struct {
 
 func (Council) Name() string { return "council" }
 func (Council) Description() string {
-	return "Ask the council to review the work so far: three members (correctness, verification, completeness) read the same record — the commands magi observed and how they ended, the files changed this turn, and your latest message. Pass `question` to point them at something; without `complete` their reading is advice you may disagree with. Pass `complete: true` to DECLARE THE TASK FINISHED for work done with tools in the current turn (a conversational answer with no tool work ends without this tool; earlier turns' work needs no new review). The council then accepts — the turn ends and your work is handed back — or says what is not done, and you keep working. Declare only when you are ready to be held to it, never to ask a question. Write your final user-facing report first: `report_ready` defaults to true, and an accepted report stands with no further reply. Set report_ready false only when the final report still needs to be written."
+	return "Ask the 3-member council (correctness, verification, completeness) to review observed commands, changed files, and your reply. Without complete=true, returns non-binding advice (pass optional {question}). With complete=true, declares current-turn tool work finished (skip for tool-free chat; never use to ask a question). Write your final user report first (report_ready defaults true)."
 }
 func (Council) Schema() json.RawMessage {
-	return json.RawMessage(`{"type":"object","properties":{"question":{"type":"string"},"complete":{"type":"boolean"},"report_ready":{"type":"boolean","default":true,"description":"The latest assistant message is the final report for the user; on acceptance do not regenerate it."}}}`)
+	return json.RawMessage(`{"type":"object","properties":{"question":{"type":"string"},"complete":{"type":"boolean"},"report_ready":{"type":"boolean","default":true,"description":"false only if final user report is not written yet"}}}`)
 }
 
 func (Council) Execute(ctx context.Context, raw json.RawMessage, env port.ToolEnv) (session.ToolResult, error) {

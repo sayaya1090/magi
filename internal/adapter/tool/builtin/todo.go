@@ -129,7 +129,7 @@ func todoStatus(s string) string {
 
 func (TodoWrite) Name() string { return "todowrite" }
 func (TodoWrite) Description() string {
-	return "Record/replace your task plan as a checklist. Each todo has 'content' and 'status' (pending|in_progress|completed). Use it to plan and track multi-step work; update statuses as you go."
+	return "Replace the session task checklist ({todos:[{content,status}]}) for multi-step work."
 }
 func (TodoWrite) Schema() json.RawMessage {
 	return json.RawMessage(`{"type":"object","properties":{"todos":{"type":"array","items":{"type":"object","properties":{"content":{"type":"string"},"status":{"type":"string","enum":["pending","in_progress","completed"]}},"required":["content","status"]}}},"required":["todos"]}`)

@@ -25,14 +25,10 @@ type routeInterjectionArgs struct {
 
 func (RouteInterjection) Name() string { return "route_interjection" }
 func (RouteInterjection) Description() string {
-	return "Decide how to handle a NEW user request that arrived mid-task. Safe default: do NOTHING — it stays " +
-		"QUEUED and runs as its own turn after you finish. Call ONLY when confident: \"redirect\" (set the current " +
-		"task aside, switch now), \"append\" (fold into the current task, satisfy both before finishing), or " +
-		"\"queue\" (confirm deferral). With several pending, pass request_id (the [req: …] handle) to say which. " +
-		"When unsure, do not call this. Give a one-line reason."
+	return "Route a mid-task user request only when confident; default is doing nothing (stays queued). Give a 1-line {reason}; pass {request_id} ([req: ...]) if multiple are pending."
 }
 func (RouteInterjection) Schema() json.RawMessage {
-	return json.RawMessage(`{"type":"object","properties":{"action":{"type":"string","enum":["queue","redirect","append","answered"],"description":"queue (defer to its own turn), redirect (switch to it now), append (fold into current task), or answered (you already answered it in your reply — stop showing it as pending)"},"reason":{"type":"string","description":"one line: why this routing"},"request_id":{"type":"string","description":"which pending request to route: the [req: …] handle shown with the message; omit to route the oldest pending request"}},"required":["action","reason"]}`)
+	return json.RawMessage(`{"type":"object","properties":{"action":{"type":"string","enum":["queue","redirect","append","answered"],"description":"queue|redirect|append|answered"},"reason":{"type":"string","description":"1-line reason"},"request_id":{"type":"string","description":"[req: ...] handle; omit for oldest"}},"required":["action","reason"]}`)
 }
 
 func (RouteInterjection) Execute(ctx context.Context, raw json.RawMessage, env port.ToolEnv) (session.ToolResult, error) {
