@@ -11,6 +11,7 @@ import (
 	"github.com/sayaya1090/magi/internal/core/model"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sayaya1090/magi/internal/core/event"
 	"github.com/sayaya1090/magi/internal/core/session"
@@ -179,5 +180,36 @@ func TestMaybeCompactReservesSystemAndToolSpaceInMessageBudget(t *testing.T) {
 	// Messages alone are 700 tokens (<800), but +300 fixed tokens exceeds the budget.
 	if !a.maybeCompact(ctx, s, a.agentFor(s), event.Actor{}, evs, msgs, strings.Repeat("s", 1200)) {
 		t.Fatal("fixed prompt space was not reserved; an over-budget request was skipped")
+	}
+}
+
+func TestCompactMaxTokensAndKVCacheHotDeferral(t *testing.T) {
+	a := &App{cfg: Config{CompactRatio: 0.8, CompactMaxTokens: 200000}}
+	if got := a.compactBudget(1_000_000); got != 200000 {
+		t.Fatalf("1M soft budget = %d, want 200000", got)
+	}
+	if got := a.hardCompactBudget(1_000_000); got != 400000 {
+		t.Fatalf("1M hard budget = %d, want 400000", got)
+	}
+	if got := a.compactBudget(128_000); got != 102400 {
+		t.Fatalf("128k soft budget = %d, want 102400", got)
+	}
+	if got := a.hardCompactBudget(128_000); got != 102400 {
+		t.Fatalf("128k hard budget = %d, want 102400", got)
+	}
+	aDisabled := &App{cfg: Config{CompactRatio: 0.8, CompactMaxTokens: -1}}
+	if got := aDisabled.compactBudget(1_000_000); got != 800000 {
+		t.Fatalf("disabled cap budget = %d, want 800000", got)
+	}
+
+	now := time.Now()
+	if !kvCacheLikelyHot([]event.Event{{Type: event.TypePartAppended, TS: now.Add(-2 * time.Minute)}}, now) {
+		t.Fatal("expected hot cache for 2m-old assistant event")
+	}
+	if kvCacheLikelyHot([]event.Event{{Type: event.TypeTurnFinished, TS: now.Add(-6 * time.Minute)}}, now) {
+		t.Fatal("expected cold cache for 6m-old turn.finished event")
+	}
+	if kvCacheLikelyHot([]event.Event{{Type: event.TypePartAppended}}, now) {
+		t.Fatal("expected zero-timestamp synthetic event to be treated as cold")
 	}
 }

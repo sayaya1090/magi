@@ -21,6 +21,56 @@ import (
 // auto-compacting; older context is summarized.
 const keepRecentEvents = 6
 
+const kvCacheHotTTL = 5 * time.Minute
+
+// compactBudget returns the effective soft token budget before elision and cold-cache
+// auto-compaction fire: window * CompactRatio, capped by CompactMaxTokens when positive so
+// 1M-window models do not carry 500k-800k tokens of stale tool outputs in long-lived sessions.
+func (a *App) compactBudget(window int) int {
+	if window <= 0 {
+		return 0
+	}
+	budget := int(float64(window) * a.cfg.CompactRatio)
+	if a.cfg.CompactMaxTokens > 0 && budget > a.cfg.CompactMaxTokens {
+		budget = a.cfg.CompactMaxTokens
+	}
+	return budget
+}
+
+// hardCompactBudget returns the mid-turn ceiling used when the provider's KV prefix cache is
+// likely still hot (<5m since the last assistant output). Between compactBudget and
+// hardCompactBudget, tail-side tool-result elision runs immediately while head-rewriting full
+// folds wait until the cache cools between turns (or context exceeds hardCompactBudget).
+func (a *App) hardCompactBudget(window int) int {
+	if window <= 0 {
+		return 0
+	}
+	ratioBudget := int(float64(window) * a.cfg.CompactRatio)
+	if a.cfg.CompactMaxTokens > 0 {
+		hard := a.cfg.CompactMaxTokens * 2
+		if hard < ratioBudget {
+			return hard
+		}
+	}
+	return ratioBudget
+}
+
+// kvCacheLikelyHot reports whether the session had an assistant LLM output within kvCacheHotTTL.
+// Synthetic events with zero timestamps return false.
+func kvCacheLikelyHot(evs []event.Event, now time.Time) bool {
+	for i := len(evs) - 1; i >= 0; i-- {
+		e := evs[i]
+		if e.TS.IsZero() {
+			continue
+		}
+		if e.Type == event.TypePartAppended || e.Type == event.TypeTurnFinished {
+			age := now.Sub(e.TS)
+			return age >= 0 && age < kvCacheHotTTL
+		}
+	}
+	return false
+}
+
 // maybeCompact summarizes older context when the estimated token count exceeds
 // the model's window budget, returning true if a compaction event was appended.
 // (M6 context-aware compaction, building on F-COMPACT.)
@@ -34,7 +84,7 @@ func (a *App) maybeCompact(ctx context.Context, s session.Session, agent AgentSp
 	if window <= 0 {
 		return false // unknown/unlimited window → no ratio-based auto-compaction
 	}
-	budget := int(float64(window) * a.cfg.CompactRatio)
+	budget := a.compactBudget(window)
 	// The provider's real prompt_tokens lags within a turn (it reflects the last completed
 	// call), so as a turn accumulates large tool results the trigger would under-count and
 	// miss the growth. Use whichever is larger — the real count or the current estimate.
@@ -81,11 +131,21 @@ func (a *App) maybeCompact(ctx context.Context, s session.Session, agent AgentSp
 	// Leave room for later tool results. The lower target is best effort: reaching
 	// the original budget still suffices to avoid a summarizer call.
 	headroom := scaleKeep(min(budget/8, messageBudget/4), scale)
+	elided := false
 	if n, covered := a.elideResultsToTarget(ctx, s, actor, evs, over, over+headroom); n > 0 {
+		elided = true
 		if covered {
 			return true
 		}
 		evs, _ = a.store.Read(ctx, s.ID, 0)
+	}
+	// A full fold rewrites the head and invalidates the entire KV prefix cache. When only the
+	// soft CompactMaxTokens cap tripped (below hardCompactBudget) while the KV cache is still
+	// hot (<5m since the last assistant output), keep the hot prefix intact until the cache cools
+	// off between turns or context reaches the hard ceiling.
+	hardBudget := a.hardCompactBudget(window)
+	if hardBudget > budget && tokens <= hardBudget && kvCacheLikelyHot(evs, time.Now()) {
+		return elided
 	}
 	return a.compactNowHeld(ctx, s, agent, actor, evs)
 }
@@ -711,11 +771,11 @@ func flattenForSummary(msgs []session.Message) []session.Message {
 // keepTailTokens is how much recent conversation a fold keeps verbatim: CompactKeep of the
 // compaction budget. 0 when the window is unknown — then the event-count floor is all there is.
 func (a *App) keepTailTokens(s session.Session) int {
-	window := a.contextWindow(s.Model.Model)
-	if window <= 0 {
+	budget := a.compactBudget(a.contextWindow(s.Model.Model))
+	if budget <= 0 {
 		return 0
 	}
-	return scaleKeep(int(float64(window)*a.cfg.CompactRatio*a.cfg.CompactKeep), a.estimateScaleOf(s.ID))
+	return scaleKeep(int(float64(budget)*a.cfg.CompactKeep), a.estimateScaleOf(s.ID))
 }
 
 // scaleKeep turns a keep budget in REAL tokens into the estimate units tailBoundary counts in.
@@ -730,11 +790,11 @@ func scaleKeep(keep int, scale float64) int {
 // compaction budget, or a fixed 4k when the window is unknown (an unbounded brief on an unknown
 // window is the one case where the accumulation could eat the window it exists to save).
 func (a *App) briefCapTokens(s session.Session) int {
-	window := a.contextWindow(s.Model.Model)
-	if window <= 0 {
+	budget := a.compactBudget(a.contextWindow(s.Model.Model))
+	if budget <= 0 {
 		return 4000
 	}
-	return int(float64(window) * a.cfg.CompactRatio * briefShare)
+	return int(float64(budget) * briefShare)
 }
 
 const briefShare = 0.1
