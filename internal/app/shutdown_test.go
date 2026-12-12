@@ -23,7 +23,13 @@ type stuckLLM struct {
 }
 
 func (s *stuckLLM) StreamChat(ctx context.Context, r port.ChatRequest) (<-chan port.ProviderEvent, error) {
-	s.once.Do(func() { close(s.entered) })
+	if s.entered != nil {
+		s.once.Do(func() { close(s.entered) })
+	}
+	if s.release == nil {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 	<-s.release
 	ch := make(chan port.ProviderEvent)
 	close(ch)
@@ -72,7 +78,9 @@ type politeLLM struct {
 }
 
 func (p *politeLLM) StreamChat(ctx context.Context, r port.ChatRequest) (<-chan port.ProviderEvent, error) {
-	p.once.Do(func() { close(p.entered) })
+	if p.entered != nil {
+		p.once.Do(func() { close(p.entered) })
+	}
 	<-ctx.Done()
 	return nil, ctx.Err()
 }
@@ -108,4 +116,25 @@ func TestATurnCutByShutdownIsResumableNotAbandoned(t *testing.T) {
 	if _, ok := fresh.ResumableTurnOf(ctx, sid); !ok {
 		t.Fatal("the next start should read the shut-down turn as resumable")
 	}
+}
+
+func TestZeroValueStuckAndPoliteLLMsHonorCancelWithoutPanic(t *testing.T) {
+	t.Run("stuckLLM zero value", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		var llm stuckLLM
+		ch, err := llm.StreamChat(ctx, port.ChatRequest{})
+		if ch != nil || err != context.Canceled {
+			t.Fatalf("got (%v, %v), want (nil, context.Canceled)", ch, err)
+		}
+	})
+	t.Run("politeLLM zero value", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		var llm politeLLM
+		ch, err := llm.StreamChat(ctx, port.ChatRequest{})
+		if ch != nil || err != context.Canceled {
+			t.Fatalf("got (%v, %v), want (nil, context.Canceled)", ch, err)
+		}
+	})
 }
