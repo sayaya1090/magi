@@ -720,11 +720,11 @@ const councilCore = "Judge the agent's REPORT against the TASK and PLAN. Use the
 	"itself evidence the whole task is done — judge every other requirement on its merits, and if the contest " +
 	"cites no concrete tool output (it merely re-asserts completion), disregard it and keep the demand.\n" +
 	"- \"continue\": ONLY when you can name a SPECIFIC, REAL defect through your lens — a FAILING signal, a part of " +
-	"the task/plan the report itself shows is unmet, or a concrete error in the work. Put the next step in " +
+	"the task/plan the report itself shows is unmet, or a concrete error in the work. Name the unmet requirement, why the existing evidence falls short, and the smallest check that resolves it in " +
 	"`feedback`. A missing diff or signal is NOT a defect. If what is missing is something the agent cannot do " +
 	"or get at all — ONLY the person can supply it: an input the task presupposed that is not in the workspace " +
 	"after a thorough search, a credential, a decision that is theirs — also write it in `needs_person`, as the " +
-	"question to put to them. Never for anything the agent could still do or find itself: a place not yet " +
+	"question to put to them. If deciding which interpretation of the requested deliverable is acceptable requires the operator, ask that choice explicitly. Never for anything the agent could still do or find itself: a place not yet " +
 	"searched, a command not yet run, a file it could write is the agent's work, and `needs_person` stays empty.\n" +
 	"- \"abstain\": your lens genuinely cannot judge from what is given. Excluded from the tally.\n\n" +
 	"Never invent a defect, never demand evidence the task never required, and never continue out of mere " +

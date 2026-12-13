@@ -88,7 +88,7 @@ func (a *App) CouncilEnabled() bool { return a.cfg.Council != nil }
 // is over — or hands back what is not done, and the agent keeps working. Ending was a passive event
 // before this: the agent stopped calling tools and the turn simply stopped, with nothing asked and
 // nothing shown. Now it is an act, and the act is answered.
-func (a *App) councilAdvice(ctx context.Context, s session.Session, guardChanges []fileChange, epoch int, question string, complete bool, ready ...bool) (string, error) {
+func (a *App) councilAdviceWithQuestion(ctx context.Context, s session.Session, guardChanges []fileChange, epoch int, question string, complete bool, ask func(port.Question) (string, error), ready ...bool) (string, error) {
 	if a.councilFor(s.ID) == nil {
 		return "", fmt.Errorf("no council is configured for this run")
 	}
@@ -340,7 +340,6 @@ func (a *App) councilAdvice(ctx context.Context, s session.Session, guardChanges
 	// is a line that stops moving the moment somebody starts wondering whether it has.
 	tick := time.NewTicker(5 * time.Second)
 	stopTick := make(chan struct{})
-	defer func() { tick.Stop(); close(stopTick) }()
 	go func() {
 		for {
 			select {
@@ -401,6 +400,8 @@ func (a *App) councilAdvice(ctx context.Context, s session.Session, guardChanges
 		answered.Store(0)
 		delib, err = a.councilFor(s.ID).Deliberate(ctx, req)
 	}
+	tick.Stop()
+	close(stopTick)
 	if err != nil {
 		return "", fmt.Errorf("the council could not be reached: %w", err)
 	}
@@ -452,6 +453,19 @@ func (a *App) councilAdvice(ctx context.Context, s session.Session, guardChanges
 	a.stateLocked(sid).councilUnjudged = 0
 	a.mu.Unlock()
 	if need := a.onlyThePersonCan(delib); need != "" {
+		if ask != nil {
+			answer, err := ask(port.Question{Text: need, Index: 1, Total: 1})
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+			if err == nil && strings.TrimSpace(answer) != "" {
+				if landed, msg := a.noteCouncilRejection(sid, epoch, need); landed {
+					return msg + "\nOperator reply:\n" + answer, nil
+				}
+				return "The council asked the operator:\n" + need + "\nOperator reply:\n" + answer +
+					"\nApply this reply to the outstanding requirement. Reuse checks already supported by current evidence.", nil
+			}
+		}
 		reason := "the council found that what is left can only come from the person: " + need
 		a.signalTurnControl(sid, func(tc *turnControl) {
 			tc.finish = true
@@ -468,18 +482,55 @@ func (a *App) councilAdvice(ctx context.Context, s session.Session, guardChanges
 		return msg + notesTail(a.turnNotesBlock(sid)) + "\n\n" +
 			renderCouncilAdvice(delib, "What the members said, for the record:"), nil
 	}
+	work := remainingCouncilWork(delib)
+	if work == "" {
+		reason := "the council did not accept completion or identify an outstanding requirement"
+		a.signalTurnControl(sid, func(tc *turnControl) { tc.finish, tc.unverifiedReason = true, reason })
+		return "The council did not identify a check to perform. Report the existing evidence and the unverified outcome.", nil
+	}
+	if keep := strings.TrimSpace(delib.Keep); keep != "" {
+		work += "\n\nWhat the members suggest keeping:\n" + keep
+	}
 	// "Address what follows" alone reads as "make the objection go away by any means". Measured live
 	// (2026-09-27): asked only to count a file's rows, an agent that honestly could not find it was
 	// turned away twice and then overwrote the real file with invented rows so there was something
 	// to count. The cap's landing message already says an honest failure is a correct outcome; the
 	// rejection that comes before it has to say so too, or the agent meets that sentence only after
 	// the damage is done.
-	return "The council does NOT accept this as finished yet. Address what follows and declare " +
+	return "The council does NOT accept this as finished yet. Address only the outstanding requirements below. Reuse existing evidence unless the relevant work changed. Declare " +
 		"completion again when you believe it is done. If what they ask for cannot be done with what " +
 		"the workspace actually holds, say so plainly instead — an honest account of what could not " +
 		"be done is a correct outcome. Never invent data, or create or overwrite a file the task did " +
 		"not ask for, to satisfy an objection." + councilContestAffordance + notesTail(a.turnNotesBlock(sid)) + "\n\n" +
-		renderCouncilAdvice(delib, "What the members said:"), nil
+		work, nil
+}
+
+// The full verdicts stay in the event log. Only outstanding objections are work for the agent.
+func remainingCouncilWork(d council.Deliberation) string {
+	var lines []string
+	seen := make(map[string]bool)
+	add := func(s string) {
+		if s = strings.TrimSpace(s); s != "" && !seen[s] {
+			lines = append(lines, s)
+			seen[s] = true
+		}
+	}
+	if d.CloseDecision != council.Done {
+		add(d.Close)
+	}
+	for _, v := range d.Verdicts {
+		if v.Decision == council.Continue && !v.Silent {
+			if strings.TrimSpace(v.Feedback) != "" {
+				add(v.Feedback)
+			} else {
+				add(v.Rationale)
+			}
+		}
+	}
+	if len(lines) == 0 {
+		add(d.Feedback)
+	}
+	return strings.Join(lines, "\n")
 }
 
 // councilContestAffordance tells the agent how to answer a demand it can show is wrong.
@@ -576,13 +627,21 @@ func (a *App) onlyThePersonCan(d council.Deliberation) string {
 		}
 		voters++
 		if n := strings.TrimSpace(v.NeedsPerson); n != "" {
-			needs = append(needs, "- "+n)
+			needs = append(needs, n)
 		}
 	}
 	if voters == 0 || len(needs)*2 <= voters {
 		return ""
 	}
-	return strings.Join(needs, "\n")
+	var questions []string
+	seen := make(map[string]bool)
+	for _, q := range needs {
+		if !seen[q] {
+			questions = append(questions, q)
+			seen[q] = true
+		}
+	}
+	return strings.Join(questions, "\n")
 }
 
 // The rejection cap: how many times one turn's completion declarations may be turned away before
@@ -847,7 +906,7 @@ const (
 
 // councilToolAdvice applies the completion scope only to model tool calls. Explicit
 // advice and direct council APIs remain available even without executed tools.
-func (a *App) councilToolAdvice(ctx context.Context, s session.Session, changes []fileChange, epoch int, question string, complete, reportReady bool) (string, error) {
+func (a *App) councilToolAdvice(ctx context.Context, s session.Session, changes []fileChange, epoch int, question string, complete, reportReady bool, ask func(port.Question) (string, error)) (string, error) {
 	// Results still being produced are not judged: the turn ends waiting on them (council_background.go).
 	if complete && a.councilFor(s.ID) != nil {
 		if ids := a.runningBackground(s.ID); len(ids) > 0 {
@@ -857,7 +916,7 @@ func (a *App) councilToolAdvice(ctx context.Context, s session.Session, changes 
 		}
 	}
 	if !complete || strings.TrimSpace(question) != "" || len(changes) > 0 || epoch > 0 || a.councilFor(s.ID) == nil {
-		return a.councilAdvice(ctx, s, changes, epoch, question, complete, reportReady)
+		return a.councilAdviceWithQuestion(ctx, s, changes, epoch, question, complete, ask, reportReady)
 	}
 	events, err := a.store.Read(ctx, s.ID, 0)
 	if err != nil {
@@ -878,7 +937,7 @@ func (a *App) councilToolAdvice(ctx context.Context, s session.Session, changes 
 	// Count pending calls as work too: a parallel call must not bypass review merely
 	// because its result has not arrived. Never classify shell commands by their text.
 	if !seenUser || work {
-		return a.councilAdvice(ctx, s, changes, epoch, question, complete, reportReady)
+		return a.councilAdviceWithQuestion(ctx, s, changes, epoch, question, complete, ask, reportReady)
 	}
 	a.signalTurnControl(s.ID, func(tc *turnControl) { tc.finish, tc.unverifiedReason, tc.reportReady = true, "", reportReady })
 	if reportReady {

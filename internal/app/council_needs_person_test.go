@@ -142,3 +142,77 @@ func TestOneMemberSayingItNeedsThePersonIsNotEnough(t *testing.T) {
 		t.Errorf("one member's needs_person ended the turn; council calls = %d", calls)
 	}
 }
+
+func TestCouncilOperatorReplyReturnsToDeclaringTurn(t *testing.T) {
+	first := needsPersonRound(2)
+	fc := &fakeCouncil{delibs: []council.Deliberation{first, {Decision: council.Done}}}
+	llm := workingLLM(toolStep("council", `{"complete":true}`), toolStep("council", `{"complete":true}`), textStep("done"))
+	a, wd := appAnswerable(t, llm, Config{Council: fc, Permission: "allow", Interactive: true}, true)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	sid, err := a.CreateSession(ctx, command.CreateSession{Workdir: wd})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch, stop, err := a.Subscribe(ctx, sid, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	if err := a.Submit(ctx, command.SubmitPrompt{SessionID: sid, Parts: []session.Part{{Kind: session.PartText, Text: "check the inputs"}}, Actor: event.Actor{Kind: event.ActorUser, ID: "test"}}); err != nil {
+		t.Fatal(err)
+	}
+	const reply = "The archived copy is authoritative."
+	var questions int
+	var sawReply bool
+	for e := range ch {
+		switch e.Type {
+		case event.TypeQuestionRequested:
+			var q event.QuestionRequestedData
+			if err := json.Unmarshal(e.Data, &q); err != nil {
+				t.Fatal(err)
+			}
+			if q.Question != first.Verdicts[0].NeedsPerson {
+				t.Fatalf("question = %q", q.Question)
+			}
+			questions++
+			if err := a.RespondQuestion(ctx, command.RespondQuestion{SessionID: sid, CallID: q.CallID, Answer: reply}); err != nil {
+				t.Fatal(err)
+			}
+		case event.TypePartAppended:
+			var part event.PartAppendedData
+			if json.Unmarshal(e.Data, &part) == nil && part.Part.ToolResult != nil && strings.Contains(string(part.Part.ToolResult.Content), reply) {
+				sawReply = true
+			}
+		case event.TypeTurnFinished:
+			if questions != 1 || !sawReply {
+				t.Fatalf("questions=%d, reply in tool result=%v", questions, sawReply)
+			}
+			return
+		}
+	}
+	t.Fatal("turn did not finish")
+}
+
+func TestRemainingCouncilWorkIncludesOnlyOpenObjections(t *testing.T) {
+	d := council.Deliberation{Close: "Check rollback", Verdicts: []council.Verdict{
+		{Decision: council.Done, Feedback: "Setup verified"},
+		{Decision: council.Continue, Feedback: "Check rollback"},
+		{Decision: council.Continue, Rationale: "Missing dry-run receipt"},
+	}}
+	if got := remainingCouncilWork(d); got != "Check rollback\nMissing dry-run receipt" {
+		t.Fatal(got)
+	}
+}
+
+func (a *App) councilAdvice(ctx context.Context, s session.Session, guardChanges []fileChange, epoch int, question string, complete bool, ready ...bool) (string, error) {
+	return a.councilAdviceWithQuestion(ctx, s, guardChanges, epoch, question, complete, nil, ready...)
+}
+
+func TestRejectionWithoutAnObjectionStopsUnverified(t *testing.T) {
+	d := council.Deliberation{Decision: council.Continue, Verdicts: []council.Verdict{{Decision: council.Continue}}}
+	calls, finish, _ := runOnce(t, d, true)
+	if calls != 1 || !finish.Unverified {
+		t.Fatalf("council calls=%d, finish=%+v", calls, finish)
+	}
+}

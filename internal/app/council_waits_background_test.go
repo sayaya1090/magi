@@ -34,7 +34,7 @@ func TestTheCouncilWaitsForRunningBackgroundWork(t *testing.T) {
 	a.backgroundMu.Unlock()
 	s := a.sessionInfo(ctx, sid)
 
-	out, err := a.councilToolAdvice(ctx, s, nil, 0, "", true, true)
+	out, err := a.councilToolAdvice(ctx, s, nil, 0, "", true, true, nil)
 	if err != nil || spy.called {
 		t.Fatalf("the council convened over work still running: called=%v err=%v", spy.called, err)
 	}
@@ -60,7 +60,7 @@ func TestTheCouncilWaitsForRunningBackgroundWork(t *testing.T) {
 	a.backgroundMu.Lock()
 	delete(a.backgroundOwned, string(sid)+"/c_bg")
 	a.backgroundMu.Unlock()
-	if _, err := a.councilToolAdvice(ctx, s, nil, 0, "", true, true); err != nil || !spy.called {
+	if _, err := a.councilToolAdvice(ctx, s, nil, 0, "", true, true, nil); err != nil || !spy.called {
 		t.Fatalf("with nothing running the council must convene: called=%v err=%v", spy.called, err)
 	}
 }

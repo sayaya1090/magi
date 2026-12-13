@@ -100,7 +100,7 @@ func TestConversationalCompletionDoesNotConveneAfterPreviousTask(t *testing.T) {
 	prompt("did you change the code?", event.ActorUser)
 	prompt("a skill became available", event.ActorSystem)
 	s := a.sessionInfo(ctx, sid)
-	out, err := a.councilToolAdvice(ctx, s, nil, 0, "", true, true)
+	out, err := a.councilToolAdvice(ctx, s, nil, 0, "", true, true, nil)
 	if err != nil || spy.called || !strings.Contains(out, "not convened") {
 		t.Fatalf("pure completion: called=%v err=%v out=%s", spy.called, err, out)
 	}
@@ -114,7 +114,7 @@ func TestConversationalCompletionDoesNotConveneAfterPreviousTask(t *testing.T) {
 		}
 	}
 	// An explicit consultation remains available even on a conversation-only turn.
-	_, err = a.councilToolAdvice(ctx, s, nil, 0, "review this answer", false, true)
+	_, err = a.councilToolAdvice(ctx, s, nil, 0, "review this answer", false, true, nil)
 	if err != nil || !spy.called {
 		t.Fatalf("explicit advice skipped: %v", err)
 	}
@@ -122,14 +122,14 @@ func TestConversationalCompletionDoesNotConveneAfterPreviousTask(t *testing.T) {
 	// Pending calls also count; a parallel mutation must not be waved through.
 	a.appendPart(ctx, sid, event.Actor{Kind: event.ActorAgent, ID: "coder"}, "current", session.RoleAssistant, session.Part{Kind: session.PartToolCall, ToolCall: &session.ToolCall{CallID: "current", Name: "write", Args: json.RawMessage(`{}`)}})
 	prompt("automatic notice must not reset the turn", event.ActorSystem)
-	_, err = a.councilToolAdvice(ctx, s, nil, 0, "", true, true)
+	_, err = a.councilToolAdvice(ctx, s, nil, 0, "", true, true, nil)
 	if err != nil || !spy.called {
 		t.Fatalf("current work skipped: %v", err)
 	}
 	a.takeTurnControl(sid)
 	spy.called = false
 	a.store = unreadableStore{Store: a.store, err: errors.New("unreadable")}
-	_, err = a.councilToolAdvice(ctx, s, nil, 0, "", true, true)
+	_, err = a.councilToolAdvice(ctx, s, nil, 0, "", true, true, nil)
 	if err == nil || spy.called || a.takeTurnControl(sid).finish {
 		t.Fatal("unreadable scope was treated as a completed conversation")
 	}
