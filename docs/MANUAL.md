@@ -592,6 +592,30 @@ shared console and for peer-scoped requests — updates never cross machines). T
 relays the daemon's own `update`: download, verify, commit with rollback, restart; the
 daemon's one-line account is shown back.
 
+**Replacing this machine's magi after a release (NERV post-release gate).**
+`scripts/release-replace-local.sh` runs as the gate of NERV's `magi-post-release` stage
+(`replace-local`, mode=script, detached) and brings the installed binary to `NERV_VERSION`. A magi
+agent cannot restart the daemon it runs in, so NERV runs it as a separate process.
+
+```sh
+NERV_VERSION=v0.45.0 scripts/release-replace-local.sh --dry-run   # report what would change; change nothing
+NERV_VERSION=v0.45.0 NERV_RECEIPT_PATH=/tmp/receipt.json scripts/release-replace-local.sh
+```
+
+- An install already on that version is left alone (idempotent). Otherwise: back up, `--update-core`,
+  and put the backup back if that failed or landed on another version. `--update-core` fetches the
+  *latest* release, so a newer release published in between is reported as a failure. A source build
+  such as `0.44.0-dev` does not count as `0.44.0`.
+- Restarts go only to daemons whose session workdir is under `RELEASE_REPLACE_NERV_ROOT` (default
+  `~/.nerv`), i.e. the ones NERV started, as a `restart` door — never a kill. A daemon whose `about`
+  does not report `NERV_VERSION` within 120 s (`RELEASE_REPLACE_TIMEOUT`) fails the run.
+- A daemon NERV started from a copy next to its socket (`<socket dir>/magi`) is reported, not
+  restarted: `restart` would bring the same copy back. The next session copies the new binary.
+- The result is the exit code (0 done or nothing to do, 1 binary not replaced, 2 a restarted daemon on
+  the wrong version, 3 another run holds the lock, 64 usage) and a JSON receipt at `NERV_RECEIPT_PATH`,
+  swapped in with tmp+mv. Lock, run logs and the backup live in `RELEASE_REPLACE_STATE_DIR` (default
+  `~/.local/state/magi/release-replace`); `--help` lists the rest of the environment.
+
 ## 3. Configuration
 
 Most people change three things, ever: the model, the permission mode, and (once they are running
