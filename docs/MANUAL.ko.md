@@ -451,9 +451,11 @@ NERV_VERSION=v0.45.0 NERV_RECEIPT_PATH=/tmp/receipt.json scripts/release-replace
 - 재기동은 세션 작업 디렉터리가 `RELEASE_REPLACE_NERV_ROOT`(기본 `~/.nerv`) 아래인 데몬, 즉 NERV가 띄운
   데몬에만 `restart` 문을 보냄 — 강제 종료는 없음. 120초(`RELEASE_REPLACE_TIMEOUT`) 안에 `about` 버전이
   `NERV_VERSION` 이 아니면 실패.
-- NERV가 소켓 옆에 둔 사본(`<소켓 디렉터리>/magi`)으로 뜬 데몬은 `restart` 가 그 사본을 다시 띄우므로
-  건드리지 않고 보고만 함. 다음 세션은 새 바이너리를 복사해 뜸.
-- 결과는 종료 코드(0 완료 또는 할 일 없음, 1 바이너리 교체 실패, 2 재기동 뒤 버전 불일치, 3 다른 실행이
+- NERV가 소켓 옆에 둔 사본(`<소켓 디렉터리>/magi`)으로 뜬 데몬은 `restart` 가 그 사본을 다시 띄우므로,
+  먼저 사본을 설치본으로 원자적으로 바꿈(같은 디렉터리에 임시 파일로 복사한 뒤 `mv`, 디렉터리마다 한 번).
+  바꾼 사본의 `--version` 이 `NERV_VERSION` 이 아니면 그 데몬은 재기동하지 않고 실패로 보고함. NERV가
+  만든 사본에 쓰는 방식이라, NERV가 사본 위치나 검증 방식을 바꾸면 이 단계도 따라 고쳐야 함.
+- 결과는 종료 코드(0 완료 또는 할 일 없음, 1 바이너리 교체 실패, 2 데몬을 새 버전으로 올리지 못함, 3 다른 실행이
   잠금을 쥠, 64 사용법 오류)와 `NERV_RECEIPT_PATH` 의 JSON 영수증(tmp+mv로 원자적)으로 알림. 잠금·실행
   로그·백업은 `RELEASE_REPLACE_STATE_DIR`(기본 `~/.local/state/magi/release-replace`). 나머지 환경 변수는 `--help`.
 

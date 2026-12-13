@@ -23,13 +23,15 @@
 #   RELEASE_REPLACE_TIMEOUT      seconds to wait for restarted daemons to answer on NERV_VERSION (default: 120).
 #
 # Exit codes: 0 done or nothing to do, 1 binary not replaced (restored from the backup when it had
-# been touched), 2 a restarted daemon did not come back on NERV_VERSION, 3 another run holds the
+# been touched), 2 a daemon was not brought onto NERV_VERSION, 3 another run holds the
 # lock, 64 usage error.
 #
 # Daemons: NERV starts a resident magi from a private copy of the binary placed next to its socket
-# (<socket dir>/magi). `restart` re-executes that copy, so restarting it would bring back the old
-# version. Those daemons are reported and left alone; the next session NERV starts copies the new
-# binary. Daemons running the installed binary itself are sent `restart` (never killed) and checked.
+# (<socket dir>/magi), and `restart` re-executes that copy. So before restarting such a daemon the
+# copy is swapped for the installed binary atomically (copy to a temp file in the same directory,
+# then mv), once per socket directory, and the copy must then report NERV_VERSION. This writes into
+# a copy NERV made: if NERV later moves or checks that copy differently, this step must follow it.
+# Daemons running the installed binary itself are restarted as they are. No daemon is ever killed.
 #
 # Versions compare exactly after dropping a leading "v": a dev build ("0.44.0-dev") is not the
 # release "0.44.0". No here-documents: bash 3.2 writes them to a temp file, which a sandboxed
@@ -220,6 +222,35 @@ for d in sys.argv[2:]:
         print("%s\t%d\t%s" % (sock, 1 if private else 0, wd))
 '
 
+# replace_copy <socket dir>: swap <dir>/magi for the installed binary (temp file + mv in the same
+# directory, so the daemon never sees a half-written file), once per directory. The copy must then
+# report WANT; otherwise the daemon is not restarted.
+COPIED_DIRS=""
+n_copied=0
+replace_copy() {
+  local dir="$1" copy="$1/magi" staged old v
+  case "$NL$COPIED_DIRS" in *"$NL$dir$NL"*) return 0 ;; esac
+  old="$(bin_version "$copy" || true)"
+  if [[ "$old" != "$WANT" ]]; then
+    staged="$dir/.magi-release-replace.$$"
+    # 0700 like the copy NERV writes: the copy is the daemon's own, not something to share.
+    if ! cp "$RELEASE_REPLACE_BIN" "$staged" 2>>"$LOG" || ! chmod 700 "$staged" 2>>"$LOG" ||
+      ! mv -f "$staged" "$copy" 2>>"$LOG"; then
+      rm -f "$staged"
+      log "$copy: could not be replaced"
+      return 1
+    fi
+    v="$(bin_version "$copy" || true)"
+    if [[ "$v" != "$WANT" ]]; then
+      log "$copy: replaced but reports ${v:-nothing}, want $WANT"
+      return 1
+    fi
+    log "$copy: replaced (${old:-unknown} -> $WANT)"
+    n_copied=$((n_copied + 1))
+  fi
+  COPIED_DIRS="$COPIED_DIRS$dir$NL"
+}
+
 if ! take_lock; then
   finish 3 failed "not run: another release-replace run is in progress" "lock $LOCK held by pid $LOCK_HOLDER"
 fi
@@ -289,12 +320,16 @@ for line in $DAEMONS; do
   if [[ "$got" == "$WANT" ]]; then
     log "$sock: already $WANT"
     n_current=$((n_current + 1))
-  elif [[ "$private" == 1 ]]; then
-    log "$sock: runs a private copy (${got:-unknown}); the next session NERV starts gets $WANT, not restarting"
-    n_private=$((n_private + 1))
   elif ((DRY_RUN)); then
-    log "dry-run: would restart $sock (${got:-unknown} -> $WANT, workdir $workdir)"
+    if [[ "$private" == 1 ]]; then
+      log "dry-run: would replace $(dirname "$sock")/magi with $RELEASE_REPLACE_BIN, then restart $sock (${got:-unknown} -> $WANT, workdir $workdir)"
+      n_private=$((n_private + 1))
+    else
+      log "dry-run: would restart $sock (${got:-unknown} -> $WANT, workdir $workdir)"
+    fi
     n_planned=$((n_planned + 1))
+  elif [[ "$private" == 1 ]] && ! { n_private=$((n_private + 1)) && replace_copy "$(dirname "$sock")"; }; then
+    FAILED="$FAILED${FAILED:+; }$(basename "$sock") private copy not replaced, not restarted"
   elif rpc "$sock" restart 10 >/dev/null 2>>"$LOG"; then
     log "$sock: restart accepted (was ${got:-unknown})"
     TO_CHECK="$TO_CHECK$sock$NL"
@@ -331,7 +366,7 @@ if [[ -n "$TO_CHECK" ]]; then
 fi
 set +f
 
-DAEMON_NOTE="daemons: $n_found found, $n_current current, $n_restarted restarted, $n_private on a private copy, $n_gone not answering"
+DAEMON_NOTE="daemons: $n_found found, $n_current current, $n_restarted restarted, $n_private on a private copy ($n_copied copies replaced), $n_gone not answering"
 if ((DRY_RUN)); then
   finish 0 dry-run "$BINARY_NOTE; $DAEMON_NOTE, $n_planned would restart"
 fi

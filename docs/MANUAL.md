@@ -609,10 +609,13 @@ NERV_VERSION=v0.45.0 NERV_RECEIPT_PATH=/tmp/receipt.json scripts/release-replace
 - Restarts go only to daemons whose session workdir is under `RELEASE_REPLACE_NERV_ROOT` (default
   `~/.nerv`), i.e. the ones NERV started, as a `restart` door — never a kill. A daemon whose `about`
   does not report `NERV_VERSION` within 120 s (`RELEASE_REPLACE_TIMEOUT`) fails the run.
-- A daemon NERV started from a copy next to its socket (`<socket dir>/magi`) is reported, not
-  restarted: `restart` would bring the same copy back. The next session copies the new binary.
-- The result is the exit code (0 done or nothing to do, 1 binary not replaced, 2 a restarted daemon on
-  the wrong version, 3 another run holds the lock, 64 usage) and a JSON receipt at `NERV_RECEIPT_PATH`,
+- A daemon NERV started from a copy next to its socket (`<socket dir>/magi`) would come back on that
+  same copy, so the copy is first swapped for the installed binary atomically (copied to a temp file in
+  the same directory, then `mv`, once per directory). If the copy then does not report `NERV_VERSION`,
+  that daemon is not restarted and the run fails. This writes into a copy NERV made: if NERV moves or
+  checks that copy differently, this step has to follow.
+- The result is the exit code (0 done or nothing to do, 1 binary not replaced, 2 a daemon not brought onto
+  the new version, 3 another run holds the lock, 64 usage) and a JSON receipt at `NERV_RECEIPT_PATH`,
   swapped in with tmp+mv. Lock, run logs and the backup live in `RELEASE_REPLACE_STATE_DIR` (default
   `~/.local/state/magi/release-replace`); `--help` lists the rest of the environment.
 
