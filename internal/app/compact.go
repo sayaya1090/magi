@@ -128,9 +128,10 @@ func (a *App) maybeCompact(ctx context.Context, s session.Session, agent AgentSp
 	// what the fold's summary is for. When eliding reclaims enough, the fold does not run at all;
 	// when it cannot, the fold runs over what remains.
 	over := estimateTokens("", msgs) - scaleKeep(messageBudget, scale)
-	// Leave room for later tool results. The lower target is best effort: reaching
-	// the original budget still suffices to avoid a summarizer call.
-	headroom := scaleKeep(min(budget/8, messageBudget/4), scale)
+	// Leave generous room for later tool results so a single elision pass avoids repeatedly
+	// tripping the threshold every few steps and re-writing the KV cache tail. The lower target
+	// is best effort: reaching the original budget still suffices to avoid a summarizer call.
+	headroom := scaleKeep(min(budget/3, messageBudget/2), scale)
 	elided := false
 	if n, covered := a.elideResultsToTarget(ctx, s, actor, evs, over, over+headroom); n > 0 {
 		elided = true

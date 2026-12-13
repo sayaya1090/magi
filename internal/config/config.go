@@ -145,7 +145,7 @@ type LimitsConfig struct {
 	CompactRatio    float64 `toml:"compact_ratio"`
 	// CompactMaxTokens caps the auto-compaction budget in absolute tokens so huge 1M-context
 	// models do not accumulate 500k–800k tokens of stale tool results before elision/compaction
-	// triggers (0 = built-in default 200000; <0 = disabled, use pure window * compact_ratio).
+	// triggers (0 = built-in default 120000; <0 = disabled, use pure window * compact_ratio).
 	CompactMaxTokens int `toml:"compact_max_tokens"`
 	// CompactKeep is the share of the compaction budget kept VERBATIM as the recent tail when the
 	// rest is folded (default 0.25). The tail used to be a fixed six events, which was half the

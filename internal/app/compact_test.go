@@ -184,12 +184,12 @@ func TestMaybeCompactReservesSystemAndToolSpaceInMessageBudget(t *testing.T) {
 }
 
 func TestCompactMaxTokensAndKVCacheHotDeferral(t *testing.T) {
-	a := &App{cfg: Config{CompactRatio: 0.8, CompactMaxTokens: 200000}}
-	if got := a.compactBudget(1_000_000); got != 200000 {
-		t.Fatalf("1M soft budget = %d, want 200000", got)
+	a := &App{cfg: Config{CompactRatio: 0.8, CompactMaxTokens: 120000}}
+	if got := a.compactBudget(1_000_000); got != 120000 {
+		t.Fatalf("1M soft budget = %d, want 120000", got)
 	}
-	if got := a.hardCompactBudget(1_000_000); got != 400000 {
-		t.Fatalf("1M hard budget = %d, want 400000", got)
+	if got := a.hardCompactBudget(1_000_000); got != 240000 {
+		t.Fatalf("1M hard budget = %d, want 240000", got)
 	}
 	if got := a.compactBudget(128_000); got != 102400 {
 		t.Fatalf("128k soft budget = %d, want 102400", got)
