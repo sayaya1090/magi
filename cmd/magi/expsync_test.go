@@ -88,15 +88,15 @@ func TestExpSyncConvergesTwoMachinesOverTheDoor(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	serverID, err := identity.Load(server, "buildbox")
+	if err != nil {
+		t.Fatal(err)
+	}
 	cctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	addr := freePort(t)
 	go fleetServe(cctx, addr, server, "buildbox", &strings.Builder{})
 	waitFor(t, addr)
-	serverID, err := identity.Load(server, "buildbox")
-	if err != nil {
-		t.Fatal(err)
-	}
 	callerID, err := identity.Load(caller, "laptop")
 	if err != nil {
 		t.Fatal(err)
@@ -139,13 +139,13 @@ func TestExpSyncConvergesTwoMachinesOverTheDoor(t *testing.T) {
 func TestExpSyncRefusesAnUnknownTeam(t *testing.T) {
 	server := shortTempDir(t)
 	caller := shortTempDir(t)
+	serverID, _ := identity.Load(server, "buildbox")
+	callerID, _ := identity.Load(caller, "laptop")
 	cctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	addr := freePort(t)
 	go fleetServe(cctx, addr, server, "buildbox", &strings.Builder{})
 	waitFor(t, addr)
-	serverID, _ := identity.Load(server, "buildbox")
-	callerID, _ := identity.Load(caller, "laptop")
 	if _, err := identity.Admit(caller, identity.Peer{Fingerprint: serverID.Fingerprint(), Label: "buildbox", Addr: addr}); err != nil {
 		t.Fatal(err)
 	}

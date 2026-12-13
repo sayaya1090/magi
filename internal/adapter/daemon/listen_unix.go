@@ -28,7 +28,7 @@ var umaskMu sync.Mutex
 // socket in Go — so it is flipped for exactly the length of the Listen call and put back.
 func listenOwnerOnly(path string) (net.Listener, error) {
 	umaskMu.Lock()
-	old := syscall.Umask(0o177) // clear group and other on anything created below
+	old := syscall.Umask(0o077) // clear group and other while keeping owner execute bit for concurrent MkdirAll
 	ln, err := net.Listen("unix", path)
 	syscall.Umask(old)
 	umaskMu.Unlock()

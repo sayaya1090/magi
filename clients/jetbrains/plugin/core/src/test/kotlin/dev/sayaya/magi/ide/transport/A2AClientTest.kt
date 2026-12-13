@@ -51,7 +51,7 @@ class A2AClientTest {
     private fun failure(code: Int, reason: String, message: String) =
         A2AClient.failureOf(obj("""{"code":$code,"message":"$message","data":[{"@type":"x","reason":"$reason","domain":"magi"}]}"""), 200)
 
-    /** D5 거절은 상대 문장 그대로, D4 안내는 할 일을 말하고 재시도하지 않는다(§5.2). PlanToolWindow.kt:839-843 의 자리. */
+    /** D5 거절은 상대 문장 그대로, D4 안내는 할 일을 말하고 재시도하지 않는다(§5.2). `PlanToolWindow.kt` 의 `paintAsked` 자리. */
     @Test
     fun `문 오류는 §5_2 가 약속한 문장이 된다`() {
         assertEquals("design has 8 waiting already",

@@ -36,16 +36,16 @@ func TestTheFleetDoorOverTLSAdmitsOnlyWhatWasAdmitted(t *testing.T) {
 	}
 	t.Cleanup(stop)
 
+	serverID, err := identity.Load(server, "buildbox")
+	if err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	addr := freePort(t)
 	go fleetServe(ctx, addr, server, "buildbox", &strings.Builder{})
 	waitFor(t, addr)
 
-	serverID, err := identity.Load(server, "buildbox")
-	if err != nil {
-		t.Fatal(err)
-	}
 	callerID, err := identity.Load(caller, "laptop")
 	if err != nil {
 		t.Fatal(err)
@@ -159,16 +159,16 @@ func waitFor(t *testing.T, addr string) {
 // from the certificate it presented, so it cannot claim somebody else's.
 func TestAnInvitationAdmitsBothSidesAndThenCloses(t *testing.T) {
 	server, caller := shortTempDir(t), shortTempDir(t)
+	serverID, err := identity.Load(server, "buildbox")
+	if err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	addr := freePort(t)
 	go fleetServe(ctx, addr, server, "buildbox", &strings.Builder{})
 	waitFor(t, addr)
 
-	serverID, err := identity.Load(server, "buildbox")
-	if err != nil {
-		t.Fatal(err)
-	}
 	callerID, err := identity.Load(caller, "laptop")
 	if err != nil {
 		t.Fatal(err)

@@ -74,6 +74,7 @@ type child struct {
 	stdin io.WriteCloser
 	lines chan string
 	done  chan struct{} // closed when stdout reaches EOF (the child is finishing or gone)
+	stop  chan struct{} // closed by Close() so a full lines channel never blocks the drainer
 	// reaped is closed once Wait has returned. Stdout reaching EOF is not the same instant as the
 	// child's stderr being in the buffer: os/exec copies a non-*os.File Stderr on a goroutine of
 	// its own, and only Wait joins it. deadReason waited on `done` and read an empty buffer often
@@ -136,6 +137,7 @@ func (c *child) Close() {
 		return
 	}
 	c.closed = true
+	close(c.stop)
 	if c.timer != nil {
 		c.timer.Stop()
 	}
@@ -286,35 +288,32 @@ func (p *plugin) bridgePipe(L *lua.LState) int {
 	ch := &child{
 		name: cmdName, cmd: c, stdin: stdin,
 		lines: make(chan string, pipeQueueMax), done: make(chan struct{}),
-		reaped: make(chan struct{}), stderr: errBuf, idle: idle,
+		stop: make(chan struct{}), reaped: make(chan struct{}), stderr: errBuf, idle: idle,
 	}
 	c.Stderr = errBuf
 	// c.Stdin is the pipe above; stdin is NOT inherited, so the child cannot read the terminal.
 	if err := c.Start(); err != nil {
 		return fail(L, "pipe: "+err.Error())
 	}
-	// One reaper, started here. Wait may be called once, and calling it from Close as well as from
-	// a death watcher is two callers for one call -- so nobody else calls it.
-	go func() {
-		defer close(ch.reaped)
-		ch.waitErr = c.Wait()
-	}()
 	ch.timer = time.AfterFunc(idle, func() {
 		p.logf(fmt.Sprintf("pipe: %s idle for %s; closing", cmdName, idle))
 		ch.Close()
 	})
 
-	// Drain stdout continuously. A pipe nobody reads fills, and a child whose pipe is full stops
-	// — which looks exactly like a hung model. The queue is bounded, so a child that talks faster
-	// than the plugin reads gets backpressure instead of the daemon getting a memory leak.
+	// Drain stdout continuously, THEN call Wait. Calling cmd.Wait concurrently with StdoutPipe
+	// violates os/exec's contract and closes the pipe before the scanner reads fast-exiting output.
 	go func() {
 		defer close(ch.done)
+		defer func() {
+			ch.waitErr = c.Wait()
+			close(ch.reaped)
+		}()
 		sc := bufio.NewScanner(stdout)
 		sc.Buffer(make([]byte, 0, 64<<10), pipeLineMax)
 		for sc.Scan() {
 			select {
 			case ch.lines <- sc.Text():
-			case <-ch.done:
+			case <-ch.stop:
 				return
 			}
 		}
