@@ -947,7 +947,9 @@ make snapshot        # goreleaser --snapshot (로컬 크로스 컴파일)
   표식이 붙은 함수의 문장이 **실행되면** 에러다(무언가 그것을 테스트하고 있다는 뜻이므로). 로직이
   있는데 테스트가 없는 함수에 이 표식을 붙이는 것은 이 도구의 유일한 오용입니다.
 - CI(`.github/workflows/ci.yml`)가 ubuntu+macos+windows에서 build/vet/test를 돌린다(fail-fast 끔).
-  릴리스(`release.yml`)는 `v*` 태그에 goreleaser를 돌립니다.
+  릴리스(`release.yml`)는 `v*` 태그에 goreleaser를 돌립니다. 그 뒤 NERV `magi-post-release` 스테이지의 관문이
+  `scripts/release-replace-local.sh` 로 이 머신의 설치본과 NERV가 띄운 데몬을 새 판으로 올립니다. 사용법은
+  [MANUAL](MANUAL.ko.md)의 '버전 / 자동 업데이트' 절에 있습니다.
 
 로컬의 약한 모델이 신뢰성의 중심 제약입니다. 회귀 커버리지에는 결정적 가짜 LLM 테스트를 우선하고,
 실모델 E2E는 게이팅된 확인용으로 씁니다.
