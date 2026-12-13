@@ -767,7 +767,8 @@ func runWithContext(runCtx context.Context) int {
 	if answerable && (perm == "ask" || perm == "auto") {
 		if perm == "auto" {
 			fmt.Fprintf(os.Stderr, "magi: --permission %s: prompts go to whatever UI is attached, and "+
-				"resolve by policy after %s if none answers\n", perm, daemonAnswerWait)
+				"resolve by policy after %s if none answers (an ask_user question waits for its answer)\n",
+				perm, daemonAnswerWait)
 		} else {
 			fmt.Fprintf(os.Stderr, "magi: --permission %s: prompts go to whatever UI is attached and "+
 				"WAIT until one answers — this companion will sit in `waiting` rather than decide for "+
