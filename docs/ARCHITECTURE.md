@@ -1034,7 +1034,10 @@ make snapshot        # goreleaser --snapshot (local cross-compile)
 - **Eval harness** (`internal/eval`): `MAGI_EVAL_BASE/_MODEL/_KEY` → `go test -run
   TestEvalSuite ./internal/eval -v` prints a scored table (cross-model comparison).
 - CI (`.github/workflows/ci.yml`) runs build/vet/test on ubuntu+macos+windows
-  (fail-fast off); release (`release.yml`) runs goreleaser on `v*` tags.
+  (fail-fast off); release (`release.yml`) runs goreleaser on `v*` tags. After that, the gate of NERV's
+  `magi-post-release` stage runs `scripts/release-replace-local.sh` to bring this machine's installed
+  binary and the daemons NERV started onto the new release; usage is in [MANUAL](MANUAL.md), section
+  'Version / self-update'.
 
 Weak local models are the central reliability constraint: prefer the deterministic
 fake-LLM tests for regression coverage; use real-model E2E for gated confirmation.

@@ -436,6 +436,29 @@ magi: restart: v0.31.0 did not come up — v0.30.2 is back on disk, and v0.31.0 
 업데이트는 절대 머신 경계를 넘지 않음). 버튼은 데몬 자신의 `update`를 중계함: 다운로드 → 검증 →
 롤백을 갖춘 커밋 → 재기동. 데몬이 답한 한 줄이 그대로 표시됨.
 
+**릴리스 뒤 이 머신의 magi 교체(NERV 후처리 관문).** `scripts/release-replace-local.sh` 는 NERV
+`magi-post-release` 스테이지의 관문(`replace-local`, mode=script, detached)으로 돌며, 설치된 바이너리를
+`NERV_VERSION` 에 맞춤. magi 에이전트는 자기가 도는 데몬을 재기동할 수 없어서 NERV가 독립 프로세스로 실행함.
+
+```sh
+NERV_VERSION=v0.45.0 scripts/release-replace-local.sh --dry-run   # 바꿀 것만 보고하고 아무것도 안 바꿈
+NERV_VERSION=v0.45.0 NERV_RECEIPT_PATH=/tmp/receipt.json scripts/release-replace-local.sh
+```
+
+- 설치본이 이미 그 버전이면 건너뜀(멱등). 아니면 백업 → `--update-core` → 실패했거나 다른 판이 깔렸으면
+  백업을 되돌림. `--update-core` 는 *최신* 릴리스를 받으므로, 그사이 더 새 릴리스가 나왔으면 실패로 보고함.
+  `0.44.0-dev` 같은 소스 빌드는 `0.44.0` 과 같은 판으로 치지 않음.
+- 재기동은 세션 작업 디렉터리가 `RELEASE_REPLACE_NERV_ROOT`(기본 `~/.nerv`) 아래인 데몬, 즉 NERV가 띄운
+  데몬에만 `restart` 문을 보냄 — 강제 종료는 없음. 120초(`RELEASE_REPLACE_TIMEOUT`) 안에 `about` 버전이
+  `NERV_VERSION` 이 아니면 실패.
+- NERV가 소켓 옆에 둔 사본(`<소켓 디렉터리>/magi`)으로 뜬 데몬은 `restart` 가 그 사본을 다시 띄우므로,
+  먼저 사본을 설치본으로 원자적으로 바꿈(같은 디렉터리에 임시 파일로 복사한 뒤 `mv`, 디렉터리마다 한 번).
+  바꾼 사본의 `--version` 이 `NERV_VERSION` 이 아니면 그 데몬은 재기동하지 않고 실패로 보고함. NERV가
+  만든 사본에 쓰는 방식이라, NERV가 사본 위치나 검증 방식을 바꾸면 이 단계도 따라 고쳐야 함.
+- 결과는 종료 코드(0 완료 또는 할 일 없음, 1 바이너리 교체 실패, 2 데몬을 새 버전으로 올리지 못함, 3 다른 실행이
+  잠금을 쥠, 64 사용법 오류)와 `NERV_RECEIPT_PATH` 의 JSON 영수증(tmp+mv로 원자적)으로 알림. 잠금·실행
+  로그·백업은 `RELEASE_REPLACE_STATE_DIR`(기본 `~/.local/state/magi/release-replace`). 나머지 환경 변수는 `--help`.
+
 ## 3. 설정
 
 평생 바꾸는 것은 대개 셋뿐입니다. 모델, 권한 모드, 그리고 여러 대를 돌리기 시작하면 컴패니언의 이름과
