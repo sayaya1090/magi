@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/sayaya1090/magi/internal/port"
 	lua "github.com/yuin/gopher-lua"
 )
 
@@ -71,10 +72,10 @@ func (p *plugin) bridgeReaderScope(L *lua.LState) int {
 // Only actual matches whose resolved files remain under the approved search directory
 // become readable, for the duration of this script.
 func scopedGlobFiles(workdir, dir string, content json.RawMessage) []string {
-	var paths []string
-	if len(content) > 65536 || json.Unmarshal(content, &paths) != nil || len(paths) > 64 {
-		return nil
-	}
+	return scopedSearchFiles(workdir, dir, "glob", content)
+}
+func scopedSearchFiles(workdir, dir, tool string, content json.RawMessage) []string {
+	paths := port.SearchFiles(tool, content)
 	var scopes []string
 	for _, path := range paths {
 		raw, _ := json.Marshal(map[string]string{"path": path})

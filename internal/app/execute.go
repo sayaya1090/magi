@@ -234,6 +234,8 @@ func (a *App) gateStaleAnchor(ctx context.Context, s session.Session, actor even
 
 // ToolObservation associates a completion with the dispatch that scheduled it.
 type ToolObservation struct {
+	ElapsedMS                        int64
+	ResultBytes                      int
 	InventoryRead, InventoryProduced string // workspace-scoped identities for the observed inventory edge
 	InventoryItems                   string // transient input for matching literal pipeline stage operands
 	AuthoredModel                    string // single, top-level model-authored call
@@ -305,11 +307,15 @@ func observedJobRef(tool string, args json.RawMessage, res session.ToolResult) s
 
 // The observer only needs to correlate results with later read paths.
 func observedGlobItems(workdir string, res session.ToolResult) string {
-	if res.IsError || res.Background || len(res.Content) > 65536 {
+	return observedSearchItems(workdir, "glob", res)
+}
+
+func observedSearchItems(workdir, tool string, res session.ToolResult) string {
+	if res.IsError || res.Background {
 		return ""
 	}
-	var paths []string
-	if json.Unmarshal(res.Content, &paths) != nil || len(paths) < 2 || len(paths) > 64 {
+	paths := port.SearchFiles(tool, res.Content)
+	if len(paths) < 2 {
 		return ""
 	}
 	for i, path := range paths {
@@ -340,6 +346,7 @@ type toolDispatch struct {
 // learns is worth little without what it was doing when it learned it, and the experience store had
 // no way to know. See the Propose closure below.
 func (a *App) executeTool(ctx context.Context, s session.Session, agent AgentSpec, depth int, actor event.Actor, tc *session.ToolCall, guard *runGuard, turnTask string) {
+	observationStart := time.Now()
 	sid := s.ID
 	workdir := s.Workdir
 	var priorInventory string
@@ -992,12 +999,14 @@ func (a *App) executeTool(ctx context.Context, s session.Session, agent AgentSpe
 	if to, ok := a.cfg.Observer.(interface {
 		ToolFinishedWithDispatch(sid, tool, args string, ok bool, dispatch ToolObservation)
 	}); ok {
+		observation.ElapsedMS = time.Since(observationStart).Milliseconds()
+		observation.ResultBytes = len(res.Content)
 		if tc.Name == "bash" && !res.IsError && !res.Background {
 			observation.InputRefs, observation.OutputRefs = observedCallRefs(s.Workdir, tc.Args, res.Content)
 		}
 		observation.JobRef = observedJobRef(tc.Name, tc.Args, res)
-		if tc.Name == "glob" {
-			observation.GlobItems = observedGlobItems(s.Workdir, res)
+		if tc.Name == "glob" || tc.Name == "grep" {
+			observation.GlobItems = observedSearchItems(s.Workdir, tc.Name, res)
 		}
 		to.ToolFinishedWithDispatch(string(sid), tc.Name, string(tc.Args), !res.IsError || res.Advisory, observation)
 	} else if to, ok := a.cfg.Observer.(interface {

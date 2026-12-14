@@ -161,9 +161,12 @@ func (p *plugin) bridgeRunScript(L *lua.LState) int {
 			if err != nil || !allowed {
 				return session.ToolResult{}, fmt.Errorf("reader call is outside the approved scope")
 			}
-			if name == "glob" {
-				dir := strings.TrimPrefix(scope, "glob:")
+			if name == "glob" || name == "grep" {
+				dir := strings.TrimPrefix(scope, name+":")
 				key := fmt.Sprintf("read-matched:%s:%x", dir, sha256.Sum256(args))
+				if name == "grep" {
+					key = "grep-" + key
+				}
 				if readerScopes[key] {
 					matchDir = dir
 				}
@@ -202,7 +205,7 @@ func (p *plugin) bridgeRunScript(L *lua.LState) int {
 		if !measureExplore || name != "explore" {
 			result, err := host(ctx, name, args)
 			if matchDir != "" && err == nil && !result.IsError {
-				files := scopedGlobFiles(readerWorkdir, matchDir, result.Content)
+				files := scopedSearchFiles(readerWorkdir, matchDir, name, result.Content)
 				matchedMu.Lock()
 				for _, file := range files {
 					matchedFiles[file] = true

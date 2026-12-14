@@ -46,18 +46,28 @@ func looksOnlyReads(agent AgentSpec, t port.Tool) bool {
 // to keep the initial prompt small; they are activated on demand via load_tool or
 // automatically when their context triggers (e.g. background bash, compaction).
 var deferredBuiltinTools = map[string]bool{
-	"bash_input":      true,
-	"bash_kill":       true,
-	"bash_output":     true,
-	"label":           true,
-	"port_owner":      true,
-	"recall_context":  true,
-	"remember":        true,
-	"schedule":        true,
-	"search_sessions": true,
-	"wait_for":        true,
-	"webfetch":        true,
-	"websearch":       true,
+	// Keep creation, discovery and execution available without paying for
+	// evaluation and maintenance schemas on ordinary coding turns.
+	"routine_compare_writes":       true,
+	"routine_task_families":        true,
+	"routine_trace_path":           true,
+	"routine_compare_trace_policy": true,
+	"routine_compare_explore":      true,
+	"routine_improve":              true,
+	"routine_history":              true,
+	"routine_autoimprove":          true,
+	"bash_input":                   true,
+	"bash_kill":                    true,
+	"bash_output":                  true,
+	"label":                        true,
+	"port_owner":                   true,
+	"recall_context":               true,
+	"remember":                     true,
+	"schedule":                     true,
+	"search_sessions":              true,
+	"wait_for":                     true,
+	"webfetch":                     true,
+	"websearch":                    true,
 }
 
 func isDeferredBuiltinTool(role, name string) bool {

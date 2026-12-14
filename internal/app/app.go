@@ -499,12 +499,21 @@ func (a *App) observeTurnFinished(ctx context.Context, sid session.SessionID) {
 	// council-approved finish outranks a transient error it recovered from.
 	var finalText string
 	var skillsLoaded []string
+	var started time.Time
+	var elapsedMS int64
+	var tokens int
 	skillSeen := map[string]bool{}
 	sawVerified, sawUnverified, sawGuard, sawError := false, false, false, false
 	sawToolCall, sawCouncil := false, false
 	reasonUnverified, reasonGuard, reasonError := "", "", ""
 	for _, e := range evs[seen:] {
 		switch e.Type {
+		case event.TypePromptSubmitted:
+			if e.Actor.Kind == event.ActorUser {
+				started = e.TS
+				tokens = 0
+				elapsedMS = 0
+			}
 		case event.TypePartAppended:
 			var d event.PartAppendedData
 			if json.Unmarshal(e.Data, &d) != nil {
@@ -530,7 +539,14 @@ func (a *App) observeTurnFinished(ctx context.Context, sid session.SessionID) {
 			}
 		case event.TypeTurnFinished:
 			var d event.TurnFinishedData
-			if json.Unmarshal(e.Data, &d) == nil && d.Unverified {
+			if json.Unmarshal(e.Data, &d) != nil {
+				continue
+			}
+			if !started.IsZero() && e.TS.After(started) {
+				elapsedMS = e.TS.Sub(started).Milliseconds()
+				tokens = d.Usage.In + d.Usage.Out
+			}
+			if d.Unverified {
 				sawUnverified, reasonUnverified = true, d.Reason
 			}
 		case event.TypeCouncilDecided:
@@ -575,6 +591,7 @@ func (a *App) observeTurnFinished(ctx context.Context, sid session.SessionID) {
 		outcome, reason = OutcomeUngated, "no verification gate ran on a tool-using turn"
 	}
 	a.cfg.Observer.TurnFinished(string(sid), TurnObservation{
+		Tokens: tokens, ElapsedMS: elapsedMS, Model: a.sessionInfo(ctx, sid).Model.Model,
 		FinalText: finalText, Outcome: outcome, Reason: reason,
 		SkillsLoaded: skillsLoaded, UserLabel: userLabel,
 	})

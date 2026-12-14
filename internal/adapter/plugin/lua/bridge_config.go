@@ -2,6 +2,7 @@ package lua
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -39,6 +40,15 @@ func (p *plugin) readStore() map[string]any {
 	}
 	pluginStoreMu.Lock()
 	defer pluginStoreMu.Unlock()
+	// Writers publish by rename. Compare the inode as well as size and
+	// mtime so an update from another daemon invalidates the snapshot.
+	info, err := os.Stat(path)
+	if err != nil {
+		return map[string]any{}
+	}
+	if p.storeInfo != nil && os.SameFile(info, p.storeInfo) && info.ModTime() == p.storeInfo.ModTime() && info.Size() == p.storeInfo.Size() {
+		return p.storeData
+	}
 	b, err := atomicfile.ReadFile(path)
 	if err != nil {
 		return map[string]any{}
@@ -47,16 +57,58 @@ func (p *plugin) readStore() map[string]any {
 	if json.Unmarshal(b, &m) != nil || m == nil {
 		return map[string]any{}
 	}
+	p.storeInfo, p.storeData = info, m
 	return m
 }
 
-// magi.store_get(key, default?) -> value | default | nil
+// A partition contains one independently replaced value. High-volume
+// observations do not have to rewrite the configuration and session history.
+// The key never contributes unescaped path components.
+func (p *plugin) partitionPath(key string) string {
+	path := p.storePath()
+	if path == "" {
+		return ""
+	}
+	return filepath.Join(path+".d", fmt.Sprintf("%x.json", sha256.Sum256([]byte(key))))
+}
+
+func (p *plugin) writePartition(key string, value any) error {
+	path := p.partitionPath(key)
+	if path == "" {
+		return fmt.Errorf("store_set: no data dir configured")
+	}
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	if err = os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return err
+	}
+	return atomicfile.Write(path, raw, 0600)
+}
+
+// magi.store_get(key, default?, partitioned?) -> value | default | nil
 // Reads from the persisted store, then the config.toml [plugins.<name>] section,
 // then returns the caller's default (or nil).
 func (p *plugin) bridgeStoreGet(L *lua.LState) int {
 	key := L.CheckString(1)
 	def := L.Get(2) // may be LNil
 
+	if L.OptBool(3, false) {
+		b, err := atomicfile.ReadFile(p.partitionPath(key))
+		if err == nil {
+			var v any
+			if json.Unmarshal(b, &v) != nil {
+				L.RaiseError("store_get: invalid partition")
+			}
+			L.Push(goToLua(L, v))
+			return 1
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			L.RaiseError("store_get: %v", err)
+		}
+		// Read through to legacy state until the first partitioned write.
+	}
 	if v, ok := p.readStore()[key]; ok {
 		L.Push(goToLua(L, v))
 		return 1
@@ -139,13 +191,19 @@ func pruneStoreField(value any, path []string) bool {
 	return found
 }
 
-// magi.store_set(key, value) -> true | (nil, err)
+// magi.store_set(key, value, partitioned?) -> true | (nil, err)
 // Persists a value to the plugin's store so it survives restarts. Used to save a
 // per-user config downloaded from a backend service.
 func (p *plugin) bridgeStoreSet(L *lua.LState) int {
 	key := L.CheckString(1)
 	val := luaToGo(L.Get(2))
-	if err := p.writeStoreValue(key, val, nil); err != nil {
+	var err error
+	if L.OptBool(3, false) {
+		err = p.writePartition(key, val)
+	} else {
+		err = p.writeStoreValue(key, val, nil)
+	}
+	if err != nil {
 		return fail(L, err.Error())
 	}
 	L.Push(lua.LTrue)
@@ -219,7 +277,7 @@ func (p *plugin) updateStore(update func(map[string]any) (bool, error)) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	b, err := json.MarshalIndent(m, "", "  ")
+	b, err := json.Marshal(m)
 	if err != nil {
 		return err
 	}

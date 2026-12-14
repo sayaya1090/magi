@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"sync"
 
@@ -53,6 +54,8 @@ type plugin struct {
 	baseTok        uint64                      // ownership token of that override; released (only if still current) on unload
 	execTO         time.Duration               // manifest exec_timeout, clamped; 0 = the bridge default
 	logf           func(string)
+	storeInfo      os.FileInfo
+	storeData      map[string]any
 	// progSent and progAt are the last picture magi.progress sent for the current call and when;
 	// reset when a tool call begins.
 	progSent string

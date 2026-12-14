@@ -275,6 +275,12 @@ func (o *pluginObserver) InventoryRoutine(workdir, inventory, consumer string) s
 	return ""
 }
 
+func (o *pluginObserver) RoutineImpressions(sid, request, eligible, shown string) {
+	if h := o.host.Load(); h != nil {
+		h.FireEventWith("routine_impressions", map[string]string{"session": sid, "request": request, "eligible": eligible, "shown": shown})
+	}
+}
+
 func (o *pluginObserver) UserMessage(sid, text string) {
 	if h := o.host.Load(); h != nil {
 		if os.Getenv("MAGI_DEBUG") != "" {
@@ -292,6 +298,7 @@ func (o *pluginObserver) TurnFinished(sid string, ob app.TurnObservation) {
 		}
 		h.FireEventWith("turn_finished", map[string]string{
 			"session": sid, "text": ob.FinalText, "outcome": ob.Outcome, "reason": ob.Reason,
+			"tokens": strconv.Itoa(ob.Tokens), "elapsed_ms": strconv.FormatInt(ob.ElapsedMS, 10), "model": ob.Model,
 			"skills": strings.Join(ob.SkillsLoaded, ","), "user": ob.UserLabel,
 		})
 	}
@@ -313,6 +320,7 @@ func (o *pluginObserver) ToolFinishedWithDispatch(sid, tool, args string, ok boo
 			"call_id": dispatch.CallID, "parallel_batch": dispatch.ParallelBatch, "order_known": strconv.FormatBool(dispatch.OrderKnown),
 			"input_refs": dispatch.InputRefs, "output_refs": dispatch.OutputRefs, "inventory_produced": dispatch.InventoryProduced, "inventory_read": dispatch.InventoryRead,
 			"inventory_items": dispatch.InventoryItems, "glob_items": dispatch.GlobItems, "job_ref": dispatch.JobRef, "authored_model": dispatch.AuthoredModel, "authored_tokens": strconv.Itoa(dispatch.AuthoredTokens), "parallel_size": strconv.Itoa(dispatch.ParallelSize),
+			"elapsed_ms": strconv.FormatInt(dispatch.ElapsedMS, 10), "result_bytes": strconv.Itoa(dispatch.ResultBytes),
 			"response_id": dispatch.ResponseID, "response_tokens": strconv.Itoa(dispatch.ResponseTokens), "background": strconv.FormatBool(dispatch.Background),
 		})
 	}

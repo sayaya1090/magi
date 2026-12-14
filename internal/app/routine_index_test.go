@@ -14,10 +14,10 @@ func routineDoc(desc string) []byte {
 	return []byte("---\nkind: routine\ndescription: " + desc + "\ntools: read\n---\n\n```lua\nprint(call_tool(\"read\", {path=\"notes.txt\"}))\n```\n")
 }
 
-// routineIndex returns the always-on routine list the plug-in adds to this turn's context ("" if none).
+// routineIndex reads the operator listing, independent of model impressions.
 func routineIndex(t *testing.T, r *routineRig, prompt string) string {
 	t.Helper()
-	// A request arrives (the plug-in counts it and refreshes the routine skills), then the person's view
+	// A request arrives (the plug-in refreshes the routine skills), then the person's view
 	// of what was chosen, in value order.
 	r.fire("user_message", "text", prompt)
 	if err := r.command(t, "routine-skills"); err != nil {
@@ -30,8 +30,7 @@ func routineIndex(t *testing.T, r *routineRig, prompt string) string {
 	return ""
 }
 
-// The model chooses a routine while it plans, so every active routine is listed on every turn,
-// whatever the request says — and one saved mid-session shows up on the next turn, like a skill.
+// The operator list remains independent of request-local model hints.
 func TestRoutineIndexListsActiveRoutinesEveryTurnIncludingNewOnes(t *testing.T) {
 	r := newRoutineRig(t, t.TempDir(), routineFile)
 	first := routineIndex(t, r, "hello there")
@@ -72,6 +71,10 @@ func TestRoutineIndexStaysWithinTenLinesAndBudget(t *testing.T) {
 	}
 }
 
+func recordImpression(r *routineRig, name string, request int) {
+	r.fire("routine_impressions", "request", fmt.Sprint(request), "eligible", name, "shown", name+"=80")
+}
+
 // Idle maintenance takes a routine that was listed many times and never run out of the list;
 // one the model ran stays. The dropped one still runs by name.
 func TestIdleDropsListedButUnusedRoutinesFromTheIndex(t *testing.T) {
@@ -84,6 +87,7 @@ func TestIdleDropsListedButUnusedRoutinesFromTheIndex(t *testing.T) {
 		if idx := routineIndex(t, r, fmt.Sprintf("turn %d", i)); !strings.Contains(idx, "- unused:") {
 			t.Fatalf("turn %d: not listed yet:\n%s", i, idx)
 		}
+		recordImpression(r, "unused", i)
 	}
 	r.fire("idle")
 	idx := routineIndex(t, r, "after idle")
@@ -139,7 +143,7 @@ func TestRoutineIndexStatesTheModelCallsARoutineSaves(t *testing.T) {
 	if idx := routineIndex(t, r, "anything"); !strings.Contains(idx, "- "+name+":") || !strings.Contains(idx, "saves 1 model call per run)") {
 		t.Fatalf("two responses, one run: want one saved call listed:\n%s", idx)
 	}
-	if desc := routineSkill(r, name+".routine"); !strings.Contains(desc, "Compared with observed direct use, this saves 1 model call per run.") || !strings.Contains(desc, "saved tool order") {
+	if desc := routineSkill(r, name+".routine"); strings.Contains(desc, "this saves") || !strings.Contains(desc, "saved tool order") {
 		t.Fatal(desc)
 	}
 }
@@ -173,7 +177,7 @@ func TestRoutineValueOfAChangedVersionIsTheIncrementOverTheOriginal(t *testing.T
 	if idx := routineIndex(t, r, "anything"); !strings.Contains(idx, "saves 2 model calls per run, estimated") {
 		t.Fatalf("changed version: want the increment as an estimate:\n%s", idx)
 	}
-	if desc := routineSkill(r, name+".routine"); !strings.Contains(desc, "Estimated from the workflow, this saves 2 model calls per run.") {
+	if desc := routineSkill(r, name+".routine"); strings.Contains(desc, "this saves") || !strings.Contains(desc, "up front") {
 		t.Fatal(desc)
 	}
 }
@@ -203,6 +207,7 @@ func TestRoutineValueChargesItsListings(t *testing.T) {
 	r.put(t, filepath.Join(".magi", "routines", "aaa", "routine.md"), routineDoc("listed for a while"))
 	for i := range 5 {
 		routineIndex(t, r, fmt.Sprintf("request %d", i))
+		recordImpression(r, "aaa", i)
 	}
 	r.put(t, filepath.Join(".magi", "routines", "bbb", "routine.md"), routineDoc("just added"))
 	idx := routineIndex(t, r, "one more")
@@ -220,6 +225,7 @@ func TestIdleDropsByValueNotByAdoption(t *testing.T) {
 	}
 	for i := range 20 {
 		routineIndex(t, r, fmt.Sprintf("turn %d", i))
+		recordImpression(r, "readit", i)
 	}
 	r.fire("idle")
 	if idx := routineIndex(t, r, "after idle"); strings.Contains(idx, "- readit:") {
@@ -328,6 +334,7 @@ func TestADroppedRoutineReturnsOnlyAfterASuccessfulRun(t *testing.T) {
 	r.put(t, filepath.Join(".magi", "routines", "unused", "routine.md"), routineDoc("never picked"))
 	for i := range 20 {
 		routineIndex(t, r, fmt.Sprintf("turn %d", i))
+		recordImpression(r, "unused", i)
 	}
 	r.fire("idle")
 	if idx := routineIndex(t, r, "after idle"); strings.Contains(idx, "- unused:") {
@@ -398,7 +405,7 @@ func TestRoutineSkillExplainsWhereTheNextInputComesFrom(t *testing.T) {
 
 func TestLearnedSkillCanBeOpenedWithoutPromptingTheModelToUseIt(t *testing.T) {
 	for _, tc := range []struct{ tool, args, want string }{
-		{"", "", "Observed during commit review."},
+		{"", "", "Observed during 커밋 검토."},
 		{"label", `{"labels":["invoice-reconciliation","/private-path"]}`, "Observed during work labelled invoice-reconciliation."},
 		{"skill", `{"name":"translation-memory"}`, "Observed during work using the translation-memory skill."},
 	} {
@@ -462,8 +469,9 @@ func TestARoutineLeftOutOfTheListLeavesTheSkills(t *testing.T) {
 	r.put(t, filepath.Join(".magi", "routines", "unused", "routine.md"), routineDoc("never picked"))
 	mine := filepath.Join(".magi", "skills", "mine.routine.md")
 	r.put(t, mine, []byte("written by a person\nbody\n"))
-	for range 20 {
+	for i := range 20 {
 		r.fire("user_message", "text", "continue")
+		recordImpression(r, "unused", i)
 	}
 	if routineSkill(r, "unused.routine") == "" {
 		t.Fatal("not offered before the review")

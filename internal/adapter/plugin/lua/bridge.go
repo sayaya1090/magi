@@ -99,6 +99,8 @@ func installBridge(p *plugin) {
 	L.SetField(t, "scoped_line_exists", L.NewFunction(p.bridgeScopedLineExists))
 	L.SetField(t, "with_explore_comparison", L.NewFunction(p.bridgeExploreComparison))
 	L.SetField(t, "write_file", L.NewFunction(p.bridgeWriteFile))
+	L.SetField(t, "repository_id", L.NewFunction(p.bridgeRepositoryID))
+	L.SetField(t, "script_template", L.NewFunction(p.bridgeScriptTemplate))
 	L.SetField(t, "workdir", L.NewFunction(p.bridgeWorkdir))
 	L.SetField(t, "list_files", L.NewFunction(p.bridgeListFiles))
 	L.SetField(t, "model", L.NewFunction(p.bridgeModel))
@@ -776,11 +778,12 @@ var knownEvents = map[string]bool{
 	"session_start":     true, // a new top-level session was created
 	// Observation events (payload table arg; fired asynchronously off the turn
 	// path, best-effort): conversation milestones for observer-style plugins.
-	"user_message":      true, // {session=, text=} — a genuine user prompt was submitted
-	"turn_finished":     true, // {session=, text=} — a top-level turn ended (text = final assistant answer)
-	"context_compacted": true, // {session=, summary=} — conversation context was compacted into a summary
-	"tool_finished":     true, // {session, tool, args, ok, call_id, parallel_batch, parallel_size, order_known, background}
-	"idle":              true, // {idle_seconds=} — no user prompt and no turn in flight for the idle period (default 30m), once per quiet period
+	"routine_impressions": true,
+	"user_message":        true, // {session=, text=} — a genuine user prompt was submitted
+	"turn_finished":       true, // {session=, text=} — a top-level turn ended (text = final assistant answer)
+	"context_compacted":   true, // {session=, summary=} — conversation context was compacted into a summary
+	"tool_finished":       true, // {session, tool, args, ok, call_id, parallel_batch, parallel_size, order_known, background}
+	"idle":                true, // {idle_seconds=} — no user prompt and no turn in flight for the idle period (default 30m), once per quiet period
 }
 
 // magi.on(event, fn) — register a lifecycle handler the host calls at `event`.
@@ -1577,7 +1580,11 @@ func (p *plugin) runAnalysis(ctx context.Context, request analyzeRequest) (out s
 // analyze_async runs one sidecar request per plugin outside the Lua lock.
 func (p *plugin) bridgeAnalyzeAsync(L *lua.LState) int {
 	p.requireCap(L, "analyze")
-	request, callback := readAnalyzeRequest(L.CheckTable(1)), L.CheckFunction(2)
+	spec := L.CheckTable(1)
+	request, callback := readAnalyzeRequest(spec), L.CheckFunction(2)
+	if limit, ok := spec.RawGetString("max_output_tokens").(lua.LNumber); ok && limit > 0 {
+		request.maxOutputTokens = min(512, int(limit))
+	}
 	if p.host == nil || p.host.analyzer == nil {
 		return fail(L, "analyze: no analyzer available")
 	}
@@ -1593,7 +1600,7 @@ func (p *plugin) bridgeAnalyzeAsync(L *lua.LState) int {
 	go func() {
 		defer p.host.evBusy.Done()
 		defer cancel()
-		out, _, err := p.runAnalysis(ctx, request)
+		out, metrics, err := p.runAnalysis(ctx, request)
 		p.mu.Lock()
 		defer p.mu.Unlock()
 		p.cancelAnalysis = nil
@@ -1604,7 +1611,7 @@ func (p *plugin) bridgeAnalyzeAsync(L *lua.LState) int {
 		if err != nil {
 			result, problem = lua.LNil, lua.LString("analyze: "+err.Error())
 		}
-		if err := p.L.CallByParam(lua.P{Fn: callback, NRet: 0, Protect: true}, result, problem); err != nil {
+		if err := p.L.CallByParam(lua.P{Fn: callback, NRet: 0, Protect: true}, result, problem, lua.LNumber(metrics.Input+metrics.Output)); err != nil {
 			p.logf(fmt.Sprintf("[%s] analyze_async: %v", p.name, err))
 		}
 	}()

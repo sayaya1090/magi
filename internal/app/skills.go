@@ -317,6 +317,10 @@ func isAutomaticRoutine(text string) bool {
 func (a *App) skillBody(workdir, name string) (string, bool) {
 	for _, s := range a.loadSkills(workdir) {
 		if s.Name == name {
+			if routineSkillFile(s) {
+				_, body, _ := strings.Cut(s.Body, "\n---")
+				return strings.TrimSpace(body), true
+			}
 			return s.Body, true
 		}
 	}
@@ -440,6 +444,13 @@ func skillMatchScore(s port.Skill, tokens []string, includeBody bool) int {
 // usage observations, then deterministic name order. The returned slice is sorted
 // by Name for cache-stable prompt rendering.
 func selectPromptSkills(all []port.Skill, query string, limit int) (shown []port.Skill, omitted int) {
+	ordinary := make([]port.Skill, 0, len(all))
+	for _, s := range all {
+		if !routineSkillFile(s) {
+			ordinary = append(ordinary, s)
+		}
+	}
+	all = ordinary
 	if limit <= 0 || len(all) <= limit {
 		return all, 0
 	}
@@ -492,8 +503,15 @@ func (a *App) searchSkills(workdir, query string, limit int) []port.Skill {
 		score int
 	}
 	var hits []scored
+	routineScores := map[string]int{}
+	for _, h := range a.rankRoutines("", workdir, q, all) {
+		routineScores[h.name+".routine"] = h.score
+	}
 	for _, s := range all {
-		if sc := skillMatchScore(s, tokens, true); sc > 0 {
+		if routineSkillFile(s) {
+			_, s.Body, _ = strings.Cut(s.Body, "\n---")
+		}
+		if sc := skillMatchScore(s, tokens, true) + routineScores[s.Name]; sc > 0 {
 			hits = append(hits, scored{skill: s, score: sc})
 		}
 	}

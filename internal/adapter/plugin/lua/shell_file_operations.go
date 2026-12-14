@@ -64,7 +64,7 @@ func shellFileOperations(L *lua.LState) int {
 		}
 		var calls []*syntax.CallExpr
 		pipeline := literalPipeline(stmt, &calls)
-		if pipeline && len(calls) >= 2 && len(calls) <= 4 {
+		if pipeline && len(calls) >= 1 && len(calls) <= 4 {
 			if row := filePipelineLayout(L, calls, cwd, vars); row != nil {
 				rows.Append(row)
 			}
@@ -126,7 +126,8 @@ func filePipelineLayout(L *lua.LState, calls []*syntax.CallExpr, cwd string, var
 		}
 		stages.Append(stage)
 	}
-	if file == "" || slots > 3 {
+	// A single bare file operand is already cheaper to write directly.
+	if file == "" || slots > 3 || (len(calls) == 1 && (slots == 0 || len(calls[0].Args) < 4)) {
 		return nil
 	}
 	row := L.NewTable()

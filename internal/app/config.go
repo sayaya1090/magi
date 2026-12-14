@@ -132,6 +132,9 @@ var turnOutcomes = []TurnOutcome{
 }
 
 type TurnObservation struct {
+	Tokens    int
+	ElapsedMS int64
+	Model     string
 	FinalText string
 	// Outcome is one of the TurnOutcome constants.
 	Outcome      string
@@ -266,6 +269,13 @@ type Config struct {
 	// 0 uses the default cap (20); negative disables the cap. Omitted skills remain
 	// reachable via skill{query:...} and direct skill{name:...}.
 	MaxPromptSkills int
+	// RoutineVectors reuses the experience cache without waiting for inference.
+	RoutineVectors interface {
+		Peekable() bool
+		Available() bool
+		Peek([]string) ([][]float32, bool)
+		Warm([]string)
+	}
 	// EagerTools disables deferred loading of non-core built-in tools so every
 	// registered built-in schema is advertised from the first step.
 	EagerTools bool

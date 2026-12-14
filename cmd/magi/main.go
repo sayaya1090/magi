@@ -924,7 +924,8 @@ func runWithContext(runCtx context.Context) int {
 	// closures above: the engine has to be told how to reach it before either of them is real.
 	var ears *companionEars
 	a = app.New(store, app.GuardProvider(llm), reg, bus.New(), plat, app.Config{
-		Model: session.ModelRef{Provider: "openai", Model: modelID},
+		RoutineVectors: expEmbedder,
+		Model:          session.ModelRef{Provider: "openai", Model: modelID},
 		CompanionProfileUnpublished: func(workdir string) bool {
 			if app.NormalizeClientKind(*clientRole) != app.ClientCoding || runCtx.Value(codingTaskRunKey{}) == true {
 				return false
