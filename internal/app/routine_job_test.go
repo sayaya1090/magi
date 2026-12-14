@@ -74,16 +74,21 @@ func TestRoutineBindsBackgroundJob(t *testing.T) {
 	}
 	wait("succeeded", "succeeded")
 	wait("unrelated", "succeeded")
-	launch("different", "uname -a")
-	wait("different", "succeeded")
+	r.fire("tool_finished", "tool", "bash", "args", `{"command":"printf private","background":true,"pty":true}`,
+		"ok", "true", "order_known", "true", "response_id", "start-pty", "routine_role", "job_launch", "background", "true", "job_ref", "pty")
+	wait("pty", "succeeded")
+	launch("same", "printf private")
+	r.fire("tool_finished", "tool", "wait_for", "ok", "true", "order_known", "true", "response_id", "startsame",
+		"routine_role", "job_wait", "job_ref", "same", "job_outcome", "succeeded")
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatal("false positive", err)
 	}
-	launch("second", "printf private")
+	// Different executables and argument layouts share the same job binding.
+	launch("second", "uname -a")
 	r.fire("user_message", "text", "check the result")
 	wait("second", "succeeded")
 	data, err := os.ReadFile(path)
-	if err != nil || strings.Contains(string(data), "private") || strings.Contains(string(data), "dry_job_1") {
+	if err != nil || strings.Contains(string(data), "private") || strings.Contains(string(data), "uname") || strings.Contains(string(data), "dry_job_1") {
 		t.Fatalf("routine: %v %s %s", err, data, r.logs.text())
 	}
 	r.fire("user_message", "text", "run another background command")

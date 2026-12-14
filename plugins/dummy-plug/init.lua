@@ -2179,10 +2179,10 @@ do
     return entry
   end
 
-  -- The graph partitions evidence by command shape. All qualifying shapes
-  -- share one procedure because the binding, not the command, is reusable.
+  -- A fresh command is supplied in full. Only the launch -> wait binding
+  -- repeats, so the executable and its operands do not partition evidence.
   local function learn_job(entry,launch,wait,trace,sid)
-    if launch.role~="job_launch" or wait.role~="job_wait" or not launch.job_shape
+    if launch.role~="job_launch" or wait.role~="job_wait" or not launch.job_eligible
       or not launch.order_known or not wait.order_known or launch.counted
       or not launch.response or not wait.response or launch.response==wait.response
       or wait.outcome~="succeeded" then return end
@@ -2258,7 +2258,7 @@ assert(status.outcome=="succeeded","job "..job.id.." "..status.outcome)
         if parent and parent.n<c.n and parent.ok then links[#links+1]={ancestor(parent),kind} end
       end
       first=math.min(first,c.n)
-      prior[c.n]=node(graph,c.tool..":"..(c.job_shape or c.shell_pattern or ""),c.tool,links)
+      prior[c.n]=node(graph,c.tool..":"..(c.job_eligible and "noninteractive-job" or c.shell_pattern or ""),c.tool,links)
       return prior[c.n]
     end
     for _,kind in ipairs({"file","glob","job"}) do
@@ -2392,12 +2392,14 @@ magi.on("tool_finished", function(ev)
       file_digest = magi.sha256(magi.workdir() .. "\0" .. args.path)
     end
   end
-  local issued_job, job_source, job_shape
+  local issued_job, job_source, job_eligible
   if ev.job_ref and ev.job_ref ~= "" then
     if ev.tool == "bash" and ev.background == "true" then
       issued_job = ev.job_ref
       local ok,args=pcall(magi.json_decode,ev.args or "")
-      if ok and type(args)=="table" and not args.pty then job_shape=shell_pattern(ev.args) end
+      if ok and type(args)=="table" and not args.pty and type(args.command)=="string" and args.command:find("%S") then
+        job_eligible=true
+      end
     elseif ev.tool == "wait_for" or ev.tool == "bash_output" then
       for i = #t.calls, 1, -1 do
         if t.calls[i].issued_job == ev.job_ref then job_source = t.calls[i].n; break end
@@ -2478,7 +2480,7 @@ magi.on("tool_finished", function(ev)
     pipe_graphs=pipe_graphs and #pipe_graphs>0 and pipe_graphs or nil, shell_pattern = pattern, shell_verb = verb, file_digest = file_digest, glob_source = glob_source,
     inventory_read = ev.inventory_read ~= "" and ev.inventory_read or nil, inventory_produced = ev.inventory_produced ~= "" and ev.inventory_produced or nil,
     issued_job = issued_job, job_source = job_source, role=(issued_job or job_source) and ev.routine_role or nil, outcome=job_source and ev.job_outcome or nil,
-    job_shape=job_shape,
+    job_eligible=job_eligible,
     call_id = ev.call_id, parallel_batch = ev.parallel_batch, parallel_size = tonumber(ev.parallel_size),
     response = (ev.response_id or "") ~= "" and ev.response_id or nil,
     order_known = ev.order_known == "true" and (ev.parallel_batch or "") == "" }
