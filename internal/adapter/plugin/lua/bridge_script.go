@@ -148,9 +148,42 @@ func (p *plugin) bridgeRunScript(L *lua.LState) int {
 	var dryCalls []any
 	var matchedMu sync.Mutex
 	matchedFiles := map[string]bool{}
+	// One invocation owns its handles, including across parallel script calls.
+	var issued sync.Map
+	roleOf := p.env.RoutineRole
 	call := func(ctx context.Context, name string, args json.RawMessage) (session.ToolResult, error) {
 		if !declared[name] {
 			return session.ToolResult{}, fmt.Errorf("%s is not declared in call_tools (plugin.toml)", name)
+		}
+		var role port.RoutineRole
+		if roleOf != nil {
+			role = roleOf(name)
+		} else if dry {
+			// Observation handlers have no live tool environment.
+			switch name {
+			case "bash":
+				role = port.JobLaunch
+			case "wait_for":
+				role = port.JobWait
+			case "bash_output":
+				role = port.JobOutput
+			}
+		}
+		if (name == "wait_for" && role != port.JobWait) || (name == "bash_output" && role != port.JobOutput) {
+			return session.ToolResult{}, errors.New("job binding unavailable")
+		}
+		if role == port.JobWait || role == port.JobOutput {
+			var a struct{ Job, ID, Condition string }
+			if json.Unmarshal(args, &a) != nil || a.Condition != "" {
+				return session.ToolResult{}, errors.New("only job lookups are allowed")
+			}
+			id := a.Job
+			if role == port.JobOutput {
+				id = a.ID
+			}
+			if _, ok := issued.Load(id); !ok {
+				return session.ToolResult{}, errors.New("job was not issued by this script")
+			}
 		}
 		var matchDir string
 		if readerScopes != nil {
@@ -188,6 +221,18 @@ func (p *plugin) bridgeRunScript(L *lua.LState) int {
 			}
 			dryMu.Lock()
 			dryCalls = append(dryCalls, rec)
+			if !res.IsError {
+				if role == port.JobLaunch {
+					var a struct{ Background bool }
+					if json.Unmarshal(args, &a) == nil && a.Background {
+						res.Background = true
+						res.BackgroundJobID = fmt.Sprintf("dry_job_%d", len(dryCalls))
+						issued.Store(res.BackgroundJobID, true)
+					}
+				} else if role == port.JobWait {
+					res.JobOutcome = "succeeded"
+				}
+			}
 			dryMu.Unlock()
 			return res, nil
 		}
@@ -204,6 +249,9 @@ func (p *plugin) bridgeRunScript(L *lua.LState) int {
 		}
 		if !measureExplore || name != "explore" {
 			result, err := host(ctx, name, args)
+			if role == port.JobLaunch && err == nil && !result.IsError && result.Background && result.BackgroundJobID != "" {
+				issued.Store(result.BackgroundJobID, true)
+			}
 			if matchDir != "" && err == nil && !result.IsError {
 				files := scopedSearchFiles(readerWorkdir, matchDir, name, result.Content)
 				matchedMu.Lock()
@@ -542,12 +590,20 @@ func execScript(parent context.Context, call toolCaller, note func(string), para
 			args = raw
 		}
 		fire(map[string]any{"phase": "start", "tool": name, "batch": 0, "index": 1, "size": 1})
-		text, ok := toolText(call(ctx, name, args))
+		withMetadata := L.Get(3) == lua.LTrue
+		res, err := call(ctx, name, args)
+		text, ok := toolText(res, err)
 		fire(map[string]any{"phase": "end", "tool": name, "batch": 0, "index": 1, "size": 1, "ok": ok})
 		if !ok {
 			return fail(L, text)
 		}
 		L.Push(lua.LString(text))
+		// Opt in so print(call_tool(...)) keeps its single result.
+		if withMetadata {
+			L.Push(lua.LNil)
+			L.Push(goToLua(L, map[string]any{"id": res.BackgroundJobID, "outcome": res.JobOutcome}))
+			return 3
+		}
 		return 1
 	}))
 	S.SetGlobal("progress", S.NewFunction(func(L *lua.LState) int {

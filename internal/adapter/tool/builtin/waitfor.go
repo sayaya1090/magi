@@ -81,7 +81,11 @@ func (WaitFor) Execute(ctx context.Context, raw json.RawMessage, env port.ToolEn
 	deadline := time.Now().Add(time.Duration(timeout) * time.Second)
 	woke := messageArrived(env)
 	if j := strings.TrimSpace(a.Job); j != "" {
-		return waitForJob(ctx, env, j, deadline, time.Duration(interval)*time.Second), nil
+		result := waitForJob(ctx, env, j, deadline, time.Duration(interval)*time.Second)
+		if !result.IsError && result.JobOutcome == "" {
+			result.JobOutcome = "pending"
+		}
+		return result, nil
 	}
 
 	start := time.Now()
@@ -330,7 +334,12 @@ func waitForJob(ctx context.Context, env port.ToolEnv, id string, deadline time.
 			}
 			// A job that ended on its own is REPORTED, not judged: a non-zero exit is an answer to
 			// what was asked, not an error in the asking. The caller reads the status line.
-			return okText("", body)
+			result := okText("", body)
+			result.JobOutcome = "succeeded"
+			if job.Killed || job.Exit != 0 {
+				result.JobOutcome = "failed"
+			}
+			return result
 		}
 		if time.Now().After(deadline) || ctx.Err() != nil {
 			elapsed := time.Since(start).Round(time.Second)

@@ -61,6 +61,7 @@ func installBridge(p *plugin) {
 	L.SetField(t, "recent_tool_steps", L.NewFunction(p.bridgeRecentToolSteps))
 	L.SetField(t, "run_script", L.NewFunction(p.bridgeRunScript))
 	scriptFeatures := L.NewTable()
+	scriptFeatures.RawSetString("job_binding", lua.LTrue)
 	scriptFeatures.RawSetString("file_fixture", lua.LTrue)
 	scriptFeatures.RawSetString("explore_read_scope", lua.LTrue)
 	scriptFeatures.RawSetString("explore_request_limit", lua.LTrue)

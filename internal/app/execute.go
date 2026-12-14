@@ -234,6 +234,8 @@ func (a *App) gateStaleAnchor(ctx context.Context, s session.Session, actor even
 
 // ToolObservation associates a completion with the dispatch that scheduled it.
 type ToolObservation struct {
+	RoutineRole                      port.RoutineRole
+	JobOutcome                       string
 	ElapsedMS                        int64
 	ResultBytes                      int
 	InventoryRead, InventoryProduced string // workspace-scoped identities for the observed inventory edge
@@ -278,22 +280,22 @@ func observedCallRefs(workdir string, args, output json.RawMessage) (string, str
 // Background job numbers restart with the daemon.
 var jobObserverSalt = rand.Text()
 
-func observedJobRef(tool string, args json.RawMessage, res session.ToolResult) string {
+func observedJobRef(role port.RoutineRole, args json.RawMessage, res session.ToolResult) string {
 	if res.IsError {
 		return ""
 	}
 	var id string
-	switch tool {
-	case "bash":
+	switch role {
+	case port.JobLaunch:
 		if res.Background {
 			id = res.BackgroundJobID
 		}
-	case "wait_for", "bash_output":
+	case port.JobWait, port.JobOutput:
 		var input struct{ Job, ID string }
 		if json.Unmarshal(args, &input) != nil {
 			return ""
 		}
-		if tool == "wait_for" {
+		if role == port.JobWait {
 			id = strings.TrimSpace(input.Job)
 		} else {
 			id = input.ID
@@ -346,6 +348,12 @@ type toolDispatch struct {
 // learns is worth little without what it was doing when it learned it, and the experience store had
 // no way to know. See the Propose closure below.
 func (a *App) executeTool(ctx context.Context, s session.Session, agent AgentSpec, depth int, actor event.Actor, tc *session.ToolCall, guard *runGuard, turnTask string) {
+	a.executeToolLive(ctx, s, agent, depth, actor, tc, guard, turnTask, nil)
+}
+
+// The child event log deliberately omits runtime job handles. Pass them
+// directly to the script that made the call, without parsing display text.
+func (a *App) executeToolLive(ctx context.Context, s session.Session, agent AgentSpec, depth int, actor event.Actor, tc *session.ToolCall, guard *runGuard, turnTask string, live *session.ToolResult) {
 	observationStart := time.Now()
 	sid := s.ID
 	workdir := s.Workdir
@@ -711,7 +719,21 @@ func (a *App) executeTool(ctx context.Context, s session.Session, agent AgentSpe
 			}, run)
 		}
 	}
+	// Script children have no model turn of their own. Relay waits and
+	// follow-up job tools to the conversation that can use them.
+	conversation := sid
+	if tc.Parent != "" {
+		a.mu.Lock()
+		if parent := a.stateLocked(sid).relayParent; parent != "" {
+			conversation = parent
+		}
+		a.mu.Unlock()
+	}
 	res, err := tool.Execute(ctx, tc.Args, port.ToolEnv{
+		RoutineRole: func(name string) port.RoutineRole {
+			t, _ := a.tools.Get(name)
+			return port.ToolMetaOf(t).RoutineRole
+		},
 		FileExperiment: fileExperiment,
 		ExploreComparison: func(ctx context.Context, run func(context.Context, port.ExploreComparison)) error {
 			return a.exploreComparison(ctx, workdir, run)
@@ -729,7 +751,7 @@ func (a *App) executeTool(ctx context.Context, s session.Session, agent AgentSpe
 				openedMu.Unlock()
 			})
 		},
-		PromptArrived:     func() <-chan struct{} { return a.promptArrived(sid) },
+		PromptArrived:     func() <-chan struct{} { return a.promptArrived(conversation) },
 		ObserveBackground: observeBackground,
 		StartBackground:   startBackground,
 		SessionID:         sid,
@@ -834,7 +856,7 @@ func (a *App) executeTool(ctx context.Context, s session.Session, agent AgentSpe
 	}
 	res.CallID = tc.CallID
 	if tc.Name == "bash" && !res.IsError && res.Background {
-		a.activateTools(sid, []string{"bash_output", "bash_input", "bash_kill", "wait_for"})
+		a.activateTools(conversation, []string{"bash_output", "bash_input", "bash_kill", "wait_for"})
 	}
 	var producedInventory string
 	if tc.Parent == "" && depth == 0 && !agent.Trial && guard != nil {
@@ -988,6 +1010,10 @@ func (a *App) executeTool(ctx context.Context, s session.Session, agent AgentSpe
 	if dispatch.grouped {
 		priorInventory = dispatch.inventory
 	}
+	if live != nil {
+		live.BackgroundJobID = res.BackgroundJobID
+		live.JobOutcome = res.JobOutcome
+	}
 	observation := ToolObservation{InventoryRead: inventoryIdentity(workdir, priorInventory), InventoryProduced: inventoryIdentity(workdir, producedInventory), InventoryItems: inventoryItemDigests(workdir, priorInventory), CallID: tc.CallID, Background: res.Background}
 	if dispatch, ok := ctx.Value(toolDispatchKey{}).(toolDispatch); ok && dispatch.call == tc {
 		observation.AuthoredModel, observation.AuthoredTokens = dispatch.authoredModel, dispatch.authoredTokens
@@ -1004,7 +1030,9 @@ func (a *App) executeTool(ctx context.Context, s session.Session, agent AgentSpe
 		if tc.Name == "bash" && !res.IsError && !res.Background {
 			observation.InputRefs, observation.OutputRefs = observedCallRefs(s.Workdir, tc.Args, res.Content)
 		}
-		observation.JobRef = observedJobRef(tc.Name, tc.Args, res)
+		observation.RoutineRole = port.ToolMetaOf(tool).RoutineRole
+		observation.JobOutcome = res.JobOutcome
+		observation.JobRef = observedJobRef(observation.RoutineRole, tc.Args, res)
 		if tc.Name == "glob" || tc.Name == "grep" {
 			observation.GlobItems = observedSearchItems(s.Workdir, tc.Name, res)
 		}

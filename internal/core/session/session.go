@@ -149,6 +149,7 @@ type ToolCall struct {
 type ToolResult struct {
 	// Background means the call launched work; success is confirmed by a later tool.background fact.
 	Background      bool            `json:"background,omitempty"`
+	JobOutcome      string          `json:"-"` // live completion only: succeeded, failed, or pending
 	BackgroundJobID string          `json:"-"` // issued by the local job registry, used only by the live observer
 	CallID          string          `json:"callId"`
 	Content         json.RawMessage `json:"content"`

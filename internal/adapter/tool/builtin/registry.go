@@ -176,3 +176,9 @@ func withheldHere() []port.Tool {
 	}
 	return []port.Tool{PortOwner{}}
 }
+
+// These roles connect typed live results to later arguments. Script
+// permissions still come from the manifest, agent and tool policy.
+func (Bash) Meta() port.ToolMetadata       { return port.ToolMetadata{RoutineRole: port.JobLaunch} }
+func (WaitFor) Meta() port.ToolMetadata    { return port.ToolMetadata{RoutineRole: port.JobWait} }
+func (BashOutput) Meta() port.ToolMetadata { return port.ToolMetadata{RoutineRole: port.JobOutput} }

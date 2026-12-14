@@ -512,6 +512,7 @@ type FileExperimentRunner interface {
 
 // ToolEnv carries per-execution context and capabilities granted to a tool.
 type ToolEnv struct {
+	RoutineRole func(string) RoutineRole
 	// ExploreComparison pins the source for the duration of the callback.
 	ExploreComparison func(context.Context, func(context.Context, ExploreComparison)) error
 
@@ -1182,6 +1183,8 @@ type TrialVerification struct {
 // nothing to add does not implement MetaTool and gets the zero value, which is the behaviour every
 // built-in has always had.
 type ToolMetadata struct {
+	// RoutineRole describes a result binding. It grants no permission.
+	RoutineRole RoutineRole
 	// Subagent marks a tool that runs a child agent. It puts the tool in the /subagents list and,
 	// unless the tool also declares ReadOnlyChildren, forces it to run alone: a child writes files,
 	// and the parent's guard captures each file's before/after around an edit, which is only
@@ -1218,6 +1221,14 @@ type ToolMetadata struct {
 	// weight to every request the main agent makes.
 	Internal bool
 }
+
+type RoutineRole string
+
+const (
+	JobLaunch RoutineRole = "job_launch"
+	JobWait   RoutineRole = "job_wait"
+	JobOutput RoutineRole = "job_output"
+)
 
 // MetaTool is implemented by a Tool that carries metadata. Type-asserted where it matters.
 type MetaTool interface {

@@ -13,7 +13,7 @@
 -- (waiting, running, done, failed). No fixed words travel: the screen says "start" in its language.
 local SUBAGENT = { explore = true, hand_off = true, s2_compare = true, s2_checkpoint = true }
 local HARNESS = {
-  recall_memory = true, recall_context = true, remember = true, search_sessions = true,
+  wait_for = true, bash_output = true, recall_memory = true, recall_context = true, remember = true, search_sessions = true,
   s2_search = true, s2_report = true, s2_validate = true,
   companions = true, companion_can = true, companion_call = true, rate_handoff = true,
   diagram = true, todowrite = true, schedule = true, label = true, council = true,
@@ -167,6 +167,7 @@ Run one Lua script that calls tools for you, as a subagent no model drives: only
 
 In the script:
 - call_tool(name, args) runs a tool and returns its text, or nil and the reason. Open tools: read, grep, glob, list, explore, recall_memory, bash, edit, multiedit, write. Each call follows the conversation's permission mode, as the model's own call would: one the person must approve is asked in the conversation and the script waits for the answer; a refusal comes back as nil and the reason. glob and list return a JSON array: json_decode it.
+- For background jobs, local text,err,job=call_tool("bash",{command=cmd,background=true},true). Use call_tool("wait_for",{job=job.id,timeout=30},true) for metadata.outcome (succeeded, failed or pending). It and bash_output({id=job.id}) accept only IDs issued here. Never restart a pending job.
 - judge(question, choices_or_schema) returns a validated value or nil and an error. Use Lua for exact rules. Only send the evidence needed for an ambiguous decision.
 - call_all({ {name, args}, ... }) runs several calls at the same time (at most 8 at once) and returns { {ok=true, text=} or {ok=false, error=} } in the order asked; one failure does not stop the rest.
 - call_graph({{id="a", tool="glob", args={pattern="docs/*.md"}}, {id="b", tool="read", after={"a"}, args={path="README.md"}}, ...}) runs tasks once their named predecessors succeed. Declare predecessors first. Independent safe calls overlap; a task with multiple predecessors joins their branches. The call returns output by task ID, or stops the script after a failure and skips its dependents.
@@ -189,17 +190,17 @@ Use it for loops, filtering and many reads whose contents you do not need to see
 -- the tool list changed, shows all three in the conversation's permission prompt (magi.approve). What
 -- was approved is kept by fingerprint in this plugin's store, so it survives a restart. Approving the
 -- routine grants nothing else — each call the script makes passes the permission gate as before, and
--- run_script refuses any tool outside the approved list. This version runs read-only routines only.
+-- run_script refuses any tool outside the approved list.
 local READ_ONLY = { read = true, grep = true, glob = true, list = true, explore = true, recall_memory = true }
 local AUTO_READERS = { read = true, grep = true, glob = true, list = true }
 local AUTO_ROUTINE_LIMIT = 20
 -- The tools a routine may call: this plugin's call_tools. Those that may write run one at a time
 -- (run_script serial), and each still passes its own permission gate.
-local CALLABLE = { judge = true, read = true, grep = true, glob = true, list = true, explore = true, recall_memory = true,
+local CALLABLE = { wait_for = true, bash_output = true, judge = true, read = true, grep = true, glob = true, list = true, explore = true, recall_memory = true,
   bash = true, edit = true, multiedit = true, write = true }
 local WRITES = { bash = true, edit = true, multiedit = true, write = true }
 -- Calls that carry a judgement (or are routines themselves): a stretch to repeat ends at them.
-local JUDGE = { judge = true, ask_user = true, council = true, todowrite = true, route_interjection = true, remember = true,
+local JUDGE = { wait_for = true, bash_output = true, judge = true, ask_user = true, council = true, todowrite = true, route_interjection = true, remember = true,
   label = true, hand_off = true, rate_handoff = true, skill = true, diagram = true, recall_context = true,
   run_routine = true, routine_catalog = true, dummy_plug = true, routine_improve = true, routine_history = true, routine_autoimprove = true, routine_compare_writes = true, routine_compare_explore = true, routine_trace_path = true, routine_task_families = true, routine_compare_trace_policy = true }
 local CANDIDATE_AFTER = 3
@@ -674,6 +675,12 @@ local function routine_usage(description, schema, source)
     output = "Text printed by the routine; output is bounded by run_routine's output limit.",
     errors = "Missing, unknown or mistyped inputs are rejected. Each tool call uses the current permission policy."
   }
+  if source=="verified job wait v1" then
+    usage.when="Start a new noninteractive command when you need its exit status but may need to resume waiting. For an existing job use wait_for directly."
+    usage.output="Fresh job ID, completion status and last 4000 bytes of output on exit."
+    usage.errors=usage.errors.." A nonzero exit fails the run. If pending, use wait_for with the printed ID. Do not relaunch."
+    usage.example={command="printf done",wait_seconds=10}
+  end
   if description:match("^Shell pipeline:") or description:match("^Conditional shell workflow:") then
     usage.output="Bash result with exit status and command output; tool failures are reported to the caller."
   end
@@ -1510,7 +1517,7 @@ function RV.learnScript(script, seq)
   if not magi.script_template or #seq<2 or #script<120 or #script>32768 then return end
   local tools, seen={},{}
   for _,tool in ipairs(seq) do
-    if not CALLABLE[tool] or tool=="judge" or tool=="explore" then return end
+    if not CALLABLE[tool] or tool=="wait_for" or tool=="bash_output" or tool=="judge" or tool=="explore" then return end
     if not seen[tool] then tools[#tools+1]=tool; seen[tool]=true end
   end
   local code,args=magi.script_template(script)
@@ -2172,6 +2179,54 @@ do
     return entry
   end
 
+  -- The graph partitions evidence by command shape. All qualifying shapes
+  -- share one procedure because the binding, not the command, is reusable.
+  local function learn_job(entry,launch,wait,trace,sid)
+    if launch.role~="job_launch" or wait.role~="job_wait" or not launch.job_shape
+      or not launch.order_known or not wait.order_known or launch.counted
+      or not launch.response or not wait.response or launch.response==wait.response
+      or wait.outcome~="succeeded" then return end
+    launch.counted=true
+    if entry.last_issued==launch.issued_job then return end
+    entry.last_issued=launch.issued_job
+    entry.successes=(entry.successes or 0)+1
+    if entry.successes<2 then return end
+    local name="flow-background-job"
+    if not has_routine_file(name) then
+      local script=[[
+local seconds=input.wait_seconds or 30
+assert(seconds>=1 and seconds<=45 and seconds%1==0,"wait_seconds must be an integer from 1 to 45")
+assert(input.command:find("%S"),"empty command")
+local _,err,job=call_tool("bash",{command=input.command,background=true},true)
+assert(job and job.id~="",err or "no job ID")
+print("job",job.id)
+local text,problem,status=call_tool("wait_for",{job=job.id,timeout=seconds,interval=1},true)
+assert(text,problem)
+print(status.outcome,text)
+if status.outcome=="pending" then error("Resume with wait_for on "..job.id..". Do not restart.") end
+assert(status.outcome=="succeeded","job "..job.id.." "..status.outcome)
+]]
+      local tools={"bash","wait_for"}
+      local _,err,replay=magi.run_script('local input={command="printf done"}\n'..script,{dry=true,tools=tools})
+      if err or #replay~=2 or replay[2].tool~="wait_for" or not magi.json_decode(replay[2].args).job then return end
+      local def={script=script,tools=tools,terms=entry.common_terms,
+        inputs=magi.json_encode({type="object",required={"command"},properties={
+          command={type="string",description="New noninteractive shell command to start once"},
+          wait_seconds={type="number",description="Wait 1 to 45 whole seconds, default 30"}}})}
+      local path=save_routine(name,"Start a background command and wait for its exit status and log tail in one call",
+        def,"verified job wait v1","replayed a synthetic launch and checked the issued handle",false,false,false)
+      if not path then return end
+      RV.record(name,{launch,wait})
+      magi.log("[routine] saved "..path)
+    end
+    local ok,r=pcall(load_routine,name)
+    if not ok or not r or stored(context_key(name)).digest~=r.file_sha256 then return end
+    entry.routine=name
+    trace.direct=trace.direct or {}
+    trace.direct[name]=true
+    RV.refine(name,entry,sid)
+  end
+
   graph_observe = function(trace,sid)
     local calls,call = trace.calls,trace.calls[#trace.calls]
     if not call.ok or not (call.pipe_graphs or call.glob_source or call.job_source or (call.tool=="read" and call.file_digest)) then return end
@@ -2203,7 +2258,7 @@ do
         if parent and parent.n<c.n and parent.ok then links[#links+1]={ancestor(parent),kind} end
       end
       first=math.min(first,c.n)
-      prior[c.n]=node(graph,c.tool..":"..(c.shell_pattern or ""),c.tool,links)
+      prior[c.n]=node(graph,c.tool..":"..(c.job_shape or c.shell_pattern or ""),c.tool,links)
       return prior[c.n]
     end
     for _,kind in ipairs({"file","glob","job"}) do
@@ -2214,6 +2269,7 @@ do
       local root=node(graph,call.tool..":"..(call.shell_pattern or ""),call.tool,parents)
       local entry=index_graph(state,slice(graph,root),sid,first,call,trace)
       updated=entry~=nil
+      if entry and sources.job then learn_job(entry,sources.job,call,trace,sid) end
       if entry and sources.glob then
         local loop="auto-t"..magi.sha256(sources.glob.tool.."-each-read-v1"):sub(1,8)
         if has_routine_file(loop) then entry.routine=loop end
@@ -2336,10 +2392,12 @@ magi.on("tool_finished", function(ev)
       file_digest = magi.sha256(magi.workdir() .. "\0" .. args.path)
     end
   end
-  local issued_job, job_source
+  local issued_job, job_source, job_shape
   if ev.job_ref and ev.job_ref ~= "" then
     if ev.tool == "bash" and ev.background == "true" then
       issued_job = ev.job_ref
+      local ok,args=pcall(magi.json_decode,ev.args or "")
+      if ok and type(args)=="table" and not args.pty then job_shape=shell_pattern(ev.args) end
     elseif ev.tool == "wait_for" or ev.tool == "bash_output" then
       for i = #t.calls, 1, -1 do
         if t.calls[i].issued_job == ev.job_ref then job_source = t.calls[i].n; break end
@@ -2419,7 +2477,8 @@ magi.on("tool_finished", function(ev)
     result_source=source, output_refs=ev.output_refs,
     pipe_graphs=pipe_graphs and #pipe_graphs>0 and pipe_graphs or nil, shell_pattern = pattern, shell_verb = verb, file_digest = file_digest, glob_source = glob_source,
     inventory_read = ev.inventory_read ~= "" and ev.inventory_read or nil, inventory_produced = ev.inventory_produced ~= "" and ev.inventory_produced or nil,
-    issued_job = issued_job, job_source = job_source,
+    issued_job = issued_job, job_source = job_source, role=(issued_job or job_source) and ev.routine_role or nil, outcome=job_source and ev.job_outcome or nil,
+    job_shape=job_shape,
     call_id = ev.call_id, parallel_batch = ev.parallel_batch, parallel_size = tonumber(ev.parallel_size),
     response = (ev.response_id or "") ~= "" and ev.response_id or nil,
     order_known = ev.order_known == "true" and (ev.parallel_batch or "") == "" }
@@ -3185,7 +3244,9 @@ local SKILL_MARK = "source: routine-skill"
 -- whether a second call needs a fresh argument or a value from the first result.
 local function skill_structure(r)
   local source, desc = r.source or "", r.description or ""
-  if source:match("^verified result path ") then
+  if source=="verified job wait v1" then
+    return "Pass the current command once. The harness binds the new ID to wait_for, so no model turn is needed to copy it."
+  elseif source:match("^verified result path ") then
     return "Give the first call's arguments once. The routine derives every later input and prints only the final result."
   elseif source:match("^verified code template ") then
     return "Supply only the current inputs. Reuse the tested Lua control flow and printed result without rewriting the script."
@@ -3455,6 +3516,9 @@ magi.register_tool{
     for _, t in ipairs(r.tools) do
       if r.status == "auto-review" and not AUTO_READERS[t] then return "automatic routines only support file readers", true end
       if WRITES[t] then writes[#writes + 1] = t end
+    end
+    if r.source=="verified job wait v1" and not (magi.script_features and magi.script_features.job_binding) then
+      return "job binding needs an updated magi host; nothing ran",true
     end
     local bad = check_inputs(r.inputs, a.args)
     if bad then return "routine " .. r.name .. ": " .. bad, true end

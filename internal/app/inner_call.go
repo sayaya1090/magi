@@ -38,7 +38,8 @@ func (a *App) callInner(ctx context.Context, s session.Session, agent AgentSpec,
 	}
 	call := &session.ToolCall{CallID: "inner_" + newID(), Name: name, Args: args, Parent: outer.CallID}
 	a.appendPart(ctx, s.ID, actor, "m_"+newID(), session.RoleAssistant, session.Part{ID: "p_" + newID(), Kind: session.PartToolCall, ToolCall: call})
-	a.executeTool(ctx, s, agent, depth, actor, call, guard, turnTask)
+	var live session.ToolResult
+	a.executeToolLive(ctx, s, agent, depth, actor, call, guard, turnTask, &live)
 	evs, err := a.store.Read(context.WithoutCancel(ctx), s.ID, 0)
 	if err != nil {
 		return session.ToolResult{}, fmt.Errorf("%s ran but its result could not be read back: %w", name, err)
@@ -49,6 +50,8 @@ func (a *App) callInner(ctx context.Context, s session.Session, agent AgentSpec,
 		}
 		var d event.PartAppendedData
 		if json.Unmarshal(evs[i].Data, &d) == nil && d.Part.ToolResult != nil && d.Part.ToolResult.CallID == call.CallID {
+			d.Part.ToolResult.BackgroundJobID = live.BackgroundJobID
+			d.Part.ToolResult.JobOutcome = live.JobOutcome
 			return *d.Part.ToolResult, nil
 		}
 	}

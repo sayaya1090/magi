@@ -426,13 +426,13 @@ func TestRoutineLearnsGlobResultLoopAcrossDifferentCounts(t *testing.T) {
 
 func TestRoutineTraceLinksIssuedJobAcrossTurns(t *testing.T) {
 	r := newRoutineRig(t, t.TempDir(), routineFile)
-	ref := observedJobRef("bash", nil, session.ToolResult{Background: true, BackgroundJobID: "bg_7"})
+	ref := observedJobRef(port.JobLaunch, nil, session.ToolResult{Background: true, BackgroundJobID: "bg_7"})
 	r.fire("tool_finished", "tool", "bash", "background", "true", "ok", "true", "job_ref", ref)
 	r.fire("user_message", "text", "inspect results")
 	for _, tc := range []struct{ name, args string }{
 		{"wait_for", `{"job":"bg_8"}`}, {"bash_output", `{"id":"bg_7"}`}, {"wait_for", `{"job":"bg_7"}`},
 	} {
-		r.fire("tool_finished", "tool", tc.name, "ok", "true", "order_known", "true", "job_ref", observedJobRef(tc.name, json.RawMessage(tc.args), session.ToolResult{}))
+		r.fire("tool_finished", "tool", tc.name, "ok", "true", "order_known", "true", "job_ref", observedJobRef(map[string]port.RoutineRole{"wait_for": port.JobWait, "bash_output": port.JobOutput}[tc.name], json.RawMessage(tc.args), session.ToolResult{}))
 	}
 	if err := r.command(t, "routine-trace"); err != nil {
 		t.Fatal(err)

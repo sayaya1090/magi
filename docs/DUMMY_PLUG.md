@@ -112,7 +112,7 @@ this filter is a second guard; it was the only one before `0d483d59d`.
 ## 5. Safety rules
 
 - **Declared tools only.** The manifest lists what scripts may call: `read`, `grep`, `glob`, `list`,
-  `explore`, `recall_memory`, `bash`, `edit`, `multiedit`, `write` (`plugins/dummy-plug/plugin.toml:6`). A call to anything else is
+  `explore`, `recall_memory`, `judge`, `bash`, `wait_for`, `bash_output`, `edit`, `multiedit`, `write` (`plugins/dummy-plug/plugin.toml:7`). A call to anything else is
   refused before it reaches the host. A plugin that lists one of its own tools is refused at load
   (`internal/adapter/plugin/lua/host.go:434`).
 - **The conversation's permission, not a script's own.** A script runs for the conversation that
@@ -297,7 +297,7 @@ Automatic discovery saves a reusable routine after a dry check. A/B improvement 
   `multiedit` and `write`. Its approval prompt names the writing tools (`writes`); approving lets the
   routine run, not write: each write still passes its own permission gate (in `ask` mode it asks), and
   the writing tools run one at a time (`run_script`'s `serial`). A tool outside `call_tools`
-  (`coding_task`, `wait_for`, …) cannot be in a routine.
+  (`coding_task`, `bash_kill`, …) cannot be in a routine.
 - **Traces and drafts.** `/routine-trace` lists up to 300 recent calls with their number, turn,
   tool and success status. The trace stores no arguments or message text.
   `/routine-draft <name> <from>-<to>` saves a draft with one argument object per step
@@ -450,7 +450,13 @@ The dry check uses synthetic inputs and verifies the expected tool calls before 
 
 The harness keeps up to 16 `glob` or `grep` results per session in the current workspace. For `grep` it deduplicates files in first-hit order over at most 64 rows. It compares the workspace-salted hashes of 2–64 returned paths with later reads, across up to 2,048 calls and eight turn changes. `/routine-trace` shows the source glob number beside a matching read. The link is inferred from the path. If several pending searches contain that path, the harness drops those observations. A matching edit or write also disqualifies a search, as does a matching read that fails, runs in parallel, uses extra arguments or arrives out of order. Two complete observations of different lengths, such as three files and five files, establish the loop. On reuse, supply the current subdirectory and pattern in `args.search`. Approval covers that search and the files it returns.
 
-The trace also connects `wait_for(job)` and `bash_output(id)` to the background `bash` call that issued the job. The harness looks back through the last 300 calls in that session and compares a daemon-specific digest of the job ID. These links appear in `/routine-trace`. Only the glob and read pattern above produces a loop from these observations.
+The trace also connects `wait_for(job)` and `bash_output(id)` to the background `bash` call that issued the job. The harness looks back through the last 300 calls in that session and compares a daemon-specific digest of the job ID. These links appear in `/routine-trace`. The calls can span turns and need not be adjacent.
+
+Two different noninteractive jobs with the same shell shape qualify for `flow-background-job` when a later model response uses `wait_for` to confirm exit code zero for each job. Unordered calls, duplicate waits, log reads, timeouts and unsuccessful exits do not count. The plugin checks repetition per shape and saves one shared procedure. The procedure stores neither past commands nor job IDs.
+
+For a new job pass `{"name":"flow-background-job","args":{"command":"printf done","wait_seconds":10}}` to `run_routine`. The first run asks for routine approval. Each tool still checks permission. The harness passes the fresh ID to the wait, saving the model response that would copy it. The wait defaults to 30 seconds and accepts 1 to 45 seconds. On exit it returns status and up to 4,000 bytes of trailing output. A timeout or user message ends the wait with `pending`. Resume with `wait_for` in the conversation using the printed ID. Do not relaunch the job.
+
+In Lua, `local text, err, meta = call_tool(name, args, true)` exposes `meta.id` on launch and `meta.outcome` on wait. Script calls to `wait_for` and `bash_output` accept only IDs issued in this script run. Shell conditions are unavailable in script waits. See `internal/app/routine_job_test.go` for discovery, skill publication, permission denial and interruption tests.
 
 #### Explicit search and automatic recall
 
