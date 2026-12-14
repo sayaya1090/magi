@@ -49,6 +49,8 @@
 
 ## 제안서 (Proposals)
 
+- [전문 세션의 분기, 재사용, 증거 전달](proposals/specialized-sessions.ko.md)
+
 `docs/proposals/` 디렉터리에는 특정 시점에 검토된 설계 제안서들이 보존되어 있습니다. 현행 사양 규격이 아니며, 기능 도입 배경이나 설계 변경 이유를 확인할 때 참고합니다.
 
 
