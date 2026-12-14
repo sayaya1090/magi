@@ -42,7 +42,9 @@ type Store struct {
 	// forever, so a browser watching a live run showed a transcript frozen at the moment it
 	// connected. Observed exactly that way. Comparing this against the file size on each Read
 	// turns "the only writer" into "the only writer I know of".
-	read map[session.SessionID]int64
+	read        map[session.SessionID]int64
+	identity    map[session.SessionID]os.FileInfo
+	readerViews map[session.SessionID]*readerView
 	// used is the last-access tick of each cached session, and tick the counter that stamps it.
 	// The cache is an LRU capped at cacheCap: without a bound it held the full parsed transcript of
 	// every session this process ever read for its whole lifetime — and the loop re-reads its own
@@ -66,13 +68,15 @@ const cacheCap = 256
 // The first Append loads that session's last sequence before assigning new numbers.
 func New(root string) (*Store, error) {
 	s := &Store{
-		root:    root,
-		listing: make(map[string]listingEntry),
-		seqs:    make(map[session.SessionID]int64),
-		paths:   make(map[session.SessionID]string),
-		cache:   make(map[session.SessionID][]event.Event),
-		read:    make(map[session.SessionID]int64),
-		used:    make(map[session.SessionID]uint64),
+		root:        root,
+		identity:    make(map[session.SessionID]os.FileInfo),
+		readerViews: make(map[session.SessionID]*readerView),
+		listing:     make(map[string]listingEntry),
+		seqs:        make(map[session.SessionID]int64),
+		paths:       make(map[session.SessionID]string),
+		cache:       make(map[session.SessionID][]event.Event),
+		read:        make(map[session.SessionID]int64),
+		used:        make(map[session.SessionID]uint64),
 	}
 	if err := s.index(); err != nil {
 		return nil, err
@@ -229,8 +233,9 @@ func (s *Store) Append(ctx context.Context, sid session.SessionID, evs ...event.
 		s.cache[sid] = append(c, evs...)
 		// The cache now reflects the bytes just written, so the next Read must not treat them as
 		// somebody else's tail and parse them a second time.
-		if size, err := fileSize(path); err == nil {
-			s.read[sid] = size
+		if info, err := f.Stat(); err == nil {
+			s.identity[sid] = info
+			s.read[sid] = info.Size()
 			s.warmCacheLocked(sid) // a write is an access — keep the active session at the top
 		} else {
 			s.dropCacheLocked(sid) // cannot say what the cache reflects — make the next Read reload
@@ -293,6 +298,18 @@ func (s *Store) sessionPath(workdir string, sid session.SessionID) string {
 func (s *Store) Read(ctx context.Context, sid session.SessionID, fromSeq int64) ([]event.Event, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	evs, err := s.logLocked(sid)
+	if err != nil {
+		return nil, err
+	}
+	if _, known := s.paths[sid]; !known {
+		return nil, nil
+	}
+	return filterFrom(evs, fromSeq), nil
+}
+
+// logLocked returns borrowed storage. Do not expose its backing array.
+func (s *Store) logLocked(sid session.SessionID) ([]event.Event, error) {
 	path, known := s.paths[sid]
 	if !known {
 		// A session this process has never heard of is not necessarily a session that does not
@@ -310,9 +327,15 @@ func (s *Store) Read(ctx context.Context, sid session.SessionID, fromSeq int64) 
 	// record an offset past events that were never parsed, and those events would be skipped for
 	// good. Recording a size that is too SMALL only costs re-reading a few lines, which the seq
 	// filter below then discards.
-	size, statErr := fileSize(path)
+	info, statErr := os.Stat(path)
+	var size int64
+	if statErr == nil {
+		size = info.Size()
+	}
+	prev := s.identity[sid]
 	switch {
-	case !warm || statErr != nil || size < s.read[sid]:
+	case !warm || statErr != nil || prev == nil || !os.SameFile(prev, info) || size < s.read[sid] || (size == s.read[sid] && !prev.ModTime().Equal(info.ModTime())):
+		delete(s.readerViews, sid)
 		// Cold, unreadable, or shorter than what the cache holds — the last of those is a compact
 		// or a rewind by another process, where the tail is not a tail of what we have.
 		loaded, err := readFile(path, 0)
@@ -342,13 +365,16 @@ func (s *Store) Read(ctx context.Context, sid session.SessionID, fromSeq int64) 
 	// A read is an access. Touch even the no-op case (size unchanged): the session is being looked
 	// at, which is what should keep it warm and evict something colder instead. cache[sid] is set on
 	// every branch that reaches here, so this both stamps it and holds the cache to its cap.
+	s.identity[sid] = info
 	s.warmCacheLocked(sid)
-	return filterFrom(evs, fromSeq), nil
+	return evs, nil
 }
 
 // dropCacheLocked forgets a session's cached log — its events, the byte offset they reflect, and its
 // recency tick — together, so `used` never outlives `cache`. The caller MUST hold s.mu.
 func (s *Store) dropCacheLocked(sid session.SessionID) {
+	delete(s.identity, sid)
+	delete(s.readerViews, sid)
 	delete(s.cache, sid)
 	delete(s.read, sid)
 	delete(s.used, sid)
@@ -409,15 +435,6 @@ func (s *Store) locate(sid session.SessionID) (string, bool) {
 		}
 	}
 	return "", false
-}
-
-// fileSize is the log's length in bytes, or 0 if it cannot be stat'd.
-func fileSize(path string) (int64, error) {
-	fi, err := os.Stat(path)
-	if err != nil {
-		return 0, err
-	}
-	return fi.Size(), nil
 }
 
 // readFrom parses the complete lines starting at byte offset off, and returns the offset just past
