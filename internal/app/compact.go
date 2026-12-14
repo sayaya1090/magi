@@ -133,7 +133,7 @@ func (a *App) maybeCompact(ctx context.Context, s session.Session, agent AgentSp
 	// is best effort: reaching the original budget still suffices to avoid a summarizer call.
 	headroom := scaleKeep(min(budget/3, messageBudget/2), scale)
 	elided := false
-	if n, covered := a.elideResultsToTarget(ctx, s, actor, evs, over, over+headroom); n > 0 {
+	if n, covered := a.elideResultsToTarget(ctx, s, actor, evs, msgs, over, over+headroom); n > 0 {
 		elided = true
 		if covered {
 			return true
@@ -194,21 +194,22 @@ func (a *App) toolReadOnly(name string) bool {
 // tool result: the model wrote down what it learned, so the raw bytes are redundant as well as
 // re-derivable. An undigested result is left for the fold, whose summary supplies the digestion.
 func (a *App) elideRecentResults(ctx context.Context, s session.Session, actor event.Actor, evs []event.Event, overTokens int) (int, bool) {
-	return a.elideResultsToTarget(ctx, s, actor, evs, overTokens, overTokens)
+	return a.elideResultsToTarget(ctx, s, actor, evs, reconstruct(evs), overTokens, overTokens)
 }
 
-func (a *App) elideResultsToTarget(ctx context.Context, s session.Session, actor event.Actor, evs []event.Event, overTokens, target int) (int, bool) {
+func (a *App) elideResultsToTarget(ctx context.Context, s session.Session, actor event.Actor, evs []event.Event, msgs []session.Message, overTokens, target int) (int, bool) {
 	if overTokens <= 0 {
 		return 0, true
 	}
 	already := map[string]bool{}
 	// A previous fold already hid old raw results. Do not count those bytes as
 	// reclaimed from the current model context or mark them elided for no gain.
-	activeResults := map[string]bool{}
-	for _, m := range reconstruct(evs) {
+	// A stored result may only occupy a short preview in the model request.
+	activeResults := map[string]int{}
+	for _, m := range msgs {
 		for _, p := range m.Parts {
 			if p.ToolResult != nil {
-				activeResults[p.ToolResult.CallID] = true
+				activeResults[p.ToolResult.CallID] = len(p.ToolResult.Content)
 			}
 		}
 	}
@@ -236,7 +237,7 @@ func (a *App) elideResultsToTarget(ctx context.Context, s session.Session, actor
 				if p.ToolCall != nil {
 					toolOf[p.ToolCall.CallID] = p.ToolCall.Name
 				}
-				if p.ToolResult != nil && activeResults[p.ToolResult.CallID] {
+				if p.ToolResult != nil && activeResults[p.ToolResult.CallID] > 0 {
 					results = append(results, cand{p.ToolResult.CallID, len(p.ToolResult.Content)})
 					lastResult = p.ToolResult.CallID
 				}
@@ -250,7 +251,7 @@ func (a *App) elideResultsToTarget(ctx context.Context, s session.Session, actor
 	for i := len(results) - 1; i >= 0; i-- {
 		c := results[i]
 		if c.callID == lastResult || c.callID == "" || already[c.callID] ||
-			!digested[c.callID] || c.bytes < elideMinBytes {
+			!digested[c.callID] || activeResults[c.callID] < elideMinBytes {
 			continue
 		}
 		d, _ := json.Marshal(event.ResultElidedData{CallID: c.callID, Bytes: c.bytes})
@@ -258,7 +259,7 @@ func (a *App) elideResultsToTarget(ctx context.Context, s session.Session, actor
 			break
 		}
 		already[c.callID] = true
-		saved += c.bytes / 4
+		saved += activeResults[c.callID] / 4
 		n++
 		if saved >= target {
 			break
@@ -270,7 +271,7 @@ func (a *App) elideResultsToTarget(ctx context.Context, s session.Session, actor
 		var reads []cand
 		for _, c := range results {
 			if c.callID == lastResult || c.callID == "" || already[c.callID] ||
-				c.bytes < elideLookMinBytes || !a.toolReadOnly(toolOf[c.callID]) {
+				activeResults[c.callID] < elideLookMinBytes || !a.toolReadOnly(toolOf[c.callID]) {
 				continue
 			}
 			reads = append(reads, c)
@@ -285,7 +286,7 @@ func (a *App) elideResultsToTarget(ctx context.Context, s session.Session, actor
 				break
 			}
 			already[c.callID] = true
-			saved += c.bytes / 4
+			saved += activeResults[c.callID] / 4
 			n++
 			looks++
 		}

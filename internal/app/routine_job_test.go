@@ -218,3 +218,53 @@ func TestRoutineJobWithForegroundCheck(t *testing.T) {
 		t.Fatalf("lost handle after failure: %s", out)
 	}
 }
+
+func TestRoutineJobWithOrderedChecks(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX commands")
+	}
+	r := newRoutineRig(t, t.TempDir(), routineFile)
+	r.a.plat = platform.OS{}
+	observe := func(id, cmd, resp, ordered, ok string, reverse bool) {
+		r.fire("tool_finished", "tool", "bash", "args", `{"command":"`+cmd+`","background":true}`, "background", "true", "order_known", "true", "ok", "true", "response_id", id, "job_ref", id, "routine_role", "job_launch")
+		shell := func() {
+			r.fire("tool_finished", "tool", "bash", "args", `{"command":"`+cmd+` check"}`, "response_id", id, "ok", "true", "order_known", "true")
+		}
+		if !reverse {
+			shell()
+		}
+		r.fire("tool_finished", "tool", "read", "args", `{"path":"`+id+`.txt"}`, "response_id", resp, "ok", ok, "order_known", ordered)
+		if reverse {
+			shell()
+		}
+		r.fire("tool_finished", "tool", "wait_for", "response_id", id+"-end", "order_known", "true", "ok", "true", "routine_role", "job_wait", "job_ref", id, "job_outcome", "succeeded")
+	}
+	name := "flow-background-job-with-bash-read"
+	path := filepath.Join(r.s.Workdir, ".magi", "routines", name, "routine.md")
+	observe("first", "echo old", "first", "true", "true", false)
+	observe("second", "echo old", "other", "true", "true", false)
+	observe("third", "echo old", "third", "false", "true", false)
+	observe("fourth", "echo old", "fourth", "true", "false", false)
+	observe("fifth", "echo old", "fifth", "true", "true", true)
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("merged incompatible observations", err)
+	}
+	observe("sixth", "printf new", "sixth", "true", "true", false)
+	data, err := os.ReadFile(path)
+	if err != nil || strings.Contains(string(data), "echo old") || strings.Contains(string(data), "sixth.txt") {
+		t.Fatal(err, string(data), r.logs.text())
+	}
+	args := map[string]any{"command": "printf job-result", "during1": "printf check", "wait_seconds": 2}
+	run := func(id string) (string, bool) {
+		out, _, bad := r.call(t, id, "run_routine", map[string]any{"name": name, "args": args}, "allow")
+		return out, bad
+	}
+	if out, bad := run("missing"); !bad || strings.Contains(out, "bg_") {
+		t.Fatalf("missing check launched job: %s", out)
+	}
+	args["during2"] = map[string]any{"path": "notes.txt"}
+	out, bad := run("valid")
+	if bad || !strings.Contains(out, "hello") || !strings.Contains(out, "job-result") || !strings.Contains(out, "check") || strings.Index(out, "during1") >= strings.Index(out, "during2") || strings.Index(out, "during2") >= strings.Index(out, "succeeded") {
+		t.Fatal(out)
+	}
+}

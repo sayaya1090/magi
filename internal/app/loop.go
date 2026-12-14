@@ -1120,6 +1120,11 @@ func (a *App) buildStepRequest(ctx context.Context, tc turnCtx, evs []event.Even
 	// Context-aware auto-compaction (M6): if the assembled context exceeds the model's
 	// window budget, summarize older turns and re-read. Measure against sys+vol so the
 	// trigger still accounts for the volatile block (it's only used for sizing here).
+	var previews resultPreviews
+	if !agent.preserveContext && canPreview(specs, available) {
+		previews = make(resultPreviews)
+		previews.apply(raw)
+	}
 	if a.maybeCompact(ctx, s, agent, agentActor, evs, raw, sys+"\n\n"+vol) {
 		// What a recall re-hydrated may have just been shed again, so "already recalled this topic
 		// this turn — use what was returned earlier" would point at content that is no longer here.
@@ -1130,6 +1135,9 @@ func (a *App) buildStepRequest(ctx context.Context, tc turnCtx, evs []event.Even
 	}
 
 	msgs := reconstruct(a.liveEvents(sid, evs))
+	if previews != nil {
+		previews.apply(msgs)
+	}
 	if a.cfg.Council != nil {
 		if a.councilFor(sid) != nil {
 			vol += "\nCouncil is enabled for work performed in this turn. Declare completed tool work with the council tool. For an ordinary conversational answer with no tool work, answer directly and end without council. Prior turns do not make this turn a work task."

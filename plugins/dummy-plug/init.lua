@@ -168,6 +168,7 @@ Run one Lua script that calls tools for you, as a subagent no model drives: only
 In the script:
 - call_tool(name, args) runs a tool and returns its text, or nil and the reason. Open tools: read, grep, glob, list, explore, recall_memory, bash, edit, multiedit, write. Each call follows the conversation's permission mode, as the model's own call would: one the person must approve is asked in the conversation and the script waits for the answer; a refusal comes back as nil and the reason. glob and list return a JSON array: json_decode it.
 - For background jobs, local text,err,job=call_tool("bash",{command=cmd,background=true},true). Use call_tool("wait_for",{job=job.id,timeout=30},true) for metadata.outcome (succeeded, failed or pending). It and bash_output({id=job.id}) accept only IDs issued here. Never restart a pending job.
+- local lines,count=select_lines(text,literal,limit) keeps the first matching lines (default 20, 0 for count only, max 100) and counts all matches. Filter large results before printing.
 - judge(question, choices_or_schema) returns a validated value or nil and an error. Use Lua for exact rules. Only send the evidence needed for an ambiguous decision.
 - call_all({ {name, args}, ... }) runs several calls at the same time (at most 8 at once) and returns { {ok=true, text=} or {ok=false, error=} } in the order asked; one failure does not stop the rest.
 - call_graph({{id="a", tool="glob", args={pattern="docs/*.md"}}, {id="b", tool="read", after={"a"}, args={path="README.md"}}, ...}) runs tasks once their named predecessors succeed. Declare predecessors first. Independent safe calls overlap; a task with multiple predecessors joins their branches. The call returns output by task ID, or stops the script after a failure and skips its dependents.
@@ -692,8 +693,8 @@ local function routine_usage(description, schema, source)
     errors = "Missing, unknown or mistyped inputs are rejected. Each tool call uses the current permission policy."
   }
   if (source or ""):match("^verified job work ") then
-    usage.when=description..". Both inputs must be known up front and safe to overlap. Do not use if the check needs job output or conflicts with its writes."
-    usage.output="Job ID, up to 4000 bytes from the check, exit status and job log tail."
+    usage.when=description..". All inputs must be known up front and safe to overlap. Do not use if the check needs job output or conflicts with its writes."
+    usage.output="Job ID, up to 4000 bytes across checks, exit status and job log tail."
     usage.errors=usage.errors.." On check failure or pending wait, use the printed ID to inspect the job. Do not relaunch."
   elseif source=="verified job wait v1" then
     usage.when="Start a new noninteractive command when you need its exit status but may need to resume waiting. For an existing job use wait_for directly."
@@ -2247,7 +2248,9 @@ do
   end
 
   local function job_procedure(entry,launch,wait,middle)
-    local work=middle and middle.tool
+    local labels={}
+    for _,step in ipairs(middle or {}) do labels[#labels+1]=step.tool end
+    local work=middle and table.concat(labels,"-")
     local name="flow-background-job"..(work and "-with-"..work or "")
     if not has_routine_file(name) then
       local tools,required={"bash","wait_for"},{"command"}
@@ -2259,21 +2262,31 @@ do
       local example={command="printf done"}
       local validation,check="",""
       if work then
-        local shell=work=="bash"
-        if not shell then tools[#tools+1]=work end
-        required[2]="during"
-        properties.during={type=shell and "string" or "object",
-          description=shell and "Independent foreground command, timeout 10 seconds" or "Known "..work.." arguments"}
-        description="Start a background job, run an independent "..work.." check, then wait for that job"
+        description="Start a background job, check "..table.concat(labels," then ")..", then wait for that job"
         source="verified job work "..work
-        example.during=shell and "printf check" or {path="docs",pattern="example"}
-        validation=shell and 'assert(type(input.during)=="string" and input.during:find("%S"),"missing foreground command")\n'
-          or 'assert(type(input.during)=="table" and next(input.during),"missing tool arguments")\n'
-        local args=shell and "{command=input.during,timeout=10}" or "input.during"
-        check=string.format("local value,issue=call_tool(%q,%s)\n",work,args)..[[
-assert(value,issue)
-print("during",value:sub(1,4000),#value>4000 and "[truncated]" or "")
-]]
+        local declared={bash=true}
+        local shells=0
+        for _,tool in ipairs(labels) do if tool=="bash" then shells=shells+1 end end
+        local seconds=math.floor(10/math.max(1,shells))
+        for i,tool in ipairs(labels) do
+          local key=#labels==1 and "during" or "during"..i
+          local shell=tool=="bash"
+          if not declared[tool] then tools[#tools+1]=tool; declared[tool]=true end
+          required[#required+1]=key
+          properties[key]={type=shell and "string" or "object",
+            description=shell and "Independent foreground command, timeout "..seconds.." seconds" or "Known "..tool.." arguments"}
+          example[key]=shell and "printf check" or {path="docs",pattern="example"}
+          local arg="input."..key
+          local test=shell and (arg..':find("%S")') or ("next("..arg..")")
+          validation=validation..'assert('..test..',"missing '..key..'")\n'
+          local args=shell and "{command="..arg..",timeout="..seconds.."}" or arg
+          check=check..string.format([=[do
+  local value,issue=call_tool(%q,%s)
+  assert(value,issue)
+  print(%q,value:sub(1,%d),#value>%d and "[truncated]" or "")
+end
+]=],tool,args,key,math.floor(4000/#labels),math.floor(4000/#labels))
+        end
       end
       local script=validation..[[
 local seconds=input.wait_seconds or 30
@@ -2291,13 +2304,18 @@ assert(status.outcome=="succeeded","job "..job.id.." "..status.outcome)
 ]]
       local setup=string.format("local input=json_decode(%q)\n",magi.json_encode(example))
       local _,err,replay=magi.run_script(setup..script,{dry=true,tools=tools})
-      if err or #replay~=(work and 3 or 2) or (work and replay[2].tool~=work)
-        or replay[#replay].tool~="wait_for" or not magi.json_decode(replay[#replay].args).job then return end
+      if err or #replay~=#labels+2 or replay[#replay].tool~="wait_for" or not magi.json_decode(replay[#replay].args).job then return end
+      local calls={launch}
+      for i,tool in ipairs(labels) do
+        if replay[i+1].tool~=tool then return end
+        calls[#calls+1]=middle[i]
+      end
+      calls[#calls+1]=wait
       local def={script=script,tools=tools,terms=entry.common_terms,
         inputs=magi.json_encode({type="object",required=required,properties=properties})}
       local path=save_routine(name,description,def,source,"replayed a synthetic launch and checked the issued handle",false,false,false)
       if not path then return end
-      RV.record(name,work and {launch,middle,wait} or {launch,wait})
+      RV.record(name,calls)
       magi.log("[routine] saved "..path)
     end
     local ok,r=pcall(load_routine,name)
@@ -2317,13 +2335,22 @@ assert(status.outcome=="succeeded","job "..job.id.." "..status.outcome)
     entry.successes=(entry.successes or 0)+1
     -- Only a step authored alongside launch was known before its result.
     -- Preserve the observed order. No conclusion about file independence follows.
-    local middle=trace.calls[#trace.calls-1]
+    local middle,labels={},{}
+    local width=wait.n-launch.n-1
     local work
-    if middle and middle.n==launch.n+1 and wait.n==middle.n+1 and launch.turn==wait.turn
-      and middle.response==launch.response and middle.ok and middle.order_known and middle.job_work then
-      entry.work=entry.work or {}
-      entry.work[middle.tool]=(entry.work[middle.tool] or 0)+1
-      if entry.work[middle.tool]>=2 then work=middle.tool end
+    if width>=1 and width<=3 and launch.turn==wait.turn then
+      for i=1,width do
+        local step=trace.calls[#trace.calls-width+i-1]
+        if not step or step.n~=launch.n+i or step.turn~=launch.turn or step.response~=launch.response
+          or not step.ok or not step.order_known or not step.job_work then break end
+        middle[i],labels[i]=step,step.tool
+      end
+      if #middle==width then
+        local key=table.concat(labels,"-")
+        entry.work=entry.work or {}
+        entry.work[key]=(entry.work[key] or 0)+1
+        work=entry.work[key]>=2
+      end
     end
     if entry.successes<2 then return end
     local name=job_procedure(entry,launch,wait)
@@ -3400,7 +3427,7 @@ local SKILL_MARK = "source: routine-skill"
 local function skill_structure(r)
   local source, desc = r.source or "", r.description or ""
   if source:match("^verified job work ") then
-    return "Pass command and during together. The check runs while the job is active, then the harness waits on its ID."
+    return "Supply command and all check inputs up front. Checks run in order before waiting on the new job ID."
   elseif source=="verified job wait v1" then
     return "Pass the current command once. The harness binds the new ID to wait_for, so no model turn is needed to copy it."
   elseif source:match("^verified result path ") then

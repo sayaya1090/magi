@@ -28,6 +28,9 @@ func (a *App) recallContext(ctx context.Context, sid session.SessionID, query st
 	if err != nil {
 		return "", err
 	}
+	if outputTopicPattern.MatchString(query) {
+		return recallOutput(evs, query, guard)
+	}
 	var shards []event.ContextShard
 	for _, e := range evs {
 		if e.Type != event.TypeCompaction {

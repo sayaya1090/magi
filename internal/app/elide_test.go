@@ -327,10 +327,22 @@ func TestAutoElisionLeavesBestEffortHeadroom(t *testing.T) {
 				elideText(t, "t2", "second result explained"),
 				elidePart(t, "newest", big, session.RoleTool),
 			)
-			n, covered := a.elideResultsToTarget(context.Background(), session.Session{ID: sid}, event.Actor{}, evs, 900, tt.target)
+			n, covered := a.elideResultsToTarget(context.Background(), session.Session{ID: sid}, event.Actor{}, evs, reconstruct(evs), 900, tt.target)
 			if n != tt.want || !covered {
 				t.Fatalf("elided %d, covered=%t; want %d and covered", n, covered, tt.want)
 			}
 		})
+	}
+}
+
+func TestElisionCountsOnlyVisiblePreviewBytes(t *testing.T) {
+	a, sid := elideApp(t)
+	evs := seed(t, a, sid, elidePart(t, "old", strings.Repeat("x", 16000), session.RoleTool),
+		elideText(t, "t", "explained"), elidePart(t, "latest", "done", session.RoleTool))
+	msgs := reconstruct(evs)
+	msgs[0].Parts[0].ToolResult.Content = []byte(strings.Repeat("x", 2400))
+	n, covered := a.elideResultsToTarget(context.Background(), session.Session{ID: sid}, event.Actor{}, evs, msgs, 900, 900)
+	if n != 1 || covered {
+		t.Fatalf("elided %d, covered=%v", n, covered)
 	}
 }

@@ -578,6 +578,31 @@ func execScript(parent context.Context, call toolCaller, note func(string), para
 		out.WriteString(line)
 		return 0
 	}))
+	S.SetGlobal("select_lines", S.NewFunction(func(L *lua.LState) int {
+		text, literal := L.CheckString(1), L.CheckString(2)
+		limit := L.OptInt(3, 20)
+		if literal == "" || strings.ContainsAny(literal, "\r\n") || limit < 0 || limit > 100 {
+			L.RaiseError("select_lines requires a nonempty literal and a limit from 0 to 100")
+			return 0
+		}
+		count := 0
+		var selected []string
+		for line := range strings.SplitSeq(text, "\n") {
+			if ctx.Err() != nil {
+				L.RaiseError("select_lines cancelled")
+				return 0
+			}
+			if strings.Contains(line, literal) {
+				count++
+				if count <= limit {
+					selected = append(selected, line)
+				}
+			}
+		}
+		L.Push(lua.LString(strings.Join(selected, "\n")))
+		L.Push(lua.LNumber(count))
+		return 2
+	}))
 	S.SetGlobal("bind_shell_operand", S.NewFunction(bindShellOperand))
 	S.SetGlobal("call_tool", S.NewFunction(func(L *lua.LState) int {
 		name := L.CheckString(1)
