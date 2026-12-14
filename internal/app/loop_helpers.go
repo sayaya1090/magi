@@ -98,6 +98,7 @@ func seedPromptIdx(evs []event.Event, deferred map[string]bool) int {
 // counting it here too would make the generic re-run fire in a loop — the "consecutive
 // requests keep getting recalled" bug — instead of letting the queue drain it once.
 func hasUnansweredPrompt(evs []event.Event, deferred map[string]bool) bool {
+	evs = dropResurfacedOrigins(evs)
 	abandoned := abandonedPromptIDs(evs)
 	ui, lastOpen := -1, -1 // lastOpen = highest index of a still-open (unanswered, non-deferred) prompt
 	answeredThrough := -1  // highest prompt index a later agent reply covered

@@ -973,7 +973,14 @@ func (a *App) rereadWithoutUnscannedSteers(ctx context.Context, sid session.Sess
 // ActorUser prompts so seedPromptIdx returns -1 and the latest user text drives the turn.
 func (a *App) seedTurnTask(ctx context.Context, tc turnCtx, evs []event.Event) (string, int) {
 	sid := tc.s.ID
+	// Later scans count raw appends. Select work from the logical prompts
+	// but keep the raw watermark so existing copies never look like new input.
 	entries := userPromptEntries(evs)
+	baseline := len(entries)
+	if current := dropResurfacedOrigins(evs); len(current) != len(evs) {
+		evs = current
+		entries = userPromptEntries(evs)
+	}
 	var turnTask string
 	if tc.depth == 0 && !a.cfg.Workflow {
 		if seed := seedPromptIdx(evs, a.deferredInterjectIDs(sid)); seed >= 0 && seed < len(entries) {
@@ -991,7 +998,7 @@ func (a *App) seedTurnTask(ctx context.Context, tc turnCtx, evs []event.Event) (
 	} else {
 		turnTask = lastUserPromptText(evs) // the prompt that drove this turn
 	}
-	return turnTask, len(entries) // baseline; a later rise is a mid-turn interjection
+	return turnTask, baseline // baseline; a later rise is a mid-turn interjection
 }
 
 // detectInterjections handles a mid-turn user interjection (a new genuine user prompt appeared

@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"strconv"
@@ -21,7 +22,9 @@ type entry struct {
 // reconstruct rebuilds the conversation from a session's event log. A compaction
 // event replaces all messages with seq <= ReplacesUpToSeq by a single system
 // summary, while messages newer than that boundary are preserved.
-func reconstruct(evs []event.Event) []session.Message { return rebuild(evs, false) }
+func reconstruct(evs []event.Event) []session.Message {
+	return rebuild(dropResurfacedOrigins(evs), false)
+}
 
 // reconstructWhole is the same conversation with NOTHING dropped: every message that was ever
 // said, and a note where the model's memory of them folded.
@@ -313,35 +316,45 @@ func abandonedDeferrals(evs []event.Event) map[string]bool {
 	return out
 }
 
-// dropResurfacedOrigins removes the ORIGINAL prompt event of any queued interjection
-// that was later re-emitted (linked via ResurfacedFrom). Applied to display/resume
-// views only (SessionState): the re-emitted copy sits next to its answer at the back
-// of the stream, so dropping the stranded original leaves a single query paired with
-// its answer instead of a duplicate. Order and seqs of the remaining events are
-// preserved. Turn logic (which uses reconstruct directly) is unaffected.
+// A failed turn can leave multiple siblings and generations of one queued
+// request in the ledger. Keep the last occurrence of each original message
+// ID. Identical text from separately submitted prompts remains independent.
+// Sequence numbers and the durable ledger are unchanged.
 func dropResurfacedOrigins(evs []event.Event) []event.Event {
-	var origins map[string]bool
+	var roots, latest map[string]string
 	for _, e := range evs {
-		if e.Type != event.TypePromptSubmitted {
+		if e.Type != event.TypePromptSubmitted || !bytes.Contains(e.Data, []byte(`"resurfacedFrom"`)) {
 			continue
 		}
 		var d event.PromptSubmittedData
-		if json.Unmarshal(e.Data, &d) == nil && d.ResurfacedFrom != "" {
-			if origins == nil {
-				origins = map[string]bool{}
-			}
-			origins[d.ResurfacedFrom] = true
+		if json.Unmarshal(e.Data, &d) != nil || d.ResurfacedFrom == "" || d.MessageID == "" {
+			continue
 		}
+		if roots == nil {
+			roots = map[string]string{}
+			latest = map[string]string{}
+		}
+		root := roots[d.ResurfacedFrom]
+		if root == "" {
+			root = d.ResurfacedFrom
+			roots[root] = root
+		}
+		roots[d.MessageID] = root
+		latest[root] = d.MessageID
 	}
-	if len(origins) == 0 {
+	if roots == nil {
 		return evs
 	}
 	out := make([]event.Event, 0, len(evs))
 	for _, e := range evs {
 		if e.Type == event.TypePromptSubmitted {
-			var d event.PromptSubmittedData
-			if json.Unmarshal(e.Data, &d) == nil && origins[d.MessageID] {
-				continue
+			var d struct {
+				MessageID string `json:"messageId"`
+			}
+			if json.Unmarshal(e.Data, &d) == nil {
+				if root := roots[d.MessageID]; root != "" && latest[root] != d.MessageID {
+					continue
+				}
 			}
 		}
 		out = append(out, e)

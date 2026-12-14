@@ -318,6 +318,8 @@ func (a *App) compactNow(ctx context.Context, s session.Session, agent AgentSpec
 
 // compactNowHeld is the fold itself; the caller holds the session's compaction lock.
 func (a *App) compactNowHeld(ctx context.Context, s session.Session, agent AgentSpec, actor event.Actor, evs []event.Event) bool {
+	// Resolve copies across the entire log before cutting it at the fold boundary.
+	evs = dropResurfacedOrigins(evs)
 	// Find the boundary: keep the last keepRecentEvents fact events verbatim.
 	factSeqs := make([]int64, 0, len(evs))
 	for _, e := range evs {
