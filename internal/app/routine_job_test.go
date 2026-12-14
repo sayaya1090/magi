@@ -170,3 +170,51 @@ func TestRoutineJobLookupsRequireLocalLaunch(t *testing.T) {
 		}
 	}
 }
+
+func TestRoutineJobWithForegroundCheck(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX commands")
+	}
+	r := newRoutineRig(t, t.TempDir(), routineFile)
+	r.a.plat = platform.OS{}
+	observe := func(id, tool, resp, ok string) {
+		r.fire("tool_finished", "tool", "bash", "args", `{"command":"printf earlier","background":true}`, "background", "true", "order_known", "true", "ok", "true", "response_id", id, "job_ref", id, "routine_role", "job_launch")
+		args := `{"command":"printf earlier-check"}`
+		if tool == "read" {
+			args = `{"path":"notes.txt"}`
+		}
+		r.fire("tool_finished", "tool", tool, "args", args, "ok", ok, "order_known", "true", "response_id", resp)
+		r.fire("tool_finished", "tool", "wait_for", "response_id", id+"-wait", "order_known", "true", "ok", "true", "routine_role", "job_wait", "job_ref", id, "job_outcome", "succeeded")
+	}
+	observe("one", "bash", "one", "true")
+	observe("two", "bash", "other-response", "true")
+	observe("three", "bash", "three", "false")
+	observe("four", "read", "four", "true")
+	name := "flow-background-job-with-bash"
+	path := filepath.Join(r.s.Workdir, ".magi", "routines", name, "routine.md")
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("learned across failure, response or tool boundary", err)
+	}
+	observe("five", "bash", "five", "true")
+	observe("six", "read", "six", "true")
+	data, err := os.ReadFile(path)
+	if err != nil || strings.Contains(string(data), "earlier") {
+		t.Fatal(err, string(data), r.logs.text())
+	}
+	run := func(id, tool string, during any) (string, bool) {
+		out, _, bad := r.call(t, id, "run_routine", map[string]any{"name": "flow-background-job-with-" + tool, "args": map[string]any{"command": "printf job-result", "during": during, "wait_seconds": 2}}, "allow")
+		return out, bad
+	}
+	for tool, during := range map[string]any{"bash": "printf hello", "read": map[string]any{"path": "notes.txt"}} {
+		out, bad := run("run-"+tool, tool, during)
+		if bad || !strings.Contains(out, "hello") || !strings.Contains(out, "job-result") || strings.Index(out, "during") > strings.Index(out, "succeeded") {
+			t.Fatalf("%s: %s", tool, out)
+		}
+	}
+	if out, bad := run("invalid", "bash", " "); !bad || strings.Contains(out, "bg_") {
+		t.Fatalf("invalid input launched job: %s", out)
+	}
+	if out, bad := run("failed", "bash", "exit 7"); !bad || !strings.Contains(out, "bg_") || strings.Contains(out, "succeeded") {
+		t.Fatalf("lost handle after failure: %s", out)
+	}
+}

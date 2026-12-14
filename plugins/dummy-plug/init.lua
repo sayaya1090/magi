@@ -675,7 +675,11 @@ local function routine_usage(description, schema, source)
     output = "Text printed by the routine; output is bounded by run_routine's output limit.",
     errors = "Missing, unknown or mistyped inputs are rejected. Each tool call uses the current permission policy."
   }
-  if source=="verified job wait v1" then
+  if (source or ""):match("^verified job work ") then
+    usage.when=description..". Both inputs must be known up front and safe to overlap. Do not use if the check needs job output or conflicts with its writes."
+    usage.output="Job ID, up to 4000 bytes from the check, exit status and job log tail."
+    usage.errors=usage.errors.." On check failure or pending wait, use the printed ID to inspect the job. Do not relaunch."
+  elseif source=="verified job wait v1" then
     usage.when="Start a new noninteractive command when you need its exit status but may need to resume waiting. For an existing job use wait_for directly."
     usage.output="Fresh job ID, completion status and last 4000 bytes of output on exit."
     usage.errors=usage.errors.." A nonzero exit fails the run. If pending, use wait_for with the printed ID. Do not relaunch."
@@ -2179,6 +2183,64 @@ do
     return entry
   end
 
+  local function job_procedure(entry,launch,wait,middle)
+    local work=middle and middle.tool
+    local name="flow-background-job"..(work and "-with-"..work or "")
+    if not has_routine_file(name) then
+      local tools,required={"bash","wait_for"},{"command"}
+      local properties={
+        command={type="string",description="New noninteractive shell command to start once"},
+        wait_seconds={type="number",description="Wait 1 to 45 whole seconds, default 30"}}
+      local description="Start a background command and wait for its exit status and log tail in one call"
+      local source="verified job wait v1"
+      local example={command="printf done"}
+      local validation,check="",""
+      if work then
+        local shell=work=="bash"
+        if not shell then tools[#tools+1]=work end
+        required[2]="during"
+        properties.during={type=shell and "string" or "object",
+          description=shell and "Independent foreground command, timeout 10 seconds" or "Known "..work.." arguments"}
+        description="Start a background job, run an independent "..work.." check, then wait for that job"
+        source="verified job work "..work
+        example.during=shell and "printf check" or {path="docs",pattern="example"}
+        validation=shell and 'assert(type(input.during)=="string" and input.during:find("%S"),"missing foreground command")\n'
+          or 'assert(type(input.during)=="table" and next(input.during),"missing tool arguments")\n'
+        local args=shell and "{command=input.during,timeout=10}" or "input.during"
+        check=string.format("local value,issue=call_tool(%q,%s)\n",work,args)..[[
+assert(value,issue)
+print("during",value:sub(1,4000),#value>4000 and "[truncated]" or "")
+]]
+      end
+      local script=validation..[[
+local seconds=input.wait_seconds or 30
+assert(seconds>=1 and seconds<=45 and seconds%1==0,"wait_seconds must be an integer from 1 to 45")
+assert(input.command:find("%S"),"empty command")
+local _,err,job=call_tool("bash",{command=input.command,background=true},true)
+assert(job and job.id~="",err or "no job ID")
+print("job",job.id)
+]]..check..[[
+local text,problem,status=call_tool("wait_for",{job=job.id,timeout=seconds,interval=1},true)
+assert(text,problem)
+print(status.outcome,text)
+if status.outcome=="pending" then error("Resume with wait_for on "..job.id..". Do not restart.") end
+assert(status.outcome=="succeeded","job "..job.id.." "..status.outcome)
+]]
+      local setup=string.format("local input=json_decode(%q)\n",magi.json_encode(example))
+      local _,err,replay=magi.run_script(setup..script,{dry=true,tools=tools})
+      if err or #replay~=(work and 3 or 2) or (work and replay[2].tool~=work)
+        or replay[#replay].tool~="wait_for" or not magi.json_decode(replay[#replay].args).job then return end
+      local def={script=script,tools=tools,terms=entry.common_terms,
+        inputs=magi.json_encode({type="object",required=required,properties=properties})}
+      local path=save_routine(name,description,def,source,"replayed a synthetic launch and checked the issued handle",false,false,false)
+      if not path then return end
+      RV.record(name,work and {launch,middle,wait} or {launch,wait})
+      magi.log("[routine] saved "..path)
+    end
+    local ok,r=pcall(load_routine,name)
+    if ok and r and stored(context_key(name)).digest==r.file_sha256 then return name end
+  end
+
   -- A fresh command is supplied in full. Only the launch -> wait binding
   -- repeats, so the executable and its operands do not partition evidence.
   local function learn_job(entry,launch,wait,trace,sid)
@@ -2190,38 +2252,21 @@ do
     if entry.last_issued==launch.issued_job then return end
     entry.last_issued=launch.issued_job
     entry.successes=(entry.successes or 0)+1
-    if entry.successes<2 then return end
-    local name="flow-background-job"
-    if not has_routine_file(name) then
-      local script=[[
-local seconds=input.wait_seconds or 30
-assert(seconds>=1 and seconds<=45 and seconds%1==0,"wait_seconds must be an integer from 1 to 45")
-assert(input.command:find("%S"),"empty command")
-local _,err,job=call_tool("bash",{command=input.command,background=true},true)
-assert(job and job.id~="",err or "no job ID")
-print("job",job.id)
-local text,problem,status=call_tool("wait_for",{job=job.id,timeout=seconds,interval=1},true)
-assert(text,problem)
-print(status.outcome,text)
-if status.outcome=="pending" then error("Resume with wait_for on "..job.id..". Do not restart.") end
-assert(status.outcome=="succeeded","job "..job.id.." "..status.outcome)
-]]
-      local tools={"bash","wait_for"}
-      local _,err,replay=magi.run_script('local input={command="printf done"}\n'..script,{dry=true,tools=tools})
-      if err or #replay~=2 or replay[2].tool~="wait_for" or not magi.json_decode(replay[2].args).job then return end
-      local def={script=script,tools=tools,terms=entry.common_terms,
-        inputs=magi.json_encode({type="object",required={"command"},properties={
-          command={type="string",description="New noninteractive shell command to start once"},
-          wait_seconds={type="number",description="Wait 1 to 45 whole seconds, default 30"}}})}
-      local path=save_routine(name,"Start a background command and wait for its exit status and log tail in one call",
-        def,"verified job wait v1","replayed a synthetic launch and checked the issued handle",false,false,false)
-      if not path then return end
-      RV.record(name,{launch,wait})
-      magi.log("[routine] saved "..path)
+    -- Only a step authored alongside launch was known before its result.
+    -- Preserve the observed order. No conclusion about file independence follows.
+    local middle=trace.calls[#trace.calls-1]
+    local work
+    if middle and middle.n==launch.n+1 and wait.n==middle.n+1 and launch.turn==wait.turn
+      and middle.response==launch.response and middle.ok and middle.order_known and middle.job_work then
+      entry.work=entry.work or {}
+      entry.work[middle.tool]=(entry.work[middle.tool] or 0)+1
+      if entry.work[middle.tool]>=2 then work=middle.tool end
     end
-    local ok,r=pcall(load_routine,name)
-    if not ok or not r or stored(context_key(name)).digest~=r.file_sha256 then return end
-    entry.routine=name
+    if entry.successes<2 then return end
+    local name=job_procedure(entry,launch,wait)
+    if name then entry.routine=name end
+    if work then name=job_procedure(entry,launch,wait,middle) or name end
+    if not name then return end
     trace.direct=trace.direct or {}
     trace.direct[name]=true
     RV.refine(name,entry,sid)
@@ -2393,6 +2438,11 @@ magi.on("tool_finished", function(ev)
     end
   end
   local issued_job, job_source, job_eligible
+  local job_work=AUTO_READERS[ev.tool]
+  if ev.tool=="bash" and ev.background~="true" then
+    local ok,args=pcall(magi.json_decode,ev.args or "")
+    job_work=ok and type(args)=="table" and type(args.command)=="string" and not args.pty and not args.background and args.command:find("%S")~=nil
+  end
   if ev.job_ref and ev.job_ref ~= "" then
     if ev.tool == "bash" and ev.background == "true" then
       issued_job = ev.job_ref
@@ -2480,7 +2530,7 @@ magi.on("tool_finished", function(ev)
     pipe_graphs=pipe_graphs and #pipe_graphs>0 and pipe_graphs or nil, shell_pattern = pattern, shell_verb = verb, file_digest = file_digest, glob_source = glob_source,
     inventory_read = ev.inventory_read ~= "" and ev.inventory_read or nil, inventory_produced = ev.inventory_produced ~= "" and ev.inventory_produced or nil,
     issued_job = issued_job, job_source = job_source, role=(issued_job or job_source) and ev.routine_role or nil, outcome=job_source and ev.job_outcome or nil,
-    job_eligible=job_eligible,
+    job_eligible=job_eligible, job_work=job_work or nil,
     call_id = ev.call_id, parallel_batch = ev.parallel_batch, parallel_size = tonumber(ev.parallel_size),
     response = (ev.response_id or "") ~= "" and ev.response_id or nil,
     order_known = ev.order_known == "true" and (ev.parallel_batch or "") == "" }
@@ -3246,7 +3296,9 @@ local SKILL_MARK = "source: routine-skill"
 -- whether a second call needs a fresh argument or a value from the first result.
 local function skill_structure(r)
   local source, desc = r.source or "", r.description or ""
-  if source=="verified job wait v1" then
+  if source:match("^verified job work ") then
+    return "Pass command and during together. The check runs while the job is active, then the harness waits on its ID."
+  elseif source=="verified job wait v1" then
     return "Pass the current command once. The harness binds the new ID to wait_for, so no model turn is needed to copy it."
   elseif source:match("^verified result path ") then
     return "Give the first call's arguments once. The routine derives every later input and prints only the final result."
@@ -3519,7 +3571,7 @@ magi.register_tool{
       if r.status == "auto-review" and not AUTO_READERS[t] then return "automatic routines only support file readers", true end
       if WRITES[t] then writes[#writes + 1] = t end
     end
-    if r.source=="verified job wait v1" and not (magi.script_features and magi.script_features.job_binding) then
+    if (r.source or ""):match("^verified job ") and not (magi.script_features and magi.script_features.job_binding) then
       return "job binding needs an updated magi host; nothing ran",true
     end
     local bad = check_inputs(r.inputs, a.args)
