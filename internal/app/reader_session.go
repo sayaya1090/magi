@@ -32,7 +32,7 @@ type readerLocker interface {
 }
 type readerRecord struct {
 	Reused                         bool              `json:",omitempty"`
-	Area                           string            `json:",omitempty"`
+	Areas                          []string          `json:",omitempty"`
 	EstimatedUSD                   *float64          `json:",omitempty"`
 	Environment                    string            `json:",omitempty"`
 	FileMetadata                   map[string]string `json:",omitempty"`

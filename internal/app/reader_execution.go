@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -106,8 +106,10 @@ func (a *App) runReader(ctx context.Context, s session.Session, actor event.Acto
 			break
 		}
 		r.Evidence = append(r.Evidence, e.id)
-		if a.cfg.ExportReaderStats && r.Area == "" && e.call.name == "read" && !e.result.IsError && filepath.IsLocal(e.call.args) {
-			r.Area = statKey(s.Workdir, filepath.Dir(e.call.args))
+		if a.cfg.ExportReaderStats && len(r.Areas) < 16 && !e.result.IsError {
+			if area := readerArea(s.Workdir, e.call.name, e.raw); area != "" && !slices.Contains(r.Areas, area) {
+				r.Areas = append(r.Areas, area)
+			}
 		}
 		if stamp := e.fileStamp(s.Workdir); stamp != "" {
 			if r.FileMetadata == nil {
@@ -125,6 +127,7 @@ func (a *App) runReader(ctx context.Context, s session.Session, actor event.Acto
 		r.State = readerInterrupted
 		r.Summary = "Reader access changed during the run"
 		r.Evidence = nil
+		r.Areas = nil
 		r.FileMetadata = nil
 	}
 	if err := a.recordReader(done, r.Child, r); err != nil {

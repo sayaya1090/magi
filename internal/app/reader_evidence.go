@@ -48,6 +48,7 @@ type readerSource struct {
 	call     toolCallBrief
 	result   *session.ToolResult
 	observed time.Time
+	raw      json.RawMessage
 }
 
 // Resolve each observation only within this run. A reused provider call ID
@@ -73,7 +74,7 @@ func readerSources(log []event.Event, r readerRecord) []readerSource {
 			}
 			delete(calls, v.CallID)
 			id := readerHash([]any{r.Child, r.Run, e.Seq, c, v})[:24]
-			rows = append(rows, readerSource{id, e.Seq, toolCallBrief{name: c.Name, args: evidenceArgs(c.Name, c.Args)}, v, e.TS})
+			rows = append(rows, readerSource{id, e.Seq, toolCallBrief{name: c.Name, args: evidenceArgs(c.Name, c.Args)}, v, e.TS, c.Args})
 		}
 	}
 	return rows

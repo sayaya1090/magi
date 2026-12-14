@@ -48,7 +48,7 @@ func TestReaderStatsProjection(t *testing.T) {
 		if err := json.Unmarshal(b, &r); err != nil || r.Version != 1 || r.Tokens == nil || f.Name() != r.Run+".json" || r.At.IsZero() {
 			t.Fatal(string(b), err)
 		}
-		if len(r.Evidence) > 0 && len(r.Area) != 24 {
+		if len(r.Evidence) > 0 && (len(r.Areas) != 1 || len(r.Areas[0]) != 24) {
 			t.Fatal("missing area")
 		}
 		if r.EstimatedUSD == nil {
@@ -89,5 +89,29 @@ func TestReaderStatsOptIn(t *testing.T) {
 	b, err := os.ReadFile(filepath.Join(a.cfg.StoreDir, "reader-stats-v1", statKey(r.Owner, r.Run)+".json"))
 	if err != nil || strings.Contains(string(b), "tokens") || strings.Contains(string(b), "estimated_usd") {
 		t.Fatal(string(b), err)
+	}
+}
+
+func TestReaderStatsInterruptedAndAreas(t *testing.T) {
+	a, _, _ := spawnApp(t, &readerEvidenceLLM{})
+	a.cfg.StoreDir = t.TempDir()
+	a.cfg.ExportReaderStats = true
+	dir := t.TempDir()
+	one := readerArea(dir, "read", json.RawMessage(`{"path":"src/a.go"}`))
+	two := readerArea(dir, "list", json.RawMessage(`{"path":"docs"}`))
+	if one == "" || two == "" || one == two || one != readerArea(dir, "grep", json.RawMessage(`{"pattern":"x in secret","path":"./src"}`)) || two != readerArea(dir, "glob", json.RawMessage(`{"path":"docs","pattern":"*.md"}`)) || readerArea(dir, "read", json.RawMessage(`{"path":"../secret"}`)) != "" {
+		t.Fatal("unstable area")
+	}
+	for _, owner := range []string{"p1", "p2"} {
+		cost := 0.002
+		r := readerRecord{Owner: owner, Areas: []string{one, two}, EstimatedUSD: &cost, readerResult: readerResult{State: readerInterrupted, Run: "run"}}
+		r.Metrics.TokensKnown = true
+		r.Metrics.Input = 123
+		a.publishReaderStat(r)
+		b, err := os.ReadFile(filepath.Join(a.cfg.StoreDir, "reader-stats-v1", statKey(owner, r.Run)+".json"))
+		var got readerStat
+		if err != nil || json.Unmarshal(b, &got) != nil || !got.Interrupted || got.Tokens == nil || *got.Tokens != 123 || got.EstimatedUSD == nil || *got.EstimatedUSD != cost || len(got.Areas) != 2 || got.Areas[0] != one || got.Areas[1] != two {
+			t.Fatal(err, string(b))
+		}
 	}
 }

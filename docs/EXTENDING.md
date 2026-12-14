@@ -956,9 +956,9 @@ For offline replay, set `MAGI_READER_REPLAY` to a platform-separated list of pro
 
 #### Reader statistics for NERV
 
-NERV sets `MAGI_READER_STATS=1` and an absolute `MAGI_DATA_DIR` for its persistent workspace sessions. Export is off by default. After the parent records a completed turn or a request for input, MAGI writes one file to `$MAGI_DATA_DIR/reader-stats-v1/<run>.json`. A retry cannot overwrite the file. If the write fails, the reader still returns its result and the report may undercount.
+NERV sets `MAGI_READER_STATS=1` and an absolute `MAGI_DATA_DIR` for its persistent workspace sessions. Export is off by default. After the parent records a completed turn, a request for input or an interruption, MAGI writes one file to `$MAGI_DATA_DIR/reader-stats-v1/<run>.json`. A retry cannot overwrite the file. If the write fails, the reader still returns its result and the report may undercount.
 
-Version 1 records UTC time, reuse (`resume` or `answer`), and 24-digit hexadecimal hashes for the run, reader, question, first successful relative file read’s directory and up to eight evidence references. A fork starts a separate reader. Hashes let the report group observations within a parent. They confer no access to the text. MAGI includes total input and output tokens when known and `estimated_usd` when both model rates are available. This estimate ignores cache discounts.
+Version 1 records UTC time, reuse (`resume` or `answer`), and 24-digit hexadecimal hashes for the run, reader, question, and up to eight evidence references. A fork starts a separate reader. MAGI hashes up to 16 distinct directories per turn from successful reads and the search roots of grep, glob and list. Area hashes stay stable across parents at the same workspace path. Interrupted runs contribute reported usage. Hashes confer no access to the text. MAGI includes total input and output tokens when known and `estimated_usd` when both model rates are available. This estimate ignores cache discounts.
 
 #### `isolated_children` — the same bargain for children that write
 
