@@ -770,6 +770,22 @@ func execScript(parent context.Context, call toolCaller, note func(string), para
 
 	// Keep dispatch, permissions, fixtures and child history identical to call_tool.
 	if err := S.DoString(pipelineRunner + `
+function call_each(items, tool, args_for)
+  assert(type(items)=="table" and #items<=64 and type(tool)=="string" and tool~="" and type(args_for)=="function","call_each expects a list, tool and function")
+  local n=#items
+  for i in pairs(items) do
+    assert(type(i)=="number" and i%1==0 and i>=1 and i<=n,"call_each expects a dense list")
+  end
+  local calls={}
+  for i=1,n do
+    assert(items[i]~=nil,"call_each expects a dense list")
+    local args=args_for(items[i],i)
+    assert(type(args)=="table","call_each expects argument tables")
+    calls[i]={tool,args}
+  end
+  if n==0 then return {} end
+  return assert(call_all(calls))
+end
 function judge(question, contract)
 		local args = {question = question}
 		if type(contract) ~= "table" then return nil, "judge requires choices or schema" end

@@ -498,3 +498,30 @@ func TestRoutineSkillCollisionPreservesAuthoredFile(t *testing.T) {
 		t.Fatalf("authored skill changed: %s (%v)", b, err)
 	}
 }
+
+func TestMeasuredCostBreaksRoutineOverlap(t *testing.T) {
+	r := newRoutineRig(t, t.TempDir(), routineFile)
+	short := learnSeq(t, r, "short", "grep", "read")
+	long := learnSeq(t, r, "long", "grep", "read", "read", "read", "read")
+	if idx := routineIndex(t, r, "initial"); !strings.Contains(idx, "- "+long+":") {
+		t.Fatal(idx)
+	}
+	for i := range 6 {
+		r.fire("user_message", "text", "inspect the same report")
+		recordImpression(r, short, i)
+		cost := "30000"
+		if i%2 == 0 {
+			for _, tool := range []string{"grep", "read"} {
+				r.fire("tool_finished", "tool", tool, "ok", "true", "order_known", "true", "response_id", tool, "args", `{"path":"docs","pattern":"needle"}`)
+			}
+		} else {
+			cost = "1000"
+			r.fire("tool_finished", "tool", "run_routine", "ok", "true", "args", fmt.Sprintf(`{"name":%q}`, short))
+		}
+		r.fire("turn_finished", "outcome", "verified", "model", "m", "elapsed_ms", "2", "tokens", cost, "input_tokens", cost, "cached_tokens", "0", "output_tokens", "0", "cache_reported", "true")
+	}
+	idx := routineIndex(t, r, "after")
+	if !strings.Contains(idx, "- "+short+":") || strings.Contains(idx, "- "+long+":") {
+		t.Fatal(idx)
+	}
+}

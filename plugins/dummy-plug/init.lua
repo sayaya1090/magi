@@ -170,6 +170,7 @@ In the script:
 - For background jobs, local text,err,job=call_tool("bash",{command=cmd,background=true},true). Use call_tool("wait_for",{job=job.id,timeout=30},true) for metadata.outcome (succeeded, failed or pending). It and bash_output({id=job.id}) accept only IDs issued here. Never restart a pending job.
 - local lines,count=select_lines(text,literal,limit) keeps the first matching lines (default 20, 0 for count only, max 100) and counts all matches. Filter large results before printing.
 - judge(question, choices_or_schema) returns a validated value or nil and an error. Use Lua for exact rules. Only send the evidence needed for an ambiguous decision.
+- call_each(items, tool, args_for) maps a dense list (up to 64) to call_all results. Example: call_each(paths,"read",function(p) return {path=p} end). Check each row.ok before filtering.
 - call_all({ {name, args}, ... }) runs several calls at the same time (at most 8 at once) and returns { {ok=true, text=} or {ok=false, error=} } in the order asked; one failure does not stop the rest.
 - call_graph({{id="a", tool="glob", args={pattern="docs/*.md"}}, {id="b", tool="read", after={"a"}, args={path="README.md"}}, ...}) runs tasks once their named predecessors succeed. Declare predecessors first. Independent safe calls overlap; a task with multiple predecessors joins their branches. The call returns output by task ID, or stops the script after a failure and skips its dependents.
 - plan({name, ...}) lists the steps ahead (call it first): the person watching sees them all from the start, each updated in place. stage(name) opens the next step (a planned one by that name, or a new one). call_all fills the open step (or opens one) with its tool and k/n.
@@ -2064,7 +2065,22 @@ local function observe_file_loop(t, ev, digest)
       end
     end
   end
-  if matches ~= 1 or ev.tool ~= "read" or not ordered or not pending.ordered or pending.items[pending.index] ~= digest then return end
+  if matches ~= 1 or ev.tool ~= "read" or not pending.ordered then return end
+  -- One complete parallel batch can consume a result set in any order.
+  -- Require a later response and a one-to-one mapping to all returned paths.
+  if (ev.parallel_batch or "") ~= "" then
+    local width=tonumber(ev.parallel_size)
+    if width~=#pending.items or not pending.calls or not pending.calls[1].response
+      or not ev.response_id or ev.response_id=="" or ev.response_id==pending.calls[1].response
+      or not ev.call_id or ev.call_id=="" or ev.ok~="true" or ev.background=="true" then return end
+    if pending.index==1 then
+      pending.batch={id=ev.parallel_batch,response=ev.response_id,turn=t.turn,paths={},ids={}}
+    end
+    local b=pending.batch
+    if not b or b.id~=ev.parallel_batch or b.response~=ev.response_id or b.turn~=t.turn
+      or b.paths[digest] or b.ids[ev.call_id] then return end
+    b.paths[digest],b.ids[ev.call_id]=true,true
+  elseif pending.batch or not ordered or pending.items[pending.index]~=digest then return end
   local args = magi.json_decode(ev.args)
   for key in pairs(args) do if key ~= "path" then return end end
   if pending.calls then
@@ -2119,7 +2135,7 @@ local function learn_file_loop(pending, ev, trace)
     if replay[i+1].tool ~= "read" or magi.json_decode(replay[i+1].args).path ~= path then return end
   end
   local path = save_routine("auto-" .. id,"Read every file returned by "..producer,def,
-    producer.." result consumed in order at lengths " .. previous.count .. " and " .. #pending.items,
+    producer.." result consumed completely at lengths " .. previous.count .. " and " .. #pending.items,
     "passed "..producer.." and both dependent reads",false,true)
   if path then
     if RV.steps(pending.calls) then RV.record("auto-"..id,pending.calls) end
@@ -3031,7 +3047,9 @@ local function routine_index()
   -- Decided heaviest first, and only a routine already kept can hide another: one that is hidden itself
   -- does not take a third out of the list with it.
   for _, row in ipairs(rows) do
-    row.weight = row.sv and row.sv.saved * ((row.sv.occ or 0) + RV.score(row.e, now)) or 0
+    local net,n=RV.net(row.e)
+    local saved=n and n>=3 and net/RV.STEP_TOKENS or (row.sv and row.sv.saved or 0)
+    row.weight = saved * ((row.sv and row.sv.occ or 0) + RV.score(row.e, now))
   end
   local order = {}
   for i, row in ipairs(rows) do order[i] = row end
@@ -3434,9 +3452,9 @@ local function skill_structure(r)
     return "Give the first call's arguments once. The routine derives every later input and prints only the final result."
   elseif source:match("^verified code template ") then
     return "Supply only the current inputs. Reuse the tested Lua control flow and printed result without rewriting the script."
-  elseif source:match("^grep result consumed in order ") then
+  elseif source:match("^grep result consumed ") then
     return "Supply one grep. Each matching file is read once, in first-hit order, without choosing paths manually."
-  elseif source:match("^glob result consumed in order ") then
+  elseif source:match("^glob result consumed ") then
     return "Supply one glob. The routine reads each returned path, so you need not enumerate files or choose the loop count."
   elseif source:match("^result value reused v2 ") then
     return "The routine extracts the saved field from the first result and supplies it to the next tool in the same call."
@@ -3491,8 +3509,8 @@ local function routine_skill_text(row)
   end
   local evidence = ""
   if structure then
-    local origin = (r.source or ""):match("^glob result consumed in order at lengths (%d+ and %d+)$")
-    local observation = origin and ("The search returned " .. origin .. " files in two runs; every match was read in order.")
+    local origin = (r.source or ""):match("^glob result consumed .- at lengths (%d+ and %d+)$")
+    local observation = origin and ("The search returned " .. origin .. " files in two runs; every match was read.")
       or ("Observed operations: " .. (r.description or "") .. ".")
     local before = case.digest == r.file_sha256 and case.preceding
     local lead = before and ("A successful `" .. before .. "` call preceded this sequence. ") or ""

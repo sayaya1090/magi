@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"iter"
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -59,16 +60,30 @@ func previewText(text, topic string) string {
 	}
 	var b strings.Builder
 	b.WriteString(strings.Replace(head, " — all of it is above)", " — full capture on disk)", 1))
-	fmt.Fprintf(&b, "\n[Preview of %d bytes. Middle omitted except selected diagnostics. For stored output use recall_context with topic %q (load_tool if needed).]\n", len(text), topic)
+	fmt.Fprintf(&b, "\n[Preview %d bytes, %d lines. Middle omitted except selected diagnostics. recall_context topic %q for stored text, append #L5-20 or #find=literal.]\n", len(text), lineCount(text), topic)
 	budget := 1024
 	lines := strings.Split(text[len(head):tail], "\n")
 	last := -1
+	base := 1 + strings.Count(head, "\n")
+	shown := map[string]bool{}
 	for i, line := range lines {
+		if shown[line] {
+			continue
+		}
 		match := diagnosticLine.FindStringIndex(line)
 		if match == nil {
 			continue
 		}
-		for j := max(last+1, i-1); j <= min(i+1, len(lines)-1); j++ {
+		shown[line] = true
+		startLine := max(last+1, i-1)
+		if startLine > last+1 || last < 0 {
+			budget -= len(fmt.Sprintf("[L%d]\n", base+startLine))
+			if budget <= 0 {
+				break
+			}
+			fmt.Fprintf(&b, "[L%d]\n", base+startLine)
+		}
+		for j := startLine; j <= min(i+1, len(lines)-1); j++ {
 			part := lines[j]
 			if j == i && match[0] > 160 {
 				start := match[0] - 160
@@ -159,15 +174,23 @@ func (cache resultPreviews) apply(msgs []session.Message) {
 	}
 }
 
-func recallOutput(evs []event.Event, topic string, guard *runGuard) (string, error) {
+func recallOutput(evs []event.Event, query string, guard *runGuard) (string, error) {
+	topic, selector, partial := strings.Cut(query, "#")
 	for part, name := range previewCandidates(reconstructWhole(evs)) {
 		r := part.ToolResult
 		if outputTopic(r) != topic {
 			continue
 		}
 		if text := previewBody(name, r); text != "" {
+			if partial {
+				var err error
+				text, err = selectOutput(text, selector)
+				if err != nil {
+					return "", err
+				}
+			}
 			if guard != nil {
-				if ok, why := guard.allowRecall(topic); !ok {
+				if ok, why := guard.allowRecall(query); !ok {
 					return why, nil
 				}
 			}
@@ -175,4 +198,69 @@ func recallOutput(evs []event.Event, topic string, guard *runGuard) (string, err
 		}
 	}
 	return "", fmt.Errorf("no stored output for %s in this session", topic)
+}
+
+func lineCount(s string) int {
+	n := strings.Count(s, "\n")
+	if s != "" && !strings.HasSuffix(s, "\n") {
+		n++
+	}
+	return n
+}
+
+// Select against the original stored text so adjacent windows have stable
+// coordinates. A literal search returns one line of context on either side.
+func selectOutput(text, selector string) (string, error) {
+	lines := strings.Split(strings.TrimSuffix(text, "\n"), "\n")
+	needle, search := strings.CutPrefix(selector, "find=")
+	first, last := 1, len(lines)
+	if search {
+		if len(needle) == 0 || len(needle) > 256 || strings.ContainsAny(needle, "\r\n") {
+			return "", fmt.Errorf("expected a single literal of 1 to 256 bytes")
+		}
+	} else {
+		span, ok := strings.CutPrefix(selector, "L")
+		a, b, ranged := strings.Cut(span, "-")
+		if !ranged {
+			b = a
+		}
+		var err1, err2 error
+		first, err1 = strconv.Atoi(a)
+		last, err2 = strconv.Atoi(b)
+		if !ok || err1 != nil || err2 != nil || first < 1 || first > len(lines) || last < first {
+			return "", fmt.Errorf("use #Lstart-end within 1..%d or #find=literal", len(lines))
+		}
+		last = min(last, len(lines))
+	}
+	var out strings.Builder
+	written, hits := 0, 0
+	truncated := false
+	for n := first; n <= last; n++ {
+		start, end := n, n
+		if search {
+			if !strings.Contains(lines[n-1], needle) {
+				continue
+			}
+			hits++
+			start, end = max(1, n-1), min(n+1, last)
+		}
+		if truncated {
+			continue
+		}
+		for i := max(written+1, start); i <= end; i++ {
+			line := fmt.Sprintf("%d | %s\n", i, lines[i-1])
+			if out.Len()+len(line) > 4000 {
+				out.WriteString(truncateContextBytes(line, 4000-out.Len()))
+				fmt.Fprintf(&out, "\n[cut at line %d, use full topic for omitted text]\n", i)
+				truncated = true
+				break
+			}
+			out.WriteString(line)
+			written = i
+		}
+	}
+	if search {
+		fmt.Fprintf(&out, "[%d matching lines]", hits)
+	}
+	return out.String(), nil
 }

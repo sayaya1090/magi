@@ -545,3 +545,60 @@ func TestDeletedWritingRoutineNeedsTwoFreshObservations(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestParallelSearchLoopRequiresExactBatch(t *testing.T) {
+	r := newRoutineRig(t, t.TempDir(), routineFile)
+	observe := func(tag string, n int) {
+		r.fire("user_message", "text", "inspect search results")
+		var paths []string
+		for i := range n {
+			paths = append(paths, fmt.Sprintf("%s/%d", tag, i))
+		}
+		raw, _ := json.Marshal(paths)
+		r.fire("tool_finished", "tool", "glob", "response_id", "source"+tag, "ok", "true", "order_known", "true", "glob_items", observedGlobItems(r.s.Workdir, session.ToolResult{Content: raw}))
+		for i := n - 1; i >= 0; i-- {
+			path, id, resp, width := paths[i], fmt.Sprint(i), tag, n
+			if i == 0 {
+				switch tag {
+				case "duplicate":
+					path = paths[1]
+				case "id":
+					id = "1"
+				case "split":
+					resp = "another"
+				case "incomplete":
+					continue
+				case "same":
+					resp = "source" + tag
+				}
+			}
+			if tag == "mixed" {
+				width++
+			}
+			args, _ := json.Marshal(map[string]string{"path": path})
+			r.fire("tool_finished", "tool", "read", "ok", fmt.Sprint(tag != "failure" || i != 0), "args", string(args), "response_id", resp, "call_id", id, "order_known", "false", "parallel_batch", resp, "parallel_size", fmt.Sprint(width))
+		}
+		r.fire("turn_finished")
+	}
+	found := func() bool {
+		paths, _ := filepath.Glob(filepath.Join(r.s.Workdir, ".magi/routines/auto-*/routine.md"))
+		for _, p := range paths {
+			b, _ := os.ReadFile(p)
+			if strings.Contains(string(b), "Read every file returned by glob") {
+				return true
+			}
+		}
+		return false
+	}
+	observe("valid", 2)
+	for _, tag := range []string{"duplicate", "id", "split", "incomplete", "mixed", "failure", "same"} {
+		observe(tag, 3)
+		if found() {
+			t.Fatal(tag)
+		}
+	}
+	observe("another-valid", 4)
+	if !found() {
+		t.Fatal(r.logs.text())
+	}
+}
