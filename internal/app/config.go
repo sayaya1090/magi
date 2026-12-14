@@ -132,10 +132,12 @@ var turnOutcomes = []TurnOutcome{
 }
 
 type TurnObservation struct {
-	Tokens    int
-	ElapsedMS int64
-	Model     string
-	FinalText string
+	Tokens                                  int
+	InputTokens, CachedTokens, OutputTokens int
+	CacheReported                           bool
+	ElapsedMS                               int64
+	Model                                   string
+	FinalText                               string
 	// Outcome is one of the TurnOutcome constants.
 	Outcome      string
 	Reason       string

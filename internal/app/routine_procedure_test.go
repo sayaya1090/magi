@@ -360,3 +360,82 @@ func TestRoutinePassiveVisibilityDoesNotRetireSkills(t *testing.T) {
 		t.Fatal(h)
 	}
 }
+
+func TestRoutineComposesOverlappingPaths(t *testing.T) {
+	var past []port.SessionSteps
+	for _, id := range []string{"east", "west"} {
+		var steps []port.ChildStep
+		for i := 0; i < 7; i++ {
+			args, _ := json.Marshal(map[string]string{"path": fmt.Sprintf("stage%d-%s", i, id)})
+			steps = append(steps, port.ChildStep{Name: "read", Args: args, Turn: 1, ResponseID: fmt.Sprint(i), CallOrder: 2*i + 1, ResultOrder: 2*i + 2, Output: fmt.Sprintf("stage%d-%s", i+1, id)})
+		}
+		past = append(past, port.SessionSteps{Session: id, Steps: steps})
+	}
+	r := newRoutineRigWithHistory(t, t.TempDir(), past, nil)
+	r.fire("idle")
+	files, _ := filepath.Glob(filepath.Join(r.s.Workdir, ".magi/routines/flow-*/routine.md"))
+	for _, file := range files {
+		body, _ := os.ReadFile(file)
+		if !strings.Contains(string(body), "Combines flow-") || !strings.Contains(string(body), "Follow 7 linked calls") {
+			continue
+		}
+		name := filepath.Base(filepath.Dir(file))
+		r.fire("user_message", "text", "continue")
+		r.a.cfg.MaxPromptSkills = 1
+		if hints := r.a.routineHints(r.sid, r.s.Workdir, "unrelated", 1); !strings.Contains(hints, name+".routine:") {
+			t.Fatal(hints)
+		}
+		tool := &fakeTool{name: "read", answer: func(args map[string]any) string {
+			var i int
+			fmt.Sscanf(args["path"].(string), "stage%d-new", &i)
+			return fmt.Sprintf("stage%d-new", i+1)
+		}}
+		r.a.tools.Register(tool)
+		out, _, bad := r.call(t, "long", "run_routine", map[string]any{"name": name, "args": map[string]any{"start": map[string]string{"path": "stage0-new"}}}, "allow")
+		if bad || len(tool.got) != 7 || !strings.Contains(out, "stage7-new") || strings.Contains(out, "stage3-new") {
+			t.Fatal(out, tool.got)
+		}
+		return
+	}
+	t.Fatal(files, r.logs.text())
+}
+
+func TestRoutineWeightedCostCanReverseTokenVerdict(t *testing.T) {
+	r := newRoutineRig(t, t.TempDir(), routineFile)
+	direct := func() {
+		for _, tool := range []string{"grep", "read"} {
+			r.fire("tool_finished", "tool", tool, "ok", "true", "order_known", "true", "response_id", tool, "args", `{"path":"docs","pattern":"needle"}`)
+		}
+	}
+	for range 2 {
+		r.fire("user_message", "text", "same balance report")
+		direct()
+		r.fire("turn_finished")
+	}
+	paths, _ := filepath.Glob(filepath.Join(r.s.Workdir, ".magi/routines/auto-*/routine.md"))
+	if len(paths) != 1 {
+		t.Fatal(paths)
+	}
+	name := filepath.Base(filepath.Dir(paths[0]))
+	for i := 0; i < 6; i++ {
+		r.fire("user_message", "text", "same balance report")
+		recordImpression(r, name, i)
+		if i%2 == 0 {
+			// Displayed direct execution with a long cached input.
+			direct()
+		} else {
+			r.fire("tool_finished", "tool", "run_routine", "ok", "true", "args", fmt.Sprintf(`{"name":%q}`, name))
+		}
+		r.fire("turn_finished", "outcome", "verified", "model", "m", "elapsed_ms", "2", "tokens", []string{"1000", "500"}[i%2], "input_tokens", []string{"1000", "400"}[i%2], "cached_tokens", []string{"1000", "0"}[i%2], "output_tokens", []string{"0", "100"}[i%2], "cache_reported", "true")
+	}
+	if err := r.command(t, "routine-stats"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(r.logs.text(), "estimated_net_input_tokens=-840.0 priced_pairs=3") {
+		t.Fatal(r.logs.text())
+	}
+	r.fire("idle")
+	if strings.Contains(routineIndex(t, r, "next"), "- "+name+":") {
+		t.Fatal("negative net still listed")
+	}
+}

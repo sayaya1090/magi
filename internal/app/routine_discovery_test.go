@@ -417,6 +417,19 @@ func TestRoutineLearnsGlobResultLoopAcrossDifferentCounts(t *testing.T) {
 	if failed || len(asks) == 0 || !strings.Contains(out, "first") || !strings.Contains(out, "second") || strings.Contains(out, "excluded") {
 		t.Fatalf("new result set: %q, %v", out, asks)
 	}
+	r.put(t, "docs/a.txt", []byte(strings.Repeat("irrelevant line\n", 300)+"needle.a\nneedleXa\n"))
+	in := args["args"].(map[string]any)
+	in["contains"] = "needle."
+	out, _, failed = r.call(t, "filtered", "run_routine", args, "allow")
+	if failed || !strings.Contains(out, "needle.a") || strings.Contains(out, "irrelevant") || strings.Contains(out, "needleXa") {
+		t.Fatal(out)
+	}
+	in["count_only"] = true
+	out, _, failed = r.call(t, "count-only", "run_routine", args, "allow")
+	if failed || strings.Contains(out, "needle") || !strings.Contains(out, "1\tmatching lines") || !strings.Contains(out, "0\tmatching lines") {
+		t.Fatal(out)
+	}
+	t.Logf("read window fixture bytes=%d count output bytes=%d", len(strings.Repeat("irrelevant line\n", 300)+"needle.a\nneedleXa\nsecond"), len(out))
 	args["args"] = map[string]any{"search": map[string]string{"path": "docs", "pattern": "*.missing"}}
 	out, asks, failed = r.call(t, "empty-search", "run_routine", args, "allow")
 	if failed || len(asks) == 0 || strings.Contains(out, "first") || strings.Contains(out, "second") {

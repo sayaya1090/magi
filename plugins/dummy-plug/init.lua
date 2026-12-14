@@ -426,7 +426,23 @@ function RV.delta(e)
   end
   if n>0 then return (tokens-(e.generation_tokens or 0))/n,ms/n,n end
 end
+-- Input-equivalent token estimate, using relative prices 1 : 0.1 : 5.
+-- Do not mix older observations that lack cache accounting into this comparison.
+function RV.net(e)
+  local sum,n=0,0
+  for _,pair in pairs(e.cohorts or {}) do
+    local a,b=pair.direct,pair.routine
+    if a and b and a.priced and b.priced then
+      local w=math.min(a.priced,b.priced)
+      sum=sum+w*(a.weighted/a.priced-b.weighted/b.priced)
+      n=n+w
+    end
+  end
+  if n>0 then return (sum-(e.generation_tokens or 0)-(e.listing_tokens or 0))/n,n end
+end
 function RV.value(e, sv, now, prior)
+  local net,paired=RV.net(e)
+  if paired and paired>=3 then return net/RV.STEP_TOKENS end
   local tokens,_,n=RV.delta(e)
   if n and n>=3 then return tokens/RV.STEP_TOKENS end
   local score = RV.score(e, now)
@@ -726,6 +742,9 @@ local function routine_usage(description, schema, source)
     end
     usage.example={items=example}
     for k in pairs(schema.properties) do if k~="items" then usage.example[k]=80 end end
+  end
+  if roles.count_only and roles.contains and roles.search then
+    usage.output=usage.output.." Set contains for literal matching lines or count_only for per-file counts. Only the returned read window is inspected."
   end
   if variable then
     roles.items="1 to 32 literal operands after --, in order"
@@ -1957,14 +1976,14 @@ local function note_repeats(sid)
 end
 
 -- Learn the data dependency, counting complete consumption in glob order.
-local EACH_FILE = [[local files = assert(json_decode(assert(call_tool("glob", input.search))))
+local LEGACY_EACH_FILE = [[local files = assert(json_decode(assert(call_tool("glob", input.search))))
 if #files > 64 then error("glob result exceeds 64 files") end
 for _, path in ipairs(files) do
   local text = assert(call_tool("read", {path=path}))
   print(path, text)
 end]]
 
-local EACH_HIT = [[local rows = assert(json_decode(assert(call_tool("grep", input.search))))
+local LEGACY_EACH_HIT = [[local rows = assert(json_decode(assert(call_tool("grep", input.search))))
 if #rows > 64 then error("grep result exceeds 64 lines") end
 local seen = {}
 for _, row in ipairs(rows) do
@@ -1974,6 +1993,43 @@ for _, row in ipairs(rows) do
     print(path, assert(call_tool("read", {path=path})))
   end
 end]]
+
+-- Only the returned read window is available. Keep filtering literal and
+-- preserve the original numbered lines for later edits.
+local function file_loop_script(producer)
+  return [[
+local needle=input.contains
+if needle then assert(needle~="" and not needle:find("[\r\n]"),"expected one nonempty literal") end
+local rows=assert(json_decode(assert(call_tool("]]..producer..[[",input.search))))
+assert(#rows<=64,"search result exceeds 64 rows")
+local seen={}
+for _,row in ipairs(rows) do
+  local path=]]..(producer=="grep" and 'assert(row:match("^([^:]+):%d+:"),"invalid grep row")' or 'row')..[[
+
+  if not seen[path] then
+    seen[path]=true
+    local text=assert(call_tool("read",{path=path}))
+    if not needle and not input.count_only then print(path,text)
+    else
+      local n=0
+      local lines=text
+      if lines~="" and lines:sub(-1)~="\n" then lines=lines.."\n" end
+      for line in lines:gmatch("([^\n]*)\n") do
+        if not needle or line:find(needle,1,true) then
+          n=n+1
+          if not input.count_only then print(path,line) end
+        end
+      end
+      if input.count_only or n==0 then print(path,n,"matching lines in read window") end
+    end
+  end
+end]]
+end
+local EACH_FILE,EACH_HIT=file_loop_script("glob"),file_loop_script("grep")
+function RV.loopProducer(script)
+  if script==EACH_FILE or script==LEGACY_EACH_FILE then return "glob" end
+  if script==EACH_HIT or script==LEGACY_EACH_HIT then return "grep" end
+end
 
 local function observe_file_loop(t, ev, digest)
   local workspace = magi.sha256(magi.workdir())
@@ -1987,7 +2043,8 @@ local function observe_file_loop(t, ev, digest)
     local ok, items = pcall(magi.json_decode, ev.glob_items)
     if ok and type(items) == "table" and #items >= 2 and #items <= 64 then
       -- Even an unordered result can make attribution to an older search ambiguous.
-      sources[#sources + 1] = {n=t.next, turn=t.turn, producer=ev.tool, terms=t.request_terms, request_id=t.request_id, task_context=t.task_label or t.task_context, items=items, index=1, ordered=ordered}
+      sources[#sources + 1] = {n=t.next, turn=t.turn, producer=ev.tool, terms=t.request_terms, request_id=t.request_id, task_context=t.task_label or t.task_context, items=items, index=1, ordered=ordered,
+        calls={{tool=ev.tool,response=ev.response_id~="" and ev.response_id or nil}}}
       if #sources > 16 then table.remove(sources, 1) end
     end
     return
@@ -2009,6 +2066,9 @@ local function observe_file_loop(t, ev, digest)
   if matches ~= 1 or ev.tool ~= "read" or not ordered or not pending.ordered or pending.items[pending.index] ~= digest then return end
   local args = magi.json_decode(ev.args)
   for key in pairs(args) do if key ~= "path" then return end end
+  if pending.calls then
+    pending.calls[#pending.calls+1]={tool="read",response=ev.response_id~="" and ev.response_id or nil}
+  end
   if pending.index < #pending.items then
     pending.index = pending.index + 1
     table.insert(sources, position, pending)
@@ -2048,7 +2108,9 @@ local function learn_file_loop(pending, ev, trace)
   for hash in pairs(pending.terms or {}) do if (previous.terms or {})[hash] then terms[hash]=true end end
   local def = {script=grep and EACH_HIT or EACH_FILE, terms=terms,
     context=pending.task_context or RV.topic(RV.prompts[ev.session],terms), tools={producer,"read"}, inputs=magi.json_encode{
-    type="object", properties={search={type="object",description=producer.." arguments including a subdirectory path and pattern"}},required={"search"}}}
+    type="object", properties={search={type="object",description=producer.." arguments including a subdirectory path and pattern"},
+      contains={type="string",description="Optional literal to match in returned read lines"},
+      count_only={type="boolean",description="Only count lines per file in the returned read window"}},required={"search"}}}
   local _, err, replay = magi.run_script('local input={search={path="docs",pattern="*"}}\n' .. def.script,
     {dry=true, tools=def.tools, fixtures={{tool=producer, text=grep and '["docs/a:1:x","docs/a:2:y","docs/b:1:z"]' or '["docs/a","docs/b"]'}}})
   if err or not replay or #replay ~= 3 or replay[1].tool ~= producer then return end
@@ -2059,6 +2121,7 @@ local function learn_file_loop(pending, ev, trace)
     producer.." result consumed in order at lengths " .. previous.count .. " and " .. #pending.items,
     "passed "..producer.." and both dependent reads",false,true)
   if path then
+    if RV.steps(pending.calls) then RV.record("auto-"..id,pending.calls) end
     magi.store_set(key,{saved=true,last_terms=pending.terms})
     RV.refine("auto-"..id,{request_id=pending.request_id,last_terms=pending.terms,common_terms=terms},ev.session)
     local msg="[routine] saved " .. path .. "; reads follow the files matched by "..producer
@@ -2381,7 +2444,7 @@ assert(status.outcome=="succeeded","job "..job.id.." "..status.outcome)
     if routine then
       local ok,r=pcall(load_routine,routine)
       local receipt=stored("routine_learned_write:"..routine:sub(7))
-      if ok and r and (r.script==EACH_FILE or r.script==EACH_HIT or (receipt.workspace==magi.workdir() and receipt.digest==r.file_sha256)) and not lifecycle_state(stored(lifecycle_key())[routine],r) then
+      if ok and r and (RV.loopProducer(r.script) or (receipt.workspace==magi.workdir() and receipt.digest==r.file_sha256)) and not lifecycle_state(stored(lifecycle_key())[routine],r) then
         best=best..". For the pipeline step, inspect routine_catalog with query "..routine
       end
     end
@@ -2788,6 +2851,7 @@ magi.on("routine_impressions", function(ev)
         end
         e.xscore, e.xat = RV.decay(e.xscore,e.xat,now)+1, now
         e.line_tokens = math.ceil(tonumber(bytes)/4)
+        e.listing_tokens=(e.listing_tokens or 0)+e.line_tokens
       end
     end
   end
@@ -2876,6 +2940,12 @@ magi.on("turn_finished", function(ev)
         local arm=used and "routine" or "direct"
         local sample=pair[arm] or {n=0,tokens=0,ms=0}
         sample.n,sample.tokens,sample.ms=sample.n+1,sample.tokens+tokens,sample.ms+ms
+        local input,cached,output=tonumber(ev.input_tokens),tonumber(ev.cached_tokens),tonumber(ev.output_tokens)
+        if ev.cache_reported=="true" and input and cached and output and input+output==tokens
+          and cached>=0 and cached<=input and output>=0 then
+          sample.priced=(sample.priced or 0)+1
+          sample.weighted=(sample.weighted or 0)+input-0.9*cached+5*output
+        end
         pair[arm]=sample
         e.cohorts[key]=pair
       end
@@ -2891,6 +2961,9 @@ magi.register_command{
     for name,e in pairs(stored(RV.indexKey())) do
       local tokens,ms,n=RV.delta(e)
       local delta=n and string.format(" verified turn delta (%d paired): %.0f tokens, %.0f ms",n,tokens,ms) or ""
+      local net,priced=RV.net(e)
+      if net then delta=delta..string.format(" estimated_net_input_tokens=%.1f priced_pairs=%d",net,priced) end
+      delta=delta..string.format(" listing_tokens=%d",e.listing_tokens or 0)
       delta=delta..string.format(" direct=%d direct_shown=%d execution_ms=%d result_bytes=%d generation_tokens=%d",
         e.direct_turns or 0,e.direct_shown or 0,e.execution_ms or 0,e.result_bytes or 0,e.generation_tokens or 0)
       rows[#rows+1]=string.format("%s eligible=%d shown=%d loaded=%d called=%d succeeded=%d verified=%d%s",
@@ -3170,7 +3243,7 @@ end
   end
   -- Compile a path through the observed result graph. Every edge must
   -- reproduce the entire next argument object, including non-varying fields.
-  function LK.chain(edges, samples)
+  function LK.chain(edges, samples, lookup)
     local root=edges[1].a
     local labels, tools, calls, seen={root.name},{root.name},{{tool=root.name,response=root.response}},{[root.name]=true}
     local program={LK.EXTRACT, "local result=assert(call_tool("..string.format("%q",root.name)..",input.start))"}
@@ -3207,6 +3280,12 @@ end]=],magi.json_encode(c.rule),i,magi.json_encode(c.tmpl),c.key,LK.PH,put,targe
     if #script>16000 then return end
     local sig=magi.sha256(script)
     local name="flow-"..sig:sub(1,16)
+    if lookup then
+      local ok,r=pcall(load_routine,name)
+      if ok and r and not r.status and r.script==script and r.source=="verified result path "..sig:sub(1,16)
+        and stored(context_key(name)).digest==r.file_sha256 then return name end
+      return
+    end
     if has_routine_file(name) then return end
     local seed="local input={start=json_decode("..string.format("%q",magi.json_encode(root.args))..")}\n"
     local _,err,replay=magi.run_script(seed..script,{dry=true,tools=tools,fixtures=fixtures})
@@ -3220,9 +3299,30 @@ end]=],magi.json_encode(c.rule),i,magi.json_encode(c.tmpl),c.key,LK.PH,put,targe
     for i,v in ipairs(identity) do if prior[i]==v then return end end
     local def={script=script,tools=tools,inputs=magi.json_encode({type="object",required={"start"},
       properties={start={type="object",description="Arguments for the initial "..root.name.." call"}}})}
-    local path=save_routine(name,"Follow result fields from "..table.concat(labels," to ").." and return the final result",
+    -- Compose overlapping, verified paths at their shared tool. Recompile
+    -- from the observed edges, never execute a child script by name.
+    local description="Follow result fields from "..table.concat(labels," to ").." and return the final result"
+    if #edges>=4 then
+      for cut=2,#edges-2 do
+        local left=LK.chain({unpack(edges,1,cut)},samples,true)
+        local right=left and LK.chain({unpack(edges,cut+1)},samples,true)
+        if right then
+          def.purpose="Combines "..left.." and "..right.." at a shared "..labels[cut+1].." call. Only the final result is printed."
+          description="Follow "..#labels.." linked calls from "..labels[1].." to "..labels[#labels].." with one starting input"
+          break
+        end
+      end
+    end
+    local path=save_routine(name,description,
       def,"verified result path "..sig:sub(1,16),"each argument matched in two independent dry replays",false,false,false)
-    if path then RV.record(name,calls) end
+    if path then
+      RV.record(name,calls)
+      if def.purpose then
+        local case=stored(context_key(name))
+        case.purpose=def.purpose
+        magi.store_set(context_key(name),case)
+      end
+    end
   end
 
   function LK.learn(state)
@@ -3239,9 +3339,12 @@ end]=],magi.json_encode(c.rule),i,magi.json_encode(c.tmpl),c.key,LK.PH,put,targe
         if c.rule then
           incoming[c.b]=c
           local path={c}
-          while #path<5 and incoming[path[1].a] do
+          while #path<10 and incoming[path[1].a] do
             table.insert(path,1,incoming[path[1].a])
           end
+          -- Include suffixes so a longer observation can supply both
+          -- components. Keep one rolling short path, not all O(n²) slices.
+          if #path>2 then LK.chain({path[#path-1],path[#path]},samples) end
           if #path>=2 then LK.chain(path,samples) end
         end
         local sig = magi.sha256(magi.json_encode({ "causal-v2", c.a.name, c.a.args or {}, c.b.name, c.key, c.tmpl, c.rule or "model" }))
@@ -3333,11 +3436,18 @@ local function routine_skill_text(row)
     local basis = row.sv.basis == "observed" and "Compared with observed direct use" or "Estimated from the workflow"
     benefit = basis .. ", this saves " .. row.sv.saved .. " model call" .. (row.sv.saved == 1 and "" or "s") .. " per run."
   end
+  if RV.loopProducer(r.script) and benefit~="" then
+    benefit="The observed search and reads took "..row.sv.steps.." model responses. Savings vary with the result count."
+  end
   local structure = skill_structure(r)
   local case = stored(context_key(row.name))
   local activity = case.digest == r.file_sha256 and case.context
   local cue = activity and ("Observed during " .. activity .. ". ") or ""
   local mark = SKILL_MARK.."\nobserved: "..(row.e.runs or 0)
+  local net,paired=RV.net(row.e)
+  if paired and paired>=3 then
+    mark=mark.."\npriority: "..(net>0 and "11" or "-1")
+  elseif row.sv and row.sv.saved>=3 then mark=mark.."\npriority: "..math.min(10,row.sv.saved) end
   if row.e.recent then mark=mark.."\nrecent: "..row.e.recent.." "..row.e.batches end
   if case.digest == r.file_sha256 then
     local terms = {}
@@ -3401,6 +3511,16 @@ local function routine_skill_text(row)
   if #summary > limit then summary = summary:sub(1, limit - 3):gsub("[\192-\255][\128-\191]*$", "") .. "..." end
   if detail ~= "" then summary = summary .. " " .. detail end
   local headline = guide and summary or (summary .. " " .. call)
+  if (r.inputs.properties or {}).count_only and RV.loopProducer(r.script) then
+    headline="Read every "..RV.loopProducer(r.script).." match. Filter lines with contains or return counts with count_only."
+  end
+  -- Keep the full contract in the loadable body. A stable short line is
+  -- paid for on every request, including unrelated tasks.
+  if r.source=="verified job wait v1" then
+    headline="Start a new background command and wait for status and logs. Resume existing jobs with wait_for."
+  elseif (r.source or ""):match("^verified job work ") then
+    headline=r.description..". Only if safe to overlap."
+  end
   return "---\ndescription: " .. headline .. "\n" .. mark .. "\n---\n\n" ..
     evidence .. usage_markdown(usage) .. (structure and ("\n**Why use this routine?** " .. structure .. " " .. benefit .. "\n") or "") .. "\n" .. call .. "\n" .. (guide or "")
 end
@@ -3503,8 +3623,8 @@ end
 
 local observe_routine_result
 local function plan_reader_scopes(r, src, args)
-  if r.script == EACH_FILE or r.script == EACH_HIT then
-    local producer = r.script == EACH_FILE and "glob" or "grep"
+  local producer=RV.loopProducer(r.script)
+  if producer then
     local search = args and args.search
     if type(search) ~= "table" or type(search.pattern) ~= "string" then return nil, producer.." pattern required" end
     local scope, err = magi.reader_scope(producer, magi.json_encode(search))
@@ -3626,8 +3746,8 @@ magi.register_tool{
       local why = prev and ("routine " .. r.name .. " changed since it was approved") or ("run routine " .. r.name .. " for the first time")
       if prev and prev.fingerprint == r.fingerprint and scope_changed then why = "approve new read scope for routine " .. r.name end
       if approval_scopes then why = why .. " within " .. table.concat(approval_scopes, ", ") end
-      if r.script == EACH_FILE or r.script == EACH_HIT then
-        why = why .. "; read each file returned by the proposed "..(r.script==EACH_FILE and "glob" or "grep").." search"
+      if RV.loopProducer(r.script) then
+        why = why .. "; read each file returned by the proposed "..RV.loopProducer(r.script).." search"
       end
       local ok, aerr = magi.approve{
         reason = why .. " — it may call: " .. table.concat(r.tools, ", ") .. (#writes > 0 and (" — it may WRITE with " ..
@@ -4022,10 +4142,14 @@ do
       local idx, dropped = stored(ikey), false
       local prior = RV.prior(idx, now)
       for name, e in pairs(idx) do
-        if type(e) == "table" and not e.dropped and (e.relevant_shown or 0) >= 20 then
+        local net,n
+        if type(e)=="table" then net,n=RV.net(e) end
+        if type(e) == "table" and not e.dropped and ((e.relevant_shown or 0) >= 20 or (n and n>=3 and net<=0)) then
           local ok, r = pcall(load_routine, name)
           local sv = ok and r and RV.of(r) or nil
-          if RV.value(e, sv, now, prior) <= 0 then e.dropped, dropped = true, true end
+          if ok and r and e.version==r.fingerprint and RV.value(e, sv, now, prior) <= 0 then
+            e.dropped, dropped = true, true
+          end
         end
       end
       if dropped then magi.store_set(ikey, idx) end

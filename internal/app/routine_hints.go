@@ -199,10 +199,22 @@ func (a *App) routineHints(sid session.SessionID, wd, query string, seq int64) s
 	}
 	omitted := 0
 	if overflow {
+		priority := map[string]int{}
+		for _, s := range routines {
+			header, _, _ := strings.Cut(s.Body, "\n---")
+			_, value, _ := strings.Cut(header, "\npriority: ")
+			value, _, _ = strings.Cut(value, "\n")
+			if n, err := strconv.Atoi(value); err == nil && n >= -1 && n <= 11 {
+				priority[s.Name] = n
+			}
+		}
 		sort.SliceStable(routines, func(i, j int) bool {
 			x, y := routines[i], routines[j]
 			if scores[x.Name] != scores[y.Name] {
 				return scores[x.Name] > scores[y.Name]
+			}
+			if priority[x.Name] != priority[y.Name] {
+				return priority[x.Name] > priority[y.Name]
 			}
 			manualX, manualY := strings.Contains(x.Body, "\nbinding: manual\n"), strings.Contains(y.Body, "\nbinding: manual\n")
 			if manualX != manualY {

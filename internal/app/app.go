@@ -502,6 +502,7 @@ func (a *App) observeTurnFinished(ctx context.Context, sid session.SessionID) {
 	var started time.Time
 	var elapsedMS int64
 	var tokens int
+	var usage event.Usage
 	skillSeen := map[string]bool{}
 	sawVerified, sawUnverified, sawGuard, sawError := false, false, false, false
 	sawToolCall, sawCouncil := false, false
@@ -512,6 +513,7 @@ func (a *App) observeTurnFinished(ctx context.Context, sid session.SessionID) {
 			if e.Actor.Kind == event.ActorUser {
 				started = e.TS
 				tokens = 0
+				usage = event.Usage{}
 				elapsedMS = 0
 			}
 		case event.TypePartAppended:
@@ -544,6 +546,7 @@ func (a *App) observeTurnFinished(ctx context.Context, sid session.SessionID) {
 			}
 			if !started.IsZero() && e.TS.After(started) {
 				elapsedMS = e.TS.Sub(started).Milliseconds()
+				usage = d.Usage
 				tokens = d.Usage.In + d.Usage.Out
 			}
 			if d.Unverified {
@@ -591,6 +594,7 @@ func (a *App) observeTurnFinished(ctx context.Context, sid session.SessionID) {
 		outcome, reason = OutcomeUngated, "no verification gate ran on a tool-using turn"
 	}
 	a.cfg.Observer.TurnFinished(string(sid), TurnObservation{
+		InputTokens: usage.In, CachedTokens: usage.Cached, OutputTokens: usage.Out, CacheReported: usage.CacheReported,
 		Tokens: tokens, ElapsedMS: elapsedMS, Model: a.sessionInfo(ctx, sid).Model.Model,
 		FinalText: finalText, Outcome: outcome, Reason: reason,
 		SkillsLoaded: skillsLoaded, UserLabel: userLabel,
