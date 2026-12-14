@@ -74,7 +74,7 @@ func (a *App) agentFor(s session.Session) AgentSpec {
 	// WritingRun. The narrowing is enforced twice over, at advertising and at execution, by the
 	// same gate a spawned child's allowlist goes through.
 	if s.Agent == readerAgent {
-		return AgentSpec{Name: readerAgent, Tools: ReadOnlyToolNames(), Trial: true}
+		return AgentSpec{Name: readerAgent, Tools: ReadOnlyToolNames(), isolatedReader: true, memoryOverride: new(string)}
 	}
 	if s.Agent == LookingAgent {
 		return AgentSpec{Name: LookingAgent, System: a.cfg.System, Tools: ReadOnlyToolNames(), Provider: a.sessionProviderRoute(s.ID)}

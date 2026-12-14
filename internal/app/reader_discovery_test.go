@@ -13,7 +13,7 @@ import (
 
 func TestReaderSearchBeforePaging(t *testing.T) {
 	latest := map[string]readerRecord{}
-	add := func(ref, topic, summary, state string) {
+	add := func(ref, topic, summary string, state readerState) {
 		latest[ref] = readerRecord{readerResult: readerResult{Ref: ref, Topic: topic, Summary: summary, Updated: time.Now(), State: state}}
 	}
 	add("older", "retry queue", strings.Repeat(" ", 300)+"storage/cache.go", "completed")

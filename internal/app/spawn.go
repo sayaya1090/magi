@@ -76,7 +76,7 @@ var (
 // removed — a session with a parent, the parent's scratch, a bounded context registered for
 // interrupt and shutdown, and the seed.
 func (a *App) spawnChild(ctx context.Context, parent session.Session, actor event.Actor, spec port.SpawnSpec, onProgress func(string)) (port.SpawnResult, error) {
-	return a.spawnChildFrom(ctx, parent, actor, spec, onProgress, parent.Workdir, nil, nil)
+	return a.spawnChildFrom(ctx, parent, actor, spec, onProgress, childExecution{source: parent.Workdir})
 }
 
 func scopedExploreDirectory(workdir, scope string) (string, error) {
@@ -99,7 +99,16 @@ func scopedExploreDirectory(workdir, scope string) (string, error) {
 	return root, nil
 }
 
-func (a *App) spawnChildFrom(ctx context.Context, parent session.Session, actor event.Actor, spec port.SpawnSpec, onProgress func(string), source string, trialMemory *string, checkpoint *checkpointWorkspace) (port.SpawnResult, error) {
+// childExecution carries host-only bindings. A plugin cannot select a child ID.
+type childExecution struct {
+	source     string
+	memory     *string
+	checkpoint *checkpointWorkspace
+	reader     session.SessionID
+}
+
+func (a *App) spawnChildFrom(ctx context.Context, parent session.Session, actor event.Actor, spec port.SpawnSpec, onProgress func(string), exec childExecution) (port.SpawnResult, error) {
+	source, memoryOverride, checkpoint := exec.source, exec.memory, exec.checkpoint
 	meter := &trialMetrics{started: time.Now()}
 	ctx = context.WithValue(ctx, trialMetricsKey{}, meter)
 	var verifier *pinnedVerifier
@@ -157,7 +166,7 @@ func (a *App) spawnChildFrom(ctx context.Context, parent session.Session, actor 
 		spec.System += "\nYour workspace root is the delegated directory. Use paths relative to it."
 		spec.Lean, spec.Trial = true, true
 		empty := ""
-		trialMemory = &empty
+		memoryOverride = &empty
 	}
 
 	if spec.Workspace == "checkpoint" {
@@ -194,7 +203,7 @@ func (a *App) spawnChildFrom(ctx context.Context, parent session.Session, actor 
 	if workdir != parent.Workdir {
 		project = parent.Workdir
 	}
-	child, reusable := ctx.Value(readerChildKey{}).(session.SessionID)
+	child, reusable := exec.reader, exec.reader != ""
 	previous := 0
 	if reusable {
 		previous = a.countTurns(ctx, child)
@@ -218,10 +227,10 @@ func (a *App) spawnChildFrom(ctx context.Context, parent session.Session, actor 
 	// pointer — so without this the child's tools are handed empty log/tmp paths. Sharing the
 	// parent's is what scratch.go's own comment describes: a child inherits the pointer and must
 	// not remove it.
-	if spec.Trial {
+	if spec.Trial || reusable {
 		scratch := newTurnScratch()
 		if scratch == nil {
-			return port.SpawnResult{}, fmt.Errorf("trial: could not allocate private scratch")
+			return port.SpawnResult{}, fmt.Errorf("spawn: could not allocate private scratch")
 		}
 		defer scratch.remove()
 		a.setScratch(child, scratch)
@@ -289,7 +298,7 @@ func (a *App) spawnChildFrom(ctx context.Context, parent session.Session, actor 
 	stop := a.forwardChildProgress(cctx, child, onProgress)
 	defer stop()
 
-	agent := AgentSpec{Name: spawnAgentName, Trial: spec.Trial, preserveContext: checkpoint != nil, trialMemory: trialMemory, lean: spec.Lean, System: spec.System, Tools: spec.Tools, Model: model,
+	agent := AgentSpec{Name: spawnAgentName, Trial: spec.Trial, isolatedReader: reusable, preserveContext: checkpoint != nil, memoryOverride: memoryOverride, lean: spec.Lean, System: spec.System, Tools: spec.Tools, Model: model,
 		Provider: spec.Provider, Groups: spec.Groups}
 	if pinned := exploreComparisonFrom(ctx); pinned != nil && spec.ToolName == "explore" {
 		agent.pinnedProvider = pinned.provider
@@ -564,9 +573,11 @@ func (a *App) spawnFnFor(depth int, s session.Session, actor event.Actor, callID
 		// This is what makes ReadOnlyChildren a mechanism instead of a promise — the loop runs two
 		// of these at once on the strength of it, and what it is promising about is two children
 		// writing the same file at the same time.
-		if spec.Reader != nil && (toolName != "explore" || spec.Workspace != "" || spec.Trial || spec.Review != nil || spec.VerifyPath != "" || spec.CheckpointBranch != "" || childCanWrite(spec.Tools) || port.ExploreReadScope(sctx) != "" || exploreComparisonFrom(sctx) != nil || len(a.cfg.Hooks) > 0) {
-			refund()
-			return port.SpawnResult{}, fmt.Errorf("reader: incompatible tool, scope, hooks or workspace")
+		if spec.Reader != nil {
+			if err := a.validateReaderSpawn(sctx, toolName, spec); err != nil {
+				refund()
+				return port.SpawnResult{}, err
+			}
 		}
 		if err := onlyLooks(a.tools, toolName, spec.Tools); err != nil {
 			refund()
@@ -670,7 +681,7 @@ func (a *App) spawnFnFor(depth int, s session.Session, actor event.Actor, callID
 		if spec.Reader != nil {
 			res, err = a.readerOperation(sctx, s, actor, spec, progress)
 		} else {
-			res, err = a.spawnChildFrom(sctx, s, actor, spec, progress, source, capturedMemory, checkpoint)
+			res, err = a.spawnChildFrom(sctx, s, actor, spec, progress, childExecution{source: source, memory: capturedMemory, checkpoint: checkpoint})
 		}
 		if toolName == "explore" && port.ExploreReadScope(sctx) != "" {
 			port.ReportExploreMetrics(sctx, res.Metrics, spec.Model, spec.Provider)

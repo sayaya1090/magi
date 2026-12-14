@@ -47,7 +47,7 @@ func (a *App) stepSystemFor(sid session.SessionID, agent AgentSpec, workdir stri
 	sys := a.buildStepSystem(sid, agent, workdir, evs, available)
 	// Snapshot generated skills only at the turn boundary. New and removed
 	// procedures take effect next turn without transcript announcements.
-	if depth == 0 && !agent.Trial && available["skill"] && available["run_routine"] {
+	if depth == 0 && !agent.isolated() && available["skill"] && available["run_routine"] {
 		var seq int64
 		for i := len(evs) - 1; i >= 0; i-- {
 			if evs[i].Type == event.TypePromptSubmitted && evs[i].Actor.Kind == event.ActorUser {

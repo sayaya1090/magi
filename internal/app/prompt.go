@@ -209,8 +209,8 @@ func (a *App) systemFragments(agent AgentSpec, workdir string) []contextFragment
 func (a *App) systemFragmentsFor(agent AgentSpec, workdir string, available map[string]bool) []contextFragment {
 	var parts []contextFragment
 	mem := ""
-	if agent.trialMemory != nil {
-		mem = *agent.trialMemory
+	if agent.memoryOverride != nil {
+		mem = *agent.memoryOverride
 	} else {
 		mem = a.projectMemory(workdir)
 	}
@@ -232,7 +232,7 @@ func (a *App) systemFragmentsFor(agent AgentSpec, workdir string, available map[
 	parts = append(parts,
 		contextFragment{id: "system/output", source: "outputFormatGuide", lane: turnSystem, text: outputFormatGuide},
 		contextFragment{id: "system/companion-ownership", source: "companionOwnershipGuide", lane: turnSystem, text: companionOwnershipGuide})
-	if !agent.Trial && a.cfg.CompanionInstructions != nil {
+	if !agent.isolated() && a.cfg.CompanionInstructions != nil {
 		if guide := a.cfg.CompanionInstructions(workdir); guide != "" {
 			parts = append(parts, contextFragment{id: "system/companion-purpose", source: "userCompanionPolicy", lane: turnSystem, text: guide})
 		}
@@ -350,7 +350,7 @@ func (a *App) volatileContext(ctx context.Context, s session.Session, agent Agen
 		}
 	}
 	// Plugin-registered context providers (RAG).
-	if q := retrievalQ; q != "" && !agent.Trial {
+	if q := retrievalQ; q != "" && !agent.isolated() {
 		if c := a.gatherContextCached(ctx, s, q); c != "" {
 			add("retrieved", "# Retrieved context\n"+c)
 		}
@@ -361,7 +361,7 @@ func (a *App) volatileContext(ctx context.Context, s session.Session, agent Agen
 	// not read files has no business being handed one — and ephemeral: it rides the same trailing-
 	// message path as the rest of volatileContext and is never persisted. It changes only when the
 	// person types, which is never during an unattended run, so it sits with the stable tier.
-	if !agent.Trial && a.cfg.Autocomplete.AmbientOn() && agent.allows("read") {
+	if !agent.isolated() && a.cfg.Autocomplete.AmbientOn() && agent.allows("read") {
 		if f, ok := a.openFileFor(s.ID); ok {
 			txt := f.text
 			if len(txt) > ambientCap {

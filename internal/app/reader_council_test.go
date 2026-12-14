@@ -9,8 +9,43 @@ import (
 	"testing"
 
 	"github.com/sayaya1090/magi/internal/core/council"
+	"github.com/sayaya1090/magi/internal/core/session"
 	"github.com/sayaya1090/magi/internal/port"
 )
+
+// The original observation is the only record of the file before the change.
+func historicalReaderFixture(t *testing.T, initial string) (*App, session.Session, readerResult) {
+	t.Helper()
+	llm := &observationReviewer{}
+	a, s, _ := spawnApp(t, llm)
+	path := filepath.Join(s.Workdir, "sample.txt")
+	if initial != "" {
+		if err := os.WriteFile(path, []byte(initial), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first := readerOK(t, a, s, port.ReaderRequest{Action: "create", Request: "source"}, "inspect sample.txt")
+	if len(first.Evidence) != 1 || first.Metrics.Calls != 2 {
+		t.Fatal(first)
+	}
+	parent, err := a.store.Read(context.Background(), s.ID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	log, err := a.readerHistory(context.Background(), readerRecords(parent, s.ID)[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	actions := turnToolEvidence(log, 5)
+	if !strings.Contains(actions, "sample.txt") || strings.Contains(actions, first.Summary) {
+		t.Fatal("Council evidence includes a conclusion or lacks the source")
+	}
+	if err := os.WriteFile(path, []byte("flag=on"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	return a, s, first
+}
 
 // Each simulated member gets one independent reader and a fixed response
 // budget. The question is strictly historical, so current files can't answer
@@ -26,33 +61,7 @@ func TestReaderCouncilObservationComparison(t *testing.T) {
 		{"missing", "", council.Continue},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			llm := &observationReviewer{}
-			a, s, _ := spawnApp(t, llm)
-			path := filepath.Join(s.Workdir, "sample.txt")
-			if tc.initial != "" {
-				if err := os.WriteFile(path, []byte(tc.initial), 0600); err != nil {
-					t.Fatal(err)
-				}
-			}
-			first := readerOK(t, a, s, port.ReaderRequest{Action: "create", Request: "source"}, "inspect sample.txt")
-			if len(first.Evidence) != 1 || first.Metrics.Calls != 2 {
-				t.Fatal(first)
-			}
-			parent, err := a.store.Read(context.Background(), s.ID, 0)
-			if err != nil {
-				t.Fatal(err)
-			}
-			log, err := a.readerHistory(context.Background(), readerRecords(parent, s.ID)[1])
-			if err != nil {
-				t.Fatal(err)
-			}
-			actions := turnToolEvidence(log, 5)
-			if !strings.Contains(actions, "sample.txt") || strings.Contains(actions, first.Summary) {
-				t.Fatal("Council evidence includes a conclusion or lacks the source")
-			}
-			if err := os.WriteFile(path, []byte("flag=on"), 0600); err != nil {
-				t.Fatal(err)
-			}
+			a, s, first := historicalReaderFixture(t, tc.initial)
 			for _, share := range []bool{false, true} {
 				var votes []council.Verdict
 				calls, output := 0, 0

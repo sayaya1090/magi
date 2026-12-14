@@ -332,7 +332,7 @@ func (a *App) assembledParts(sid session.SessionID, s session.Session, evs []eve
 	sys += renderSkillBlockSelected(shownSk, omittedSk)
 	specs := a.toolSpecs(sid, agent)
 	available := contextToolNames(specs)
-	if available["skill"] && available["run_routine"] && !agent.Trial {
+	if available["skill"] && available["run_routine"] && !agent.isolated() {
 		sys += a.routineHints(sid, s.Workdir, lastUserPromptText(evs), 0)
 	}
 	sh := event.PromptShape{System: len(sys) / 4, Tools: toolSpecTokens(specs)}

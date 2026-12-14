@@ -32,14 +32,14 @@ import (
 // the loop guard kills the turn. The last sentence exists for the case the list cannot help
 // with: an agent that genuinely has no way to do the thing should SAY so, not keep asking.
 func (a *App) gateAllowlist(ctx context.Context, s session.Session, agent AgentSpec, depth int, actor event.Actor, tc *session.ToolCall, toolMsgID string) bool {
-	if agent.Trial && (tc.Name == "write" || tc.Name == "edit" || tc.Name == "multiedit") {
+	if agent.isolated() && (tc.Name == "write" || tc.Name == "edit" || tc.Name == "multiedit") {
 		var args any
 		if json.Unmarshal(tc.Args, &args) == nil && checkpointMetadataPath(args, s.Workdir) {
 			a.appendToolResult(ctx, s.ID, actor, toolMsgID, tc.CallID, "trial: Git metadata is host-owned and cannot be modified", true)
 			return true
 		}
 	}
-	if agent.Trial && tc.Name == "bash" {
+	if agent.isolated() && tc.Name == "bash" {
 		var args struct {
 			Background bool `json:"background"`
 		}
@@ -470,13 +470,8 @@ func (a *App) executeToolLive(ctx context.Context, s session.Session, agent Agen
 		spawn := hooks.Spawn
 		hooks.Spawn = func(ctx context.Context, spec port.SpawnSpec) (port.SpawnResult, error) {
 			if spec.Reader != nil {
-				if tc.Parent != "" || agent.Trial {
-					return port.SpawnResult{}, fmt.Errorf("reader operations require a direct parent call")
-				}
-				for _, name := range spec.Tools {
-					if !agent.allows(name) {
-						return port.SpawnResult{}, fmt.Errorf("reader exceeds caller's available tools")
-					}
+				if err := validateReaderCaller(agent, tc, spec.Tools); err != nil {
+					return port.SpawnResult{}, err
 				}
 			}
 			return spawn(ctx, spec)
@@ -708,7 +703,7 @@ func (a *App) executeToolLive(ctx context.Context, s session.Session, agent Agen
 		a.backgroundMu.Unlock()
 	}
 	var startBackground func(func(context.Context) port.BackgroundCompletion) error
-	if depth == 0 && tc.Parent == "" && !agent.Trial {
+	if depth == 0 && tc.Parent == "" && !agent.isolated() {
 		startBackground = func(work func(context.Context) port.BackgroundCompletion) error {
 			if background != nil {
 				return fmt.Errorf("this call already started background work")
@@ -842,8 +837,8 @@ func (a *App) executeToolLive(ctx context.Context, s session.Session, agent Agen
 		// benchmark run silently loses network the moment a container has bwrap/sandbox-exec, and
 		// subagents (same execute path) inherit it too.
 		Checkpoint: a.checkpointFn(depth, s),
-		Sandbox: port.SandboxSpec{Mode: a.sandboxModeFor(sid), Workdir: workdir, AllowNet: !agent.Trial && a.cfg.Permission == "allow",
-			ReadOnly: trialReadOnlyPaths(a.cfg, workdir, agent.Trial), TempDir: isolatedTemp, StrictWrites: agent.Trial},
+		Sandbox: port.SandboxSpec{Mode: a.sandboxModeFor(sid), Workdir: workdir, AllowNet: !agent.isolated() && a.cfg.Permission == "allow",
+			ReadOnly: trialReadOnlyPaths(a.cfg, workdir, agent.isolated()), TempDir: isolatedTemp, StrictWrites: agent.isolated()},
 	})
 	// Cut by the process shutting down while it ran: the same uncertainty a crash leaves, so the
 	// same answer startup recovery gives — it may have run, it was not run again, the person decides.
@@ -875,7 +870,7 @@ func (a *App) executeToolLive(ctx context.Context, s session.Session, agent Agen
 		a.activateTools(conversation, []string{"bash_output", "bash_input", "bash_kill", "wait_for"})
 	}
 	var producedInventory string
-	if tc.Parent == "" && depth == 0 && !agent.Trial && guard != nil {
+	if tc.Parent == "" && depth == 0 && !agent.isolated() && guard != nil {
 		if planner, ok := a.cfg.Observer.(inventoryRoutinePlanner); ok {
 			inventory := ""
 			eligible := !dispatch.grouped && !res.IsError && !res.Background && ctx.Err() == nil

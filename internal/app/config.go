@@ -18,14 +18,15 @@ type AgentSpec struct {
 	pinnedProvider  port.LLMProvider
 	preserveContext bool // checkpoint histories cannot be independently summarized
 
-	Trial       bool    // local experiment: no live retrieval or companion introductions
-	trialMemory *string // host-captured durable instructions for this experiment
-	lean        bool    // drop the main conversation's guides from the system prompt (SpawnSpec.Lean)
-	Name        string
-	System      string
-	Tools       []string
-	Model       session.ModelRef
-	Provider    string // named LLM profile (different endpoint/key); empty = default backend
+	isolatedReader bool    // reusable read-only child with no ambient context
+	Trial          bool    // local experiment: no live retrieval or companion introductions
+	memoryOverride *string // nil inherits project memory, empty suppresses it
+	lean           bool    // drop the main conversation's guides from the system prompt (SpawnSpec.Lean)
+	Name           string
+	System         string
+	Tools          []string
+	Model          session.ModelRef
+	Provider       string // named LLM profile (different endpoint/key); empty = default backend
 	// Groups are the AGENT GROUPS this agent belongs to, and they decide which shared skills it is
 	// offered: a skill declaring `agent-groups` reaches it only when the two sets intersect.
 	//
@@ -34,6 +35,8 @@ type AgentSpec struct {
 	// it is the reason to label one. "*" asks for the whole shelf.
 	Groups []string
 }
+
+func (a AgentSpec) isolated() bool { return a.Trial || a.isolatedReader }
 
 // ProfileDef is a named LLM backend definition (endpoint/key/model + one optional
 // custom header), editable in the /route menu and persisted to [llm.profiles.*].

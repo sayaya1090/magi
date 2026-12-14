@@ -56,7 +56,7 @@ func s2Trigger(steps []port.ChildStep) bool {
 // maybeRunS2 owns scheduling. The model does not need to request the tool.
 // All execution still traverses the ordinary policy, isolation and event path.
 func (a *App) maybeRunS2(ctx context.Context, tc turnCtx, task string, attempted, recalled *bool) {
-	if *attempted || tc.depth != 0 || tc.agent.Trial || len(tc.agent.Tools) != 0 || ctx.Err() != nil {
+	if *attempted || tc.depth != 0 || tc.agent.isolated() || len(tc.agent.Tools) != 0 || ctx.Err() != nil {
 		return
 	}
 	available := contextToolNames(a.sessionToolSpecs(tc.s.ID, tc.agent))

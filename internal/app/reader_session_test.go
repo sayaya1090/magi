@@ -395,30 +395,11 @@ func (l *observationReviewer) StreamChat(ctx context.Context, req port.ChatReque
 func TestReaderHistoricalObservationBudget(t *testing.T) {
 	for _, want := range []string{"off", "read failed"} {
 		t.Run(want, func(t *testing.T) {
-			llm := &observationReviewer{}
-			a, s, _ := spawnApp(t, llm)
-			path := filepath.Join(s.Workdir, "sample.txt")
+			initial := ""
 			if want == "off" {
-				if err := os.WriteFile(path, []byte("flag=off"), 0600); err != nil {
-					t.Fatal(err)
-				}
+				initial = "flag=off"
 			}
-			first := readerOK(t, a, s, port.ReaderRequest{Action: "create", Request: "initial"}, "inspect sample.txt")
-			if len(first.Evidence) != 1 {
-				t.Fatal(first)
-			}
-			ctx := context.Background()
-			parent, err := a.store.Read(ctx, s.ID, 0)
-			if err != nil {
-				t.Fatal(err)
-			}
-			log, err := a.readerHistory(ctx, readerRecords(parent, s.ID)[1])
-			if err != nil || !strings.Contains(turnToolEvidence(log, 5), "sample.txt") {
-				t.Fatal("missing Council source", err)
-			}
-			if err := os.WriteFile(path, []byte("flag=on"), 0600); err != nil {
-				t.Fatal(err)
-			}
+			a, s, first := historicalReaderFixture(t, initial)
 			question := "What did the original read observe before the edit?"
 			control := readerOK(t, a, s, port.ReaderRequest{Action: "create", Request: "control"}, question)
 			shared := readerOK(t, a, s, port.ReaderRequest{Action: "create", Request: "shared", Ref: first.Ref, Run: first.Run, Evidence: first.Evidence[0]}, question)
@@ -459,7 +440,7 @@ func TestReaderCrashAroundPrompt(t *testing.T) {
 			if err := a.store.Truncate(ctx, id, log[len(log)-2].Seq); err != nil {
 				t.Fatal(err)
 			}
-			boundary, want, calls := r.Start, "completed", 2
+			boundary, want, calls := r.Start, readerCompleted, 2
 			if point == "after-prompt" {
 				boundary++
 				want = "interrupted"
@@ -476,5 +457,41 @@ func TestReaderCrashAroundPrompt(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestReaderRecoveryRejectsMismatchedReceipt(t *testing.T) {
+	ctx := context.Background()
+	a, s, _ := spawnApp(t, &usageLLM{text: "done"})
+	readerOK(t, a, s, port.ReaderRequest{Action: "create", Request: "original"}, "inspect")
+	log, err := a.store.Read(ctx, s.ID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	records := readerRecords(log, s.ID)
+	if len(records) != 2 {
+		t.Fatal(records)
+	}
+	reservation, saved := records[0], records[1]
+	for _, change := range []func(*readerRecord){
+		func(r *readerRecord) { r.Access = "different" },
+		func(r *readerRecord) { r.Ref = "different" },
+		func(r *readerRecord) { r.Seq++ },
+		func(r *readerRecord) { r.State = readerRunning },
+	} {
+		bad := saved
+		change(&bad)
+		data, err := json.Marshal(bad)
+		if err != nil {
+			t.Fatal(err)
+		}
+		child := []event.Event{{Type: event.TypeReaderRun, Seq: saved.Seq, Data: data}}
+		if _, err := a.recoverReaderReceipt(ctx, s.ID, reservation, child); err == nil {
+			t.Fatal("accepted mismatched receipt")
+		}
+	}
+	after, err := a.store.Read(ctx, s.ID, 0)
+	if err != nil || len(after) != len(log) {
+		t.Fatal("invalid receipt changed parent", err)
 	}
 }

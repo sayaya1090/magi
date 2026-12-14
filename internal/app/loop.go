@@ -45,7 +45,7 @@ func (a *App) run(ctx context.Context, sid session.SessionID) error {
 // volatile context (plan/experience/RAG) is injected separately, never here.
 func (a *App) buildStepSystem(sid session.SessionID, agent AgentSpec, workdir string, evs []event.Event, available map[string]bool) string {
 	parts := a.systemFragmentsFor(agent, workdir, available)
-	if !agent.Trial && a.companionStartupNudge(sid, workdir, evs, available) {
+	if !agent.isolated() && a.companionStartupNudge(sid, workdir, evs, available) {
 		parts = append(parts, contextFragment{id: "system/companion-introduction", source: "companionStartupNudge", lane: turnSystem, text: companionStartupGuide})
 	}
 	// Language lock: weak models ignore a "reply in the user's language" rule buried in a long
