@@ -1,7 +1,7 @@
 -- engram — 자기개선 관찰자 플러그인 (관찰 이벤트 기반 교훈/스킬 학습).
 -- 캡처: user_message에 결과 신호가 보이면 magi.analyze 사이드카(도구 없음)로
 -- 교훈/검증된 스킬을 추출해 SESSION_SUMMARY.md / .claude/skills 에 기록.
--- 회상: register_context_provider 로 최근 교훈을 컨텍스트에 주입.
+-- 관리 기억은 호스트에서 검색한다. 원장 주입은 명시적으로 켤 때만 사용한다.
 -- (관찰 이벤트는 호스트가 턴 경로 밖의 워커에서 돌리므로 사이드카가 턴을 막지 않는다.
 -- 사이드카가 도는 동안 이 플러그인의 컨텍스트 프로바이더는 그 스텝을 스킵할 수 있다 —
 -- 호스트의 바운드 락 획득이 의도한 우아한 퇴화다. 파일 쓰기는 호스트의 단일 관찰
@@ -45,8 +45,8 @@ local LEDGER_DIVIDER = "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |"
 -- 정정으로 밀려난 옛 주장이 계속 주입되고 새 기록을 중복으로 막던 것이 원장의 약점이었다.
 local ARCHIVE_TITLE = "## 이전 기록 (정정·아카이브 — 회상에 주입되지 않음)"
 local MAX_RECENT = 8        -- 사이드카 입력 윈도우
-local MAX_LESSON_ROWS = 50  -- 회상 주입 상한(행)
-local MAX_LESSON_CHARS = 6000
+local MAX_LESSON_ROWS = 3  -- 회상 주입 상한(행)
+local MAX_LESSON_CHARS = 1500
 local MAX_ACTIVE_ROWS = 80  -- 활성 표 상한 — 초과분은 오래된 행부터 아카이브로 (스킬 prune과 대칭)
 
 -- 세션별 최근 대화 윈도우 / 세션 내 중복 교훈 가드
@@ -866,7 +866,7 @@ local function append_lesson(entry, replaces)
   local written, err = magi.write_file(SUMMARY, out)
   if not written then
     magi.log("engram: lesson was not written: " .. tostring(err))
-    return false
+    return nil
   end
   return true, new_row, previous_row
 end
@@ -977,7 +977,7 @@ local function save_skill(skill)
       -- 긴 검증 스크립트는 부속 파일로 분리 — magi가 번들 리소스 매니페스트로
       -- 스킬 디렉토리 파일 목록을 본문에 노출하므로 상대 참조가 해석된다.
       local written, err = magi.write_file(SKILLS_DIR .. "/" .. slug .. "/scripts/verify.sh", verify)
-      if not written then magi.log("engram: verification script not written: " .. tostring(err)); return nil end
+      if not written then magi.log("engram: verification script not written: " .. tostring(err)); return false end
       body[#body + 1] = "scripts/verify.sh 를 실행해 확인한다(셸 스크립트)."
     else
       body[#body + 1] = verify
@@ -999,7 +999,7 @@ local function save_skill(skill)
   end
   body[#body + 1] = "<!-- engram: 작업 이력에서 자동 추출된 스킬 -->"
   local written, err = magi.write_file(SKILLS_DIR .. "/" .. slug .. "/SKILL.md", table.concat(body, "\n"))
-  if not written then magi.log("engram: skill not written: " .. tostring(err)); return nil end
+  if not written then magi.log("engram: skill not written: " .. tostring(err)); return false end
   magi.store_set("managed_skill_snapshot:" .. magi.workdir() .. ":" .. slug, table.concat(body, "\n"))
   magi.store_set("managed_verify_snapshot:" .. magi.workdir() .. ":" .. slug, magi.read_file(SKILLS_DIR .. "/" .. slug .. "/scripts/verify.sh") or "")
   index_skill(slug, desc)
@@ -1073,7 +1073,7 @@ local function append_evidence_to_existing(sid, host_outcome, lesson_text)
   if new_status ~= "" then payload.status = new_status end
   if hit.valid_until and hit.valid_until ~= "" then payload.valid_until = hit.valid_until end
   if type(hit.links) == "table" and #hit.links > 0 then payload.links = hit.links end
-  enqueue_managed_object(hit.object_id, hit.revision, payload)
+  if not enqueue_managed_object(hit.object_id, hit.revision, payload) then return nil end
   magi.log("engram: 기존 기억 근거 보강 (" .. hit.object_id .. ", 세션 " .. session_count .. "개)")
   return true
 end
@@ -1151,18 +1151,24 @@ end
 local function push_reflection_observation(sid, host_outcome, text)
   if not text or text == "" then return end
   local key = "reflection_inbox_v1:" .. magi.workdir()
-  local prev = magi.store_get(key) or ""
-  local items = magi.json_decode(prev == "" and "[]" or prev)
-  if type(items) ~= "table" then items = {} end
-  items[#items + 1] = {
-    session = tostring(sid or ""),
-    at = magi.time(),
-    outcome = tostring(host_outcome or ""),
-    text = truncate_observation(text),
-  }
-  while #items > 25 do table.remove(items, 1) end
-  magi.store_compare_exchange(key, prev, magi.json_encode(items))
-  magi.store_set("dream_dirty_v1:" .. magi.workdir(), "1")
+  local observation = truncate_observation(text)
+  for _ = 1, 6 do
+    local prev = magi.store_get(key) or ""
+    local items = magi.json_decode(prev == "" and "[]" or prev)
+    if type(items) ~= "table" then return false end
+    for _, item in ipairs(items) do
+      if item.session == sid and item.text == observation and item.outcome == host_outcome then return true end
+    end
+    if #items >= 64 then magi.log("engram: reflection queue full") return false end
+    items[#items+1] = {session=sid, at=magi.time(), outcome=host_outcome, text=observation}
+    if magi.store_compare_exchange(key, prev, magi.json_encode(items)) then
+      magi.store_set("dream_dirty_v1:" .. magi.workdir(), "1")
+      return true
+    end
+  end
+  magi.log("engram: reflection queue contention")
+  return false
+
 end
 
 local function record_extracted_lesson(sid, lesson, user, host_outcome)
@@ -1207,8 +1213,10 @@ local function record_extracted_lesson(sid, lesson, user, host_outcome)
   local full_text = "[" .. tostring(lesson.category or "기타") .. "] " .. tostring(lesson.task)
     .. " — " .. tostring(lesson.approach or "") .. " → " .. outcome .. ": " .. tostring(lesson.lesson)
   if not replaces then
-    if append_evidence_to_existing(sid, host_outcome, full_text) then
-      push_reflection_observation(sid, host_outcome, full_text)
+    local reinforced = append_evidence_to_existing(sid, host_outcome, full_text)
+    if reinforced == nil then seen[key] = nil return false end
+    if reinforced then
+      magi.store_set("dream_dirty_v1:" .. magi.workdir(), "1")
       return
     end
     if lesson_is_duplicate(lesson.lesson) then
@@ -1223,6 +1231,7 @@ local function record_extracted_lesson(sid, lesson, user, host_outcome)
     task = tostring(lesson.task), approach = tostring(lesson.approach or ""),
     outcome = outcome, lesson = tostring(lesson.lesson),
   }, replaces)
+  if ok == nil then seen[key] = nil return false end
   if ok then
     magi.log("engram: 교훈 기록 — " .. tostring(lesson.task))
     note_kept(sid, "lesson: " .. tostring(lesson.task) .. " — " .. tostring(lesson.lesson))
@@ -1235,47 +1244,48 @@ end
 
 -- 캡처: 결과가 확정된 턴 → 사이드카 분석 → 교훈 기록 + 검증된 스킬 저장.
 -- 이 핸들러는 호스트의 관찰 워커에서 돌므로 느린 사이드카가 턴을 막지 않는다.
-local function analyze_and_record(sid, hint, user, used_csv, host_outcome, override_input)
-  local input = override_input
-  if not input then
-    local r = recent[sid]
-    if not r or #r < 2 then return end -- 직전 시도가 될 맥락 부족
-    input = render_window(r)
-    if hint and hint ~= "" then input = input .. "\n\n" .. hint end
-  end
-  local ld = lessons_digest()
-  if ld ~= "" then input = input .. "\n\n" .. ld end
-  -- Skills loaded THIS turn → mark them in the digest so the sidecar won't clone a skill the
-  -- success actually came from using (the duplicate-skill loop).
-  local used = nil
-  if used_csv and used_csv ~= "" then
-    used = {}
-    for name in string.gmatch(used_csv, "[^,]+") do used[name] = true end
-  end
-  local digest, bodies_sent = skills_digest(used, input)
-  if digest ~= "" then input = input .. "\n\n" .. digest end
-  local model = magi.store_get("sidecar_model") -- [plugins.engram] sidecar_model 오버라이드
-  local raw, err = magi.analyze{ system = SIDECAR_PROMPT, text = input, model = model, label = "facts" }
-  if not raw then
-    magi.log("engram: 사이드카 실패(무시): " .. tostring(err))
-    return
-  end
-  local result = parse_cortex_json(raw)
+local function analyze_and_record(sid, user, used_csv, host_outcome, input, result, bodies_sent, checkpoint)
   if not result then
-    magi.log("engram: 사이드카 응답 파싱 실패(무시)")
-    return
+    local ld = lessons_digest()
+    if ld ~= "" then input = input .. "\n\n" .. ld end
+    -- Skills loaded THIS turn → mark them in the digest so the sidecar won't clone a skill the
+    -- success actually came from using (the duplicate-skill loop).
+    local used = nil
+    if used_csv and used_csv ~= "" then
+      used = {}
+      for name in string.gmatch(used_csv, "[^,]+") do used[name] = true end
+    end
+    local digest
+    digest, bodies_sent = skills_digest(used, input)
+    if digest ~= "" then input = input .. "\n\n" .. digest end
+    local model = magi.store_get("sidecar_model") -- [plugins.engram] sidecar_model 오버라이드
+    local raw, err = magi.analyze{ system = SIDECAR_PROMPT, text = input, model = model, label = "facts" }
+    if not raw then
+      magi.log("engram: 사이드카 실패(재시도): " .. tostring(err))
+      return
+    end
+    result = parse_cortex_json(raw)
+    if type(result) ~= "table" or
+        (not raw:match('"lesson"%s*:') and not raw:match('"lessons"%s*:') and not raw:match('"skill"%s*:')) or
+        (result.skill and type(result.skill) ~= "table") or
+        (result.lesson and type(result.lesson) ~= "table") or
+        (result.lessons and type(result.lessons) ~= "table") then
+      magi.log("engram: 사이드카 응답 파싱 실패(재시도)")
+      return
+    end
+    if not checkpoint(result, bodies_sent) then return false end
   end
   if not result.lesson and type(result.lessons) ~= "table" and not result.skill then
     magi.log("engram: 기록할 교훈/스킬 없음(사소하거나 미확정)")
-    return
+    return true
   end
 
   if type(result.lessons) == "table" then
     for _, item in ipairs(result.lessons) do
-      record_extracted_lesson(sid, item, user, host_outcome)
+      if record_extracted_lesson(sid, item, user, host_outcome) == false then return false end
     end
   elseif result.lesson then
-    record_extracted_lesson(sid, result.lesson, user, host_outcome)
+    if record_extracted_lesson(sid, result.lesson, user, host_outcome) == false then return false end
   end
 
   -- 검증된 성공의 스킬만 저장 (사이드카 프롬프트의 결정 규칙이 1차 게이트)
@@ -1313,7 +1323,8 @@ local function analyze_and_record(sid, hint, user, used_csv, host_outcome, overr
     local slug = save_skill(skill)
     -- nil = 유사-스킬 백스톱이 생성을 막았다. 여기서 그대로 이어가면 nil 연결(concat)이
     -- 핸들러 전체를 죽여 이 턴의 prune까지 건너뛴다 — 백스톱이 발동할 때마다.
-    if not slug then return end
+    if slug == false then return false end
+    if not slug then return true end
     magi.log("engram: 스킬 저장 — " .. slug)
     note_kept(sid, "skill: " .. slug)
     -- 세션 키와 함께: 취소 창이 스토어 전역이면, 다른 세션의 무관한 질문에 "아니요"라
@@ -1338,6 +1349,7 @@ local function analyze_and_record(sid, hint, user, used_csv, host_outcome, overr
     })
     if not synced then magi.notify(sid, "engram: 스킬은 로컬에 저장했지만 경험 저장소 반영은 대기 중입니다.") end
   end
+  return true
 end
 
 -- 짧은 부정 응답(자동 저장된 스킬 취소) 판정.
@@ -1656,47 +1668,100 @@ local function load_facts_inbox()
   local key = "engram_inbox_v1:" .. magi.workdir()
   local raw = magi.store_get(key) or ""
   local list = magi.json_decode(raw == "" and "[]" or raw)
-  if type(list) ~= "table" then return {}, raw, key end
+  if type(list) ~= "table" or (next(list) ~= nil and #list == 0) then return nil, raw, key end
+  for _, item in ipairs(list) do
+    if type(item) ~= "table" or type(item.window) ~= "string" then return nil, raw, key end
+  end
   return list, raw, key
 end
 
-local function flush_facts_inbox(force, fallback_batch)
-  local list, raw, key = load_facts_inbox()
-  if #list == 0 then return false end
-  local need = fallback_batch or FACTS_BATCH_DEFAULT
-  if not force and #list < need then return false end
-  magi.store_compare_exchange(key, raw, "[]")
-  local parts = {}
-  local last_sid = "batch"
-  local last_user = nil
-  local last_outcome = "unverified"
-  local skills_seen, skills_list = {}, {}
-  for idx, item in ipairs(list) do
-    if type(item) == "table" then
-      last_sid = tostring(item.session or last_sid)
-      if item.user and item.user ~= "" then last_user = item.user end
-      if item.outcome and item.outcome ~= "" then last_outcome = item.outcome end
-      if item.skills and item.skills ~= "" then
-        for sk in string.gmatch(tostring(item.skills), "[^,]+") do
-          if not skills_seen[sk] then
-            skills_seen[sk] = true
-            skills_list[#skills_list + 1] = sk
+-- All mutations, including completion, start from a fresh snapshot. A concurrent
+-- append must survive an in-flight model call. Keep the claim in the same CAS.
+local function edit_facts(edit)
+  for _ = 1, 6 do
+    local list, raw, key = load_facts_inbox()
+    if not list then return false end
+    local changed = edit(list)
+    if not changed then return false end
+    if magi.store_compare_exchange(key, raw, magi.json_encode(list)) then return true end
+  end
+  magi.log("engram: facts queue contention")
+  return false
+end
+
+local function flush_facts_inbox(force)
+  local now = epoch_of(magi.time()) or 0
+  local batch, claim
+  if not edit_facts(function(list)
+    batch = {}
+    for _, first in ipairs(list) do
+      if (first.until_epoch or 0) <= now then
+        local n = math.min(8, facts_batch_size(first.outcome))
+        for _, item in ipairs(list) do
+          if item.session == first.session and item.user == first.user and item.outcome == first.outcome
+              and item.claim == first.claim and (item.until_epoch or 0) <= now then
+            batch[#batch+1] = item
+            if not first.claim and #batch >= n then break end
           end
         end
+        if force or first.claim or #batch >= n then
+          claim = magi.nonce(16)
+          for _, item in ipairs(batch) do
+            item.claim, item.until_epoch, item.running = claim, now + 660, true
+          end
+          return true
+        end
+        batch = {}
       end
-      parts[#parts + 1] = "[배치 턴 " .. idx .. "/" .. #list .. "]\n"
-        .. tostring(item.window or "") .. "\n" .. tostring(item.hint or "")
     end
+  end) then return false end
+
+  local first, parts, skills = batch[1], {}, {}
+  for i, item in ipairs(batch) do
+    parts[i] = item.window .. "\n" .. (item.hint or "")
+    skills[i] = item.skills or ""
   end
-  if #parts == 0 then return false end
-  analyze_and_record(
-    last_sid,
-    "",
-    last_user,
-    table.concat(skills_list, ","),
-    last_outcome,
-    table.concat(parts, "\n\n===\n\n")
-  )
+  local function update(fn)
+    return edit_facts(function(list)
+      local found = false
+      for i = #list, 1, -1 do
+        if list[i].claim == claim then
+          fn(list[i], list, i)
+          found = true
+        end
+      end
+      return found
+    end)
+  end
+  local function checkpoint(result, bodies)
+    -- Reset selection on every CAS retry, including concurrent appends.
+    return edit_facts(function(list)
+      for _, item in ipairs(list) do
+        if item.claim == claim then
+          item.extracted, item.bodies = result, bodies
+          return true
+        end
+      end
+    end)
+  end
+  local extracted, bodies
+  for _, item in ipairs(batch) do
+    if item.extracted then extracted, bodies = item.extracted, item.bodies end
+  end
+  local ok, done = pcall(analyze_and_record, first.session, first.user, table.concat(skills, ","),
+    first.outcome, table.concat(parts, "\n\n===\n\n"), extracted, bodies, checkpoint)
+  if not ok or not done then
+    update(function(item)
+      item.running = nil
+      item.failures = math.min(7, (item.failures or 0) + 1)
+      item.until_epoch = (epoch_of(magi.time()) or now) + math.min(3600, 60 * 2 ^ (item.failures - 1))
+    end)
+    magi.log("engram: facts pending; automatic backoff, /engram-reflect retries immediately")
+    return false
+  end
+  if not update(function(_, list, i) table.remove(list, i) end) then return false end
+  local key = "facts_recent_v1:" .. magi.workdir()
+  if #batch == 1 and first.signature then magi.store_set(key, first.signature) end
   notify_knowledge_change()
   return true
 end
@@ -1706,28 +1771,23 @@ local function enqueue_facts_inbox(sid, hint, user, used_csv, outcome)
   if not r or #r < 2 then return false end
   local window = render_window(r)
   if #window < 20 then return false end
-  local batch_n = facts_batch_size(outcome)
-  if batch_n <= 1 then
-    analyze_and_record(sid, hint, user, used_csv, outcome)
+  local n = facts_batch_size(outcome)
+  local sig = magi.sha256(magi.json_encode({sid, user or "", outcome, hint or "", used_csv or "", r[#r-1].text, r[#r].text}))
+  if n == 1 and magi.store_get("facts_recent_v1:" .. magi.workdir()) == sig then
+    return flush_facts_inbox(false)
+  end
+  local item = {session=sid, at=magi.time(), outcome=outcome, user=user, skills=used_csv,
+    window=n == 1 and window or truncate_observation(window), hint=truncate_observation(hint), signature=sig}
+  if not edit_facts(function(list)
+    if #list >= 64 then magi.log("engram: facts queue full; observation rejected") return false end
+    if n == 1 then
+      for _, old in ipairs(list) do if old.signature == sig then return false end end
+    end
+    list[#list+1] = item
     return true
-  end
-  local list, raw, key = load_facts_inbox()
-  list[#list + 1] = {
-    session = tostring(sid or ""),
-    at = magi.time(),
-    outcome = tostring(outcome or ""),
-    hint = truncate_observation(hint),
-    user = user,
-    skills = used_csv,
-    window = truncate_observation(window),
-  }
-  while #list > 32 do table.remove(list, 1) end
-  magi.store_compare_exchange(key, raw, magi.json_encode(list))
+  end) then return flush_facts_inbox(false) end
   notify_knowledge_change()
-  if #list >= batch_n then
-    return flush_facts_inbox( true, batch_n )
-  end
-  return false
+  return flush_facts_inbox(false)
 end
 
 local function reflection_item_sig(it)
@@ -1831,7 +1891,18 @@ local function remove_dead_letters(dead_key, restored)
 end
 
 local function run_reflection(trigger_reason, explicit, compaction_summary)
-  flush_facts_inbox(true, 1)
+  if explicit then
+    edit_facts(function(list)
+      local changed = false
+      for _, item in ipairs(list) do
+        if (item.failures or 0) > 0 and not item.running then
+          item.failures, item.until_epoch, changed = 0, 0, true
+        end
+      end
+      return changed
+    end)
+  end
+  flush_facts_inbox(true)
   local rkey = "reflection_inbox_v1:" .. magi.workdir()
   local fail_key = "reflection_failures_v1:" .. magi.workdir()
   local fail_ts_key = "reflection_fail_epoch_v1:" .. magi.workdir()
@@ -1902,25 +1973,27 @@ local function run_reflection(trigger_reason, explicit, compaction_summary)
       local obs_lines = { "[session=" .. tostring(it.session or "") .. " outcome=" .. tostring(it.outcome or "") .. "] " .. it.text }
       local query_parts = { it.text }
       local existing_by_id = {}
-      local mem_lines = {}
+      local mem_lines, remaining = {}, 4096
       if type(magi.search_experience) == "function" then
         local hits = magi.search_experience{
-          query = table.concat(query_parts, " "),
-          kind = "memory",
-          state = "active",
-          limit = 10,
-          min_similarity = 0.20,
+          query = table.concat(query_parts, " "), kind = "memory", state = "active",
+          limit = 4, min_similarity = 0.20,
         }
         if type(hits) == "table" then
           for _, h in ipairs(hits) do
-            if type(h) == "table" and h.object_id then
-              existing_by_id[h.object_id] = h
-              mem_lines[#mem_lines + 1] = "- id=" .. tostring(h.object_id)
-                .. " rev=" .. tostring(h.revision or "")
-                .. " tier=" .. tostring(h.tier or "reference")
-                .. " status=" .. tostring(h.status or "observed")
-                .. " desc=" .. tostring(h.description or "")
-                .. " :: " .. tostring(h.text or "")
+            if type(h) == "table" and h.object_id and remaining > 256 then
+              local body = tostring(h.text or "")
+              local line = "- id=" .. h.object_id .. " tier=" .. tostring(h.tier or "reference")
+                .. " status=" .. tostring(h.status or "observed") .. " desc="
+                .. utf8_safe_head(tostring(h.description or ""), 240) .. " :: " .. body
+              if #line <= math.min(remaining, 1800) then
+                existing_by_id[h.object_id] = h
+              else
+                -- A partial view cannot authorize overwriting the unseen suffix.
+                line = "- [read-only excerpt] " .. utf8_safe_head(body, math.min(900, remaining-32))
+              end
+              mem_lines[#mem_lines+1] = line
+              remaining = remaining - #line - 1
             end
           end
         end
@@ -2049,7 +2122,7 @@ local function reflection_backlog_count()
   local rraw = magi.store_get("reflection_inbox_v1:" .. magi.workdir()) or ""
   local items = magi.json_decode(rraw == "" and "[]" or rraw)
   local n = type(items) == "table" and #items or 0
-  return n + #(load_facts_inbox())
+  return n + #(load_facts_inbox() or {})
 end
 
 local function run_dream(origin, reason)
@@ -2339,6 +2412,7 @@ local function run_dream(origin, reason)
       for _, mg in ipairs(parsed.merges) do
         if type(mg) == "table" and mg.keep_id and allowed[mg.keep_id] and by_id[mg.keep_id] and mg.text and tostring(mg.text) ~= "" then
           local keep = by_id[mg.keep_id]
+          local targets = {}
           local links = {}
           if type(keep.links) == "table" then
             for _, lk in ipairs(keep.links) do links[#links + 1] = lk end
@@ -2348,6 +2422,28 @@ local function run_dream(origin, reason)
               aid = tostring(aid or "")
               if aid ~= "" and aid ~= keep.object_id and allowed[aid] == allowed[keep.object_id] and by_id[aid] then
                 links[#links + 1] = aid
+                targets[#targets+1] = aid
+              end
+            end
+          end
+          local keep_payload = {
+            kind = "memory",
+            state = "active",
+            host_outcome = keep.host_outcome or "verified",
+            text = tostring(mg.text),
+            description = tostring(mg.description and mg.description ~= "" and mg.description or keep.description or ""),
+            memory_kind = tostring(mg.kind and mg.kind ~= "" and mg.kind or keep.memory_kind or "lesson"),
+            areas = type(mg.areas) == "table" and #mg.areas > 0 and mg.areas or keep.areas,
+            tier = tostring(mg.tier and mg.tier ~= "" and mg.tier or keep.tier or "reference"),
+            status = tostring(mg.status and mg.status ~= "" and mg.status or "observed"),
+            valid_until = tostring(keep.valid_until or ""),
+            evidence = keep.evidence,
+            links = links,
+          }
+          local ok, new_rev = enqueue_managed_object(keep.object_id, keep.revision, keep_payload)
+          if ok then
+            -- Only retire sources after committing the replacement.
+            for _, aid in ipairs(targets) do
                 local target = by_id[aid]
                 -- Pressure 모드에서는 원본 디테일이 손실되지 않도록 state="active", tier="reference"로 보존(Split & Link)
                 local archive_state = (origin == "pressure") and "active" or "archived"
@@ -2368,25 +2464,7 @@ local function run_dream(origin, reason)
                 })
                 if not ok then save_failed = true end
                 if ok and new_rev and new_rev ~= "" then target.revision = new_rev end
-              end
             end
-          end
-          local keep_payload = {
-            kind = "memory",
-            state = "active",
-            host_outcome = keep.host_outcome or "verified",
-            text = tostring(mg.text),
-            description = tostring(mg.description and mg.description ~= "" and mg.description or keep.description or ""),
-            memory_kind = tostring(mg.kind and mg.kind ~= "" and mg.kind or keep.memory_kind or "lesson"),
-            areas = type(mg.areas) == "table" and #mg.areas > 0 and mg.areas or keep.areas,
-            tier = tostring(mg.tier and mg.tier ~= "" and mg.tier or keep.tier or "reference"),
-            status = tostring(mg.status and mg.status ~= "" and mg.status or "observed"),
-            valid_until = tostring(keep.valid_until or ""),
-            evidence = keep.evidence,
-            links = links,
-          }
-          local ok, new_rev = enqueue_managed_object(keep.object_id, keep.revision, keep_payload)
-          if ok then
             merged_n = merged_n + 1
             if new_rev and new_rev ~= "" then keep.revision = new_rev end
           else
@@ -2443,7 +2521,7 @@ local function run_dream(origin, reason)
     analysis_failed and "분석 미완료" or "완료", tostring(origin), tostring(reason),
     expired_n, promoted_n, demoted_n, merged_n, model_calls, deferred, core_chars
   )
-  if not analysis_failed then magi.store_set("dream_last_date_v1:" .. magi.workdir(), string.sub(magi.time(), 1, 10)) end
+  if not analysis_failed and deferred == 0 then magi.store_set("dream_last_date_v1:" .. magi.workdir(), string.sub(magi.time(), 1, 10)) end
   magi.store_set("dream_dirty_v1:" .. magi.workdir(), (analysis_failed or deferred > 0) and "1" or "0")
   magi.store_set("pressure_last_chars_v1:" .. magi.workdir(), tostring(core_chars))
   magi.log(summary)
@@ -2459,7 +2537,7 @@ local function has_worthwhile_reflection_backlog()
   local rraw = magi.store_get(rkey) or ""
   local items = magi.json_decode(rraw == "" and "[]" or rraw)
   if type(items) ~= "table" then items = {} end
-  local fitems = load_facts_inbox()
+  local fitems = load_facts_inbox() or {}
   local total = #items + #fitems
   if total < min_obs then
     return false
@@ -2490,8 +2568,12 @@ local function maybe_idle_dream()
     return
   end
 
-  magi.store_set(ekey, tostring(now_epoch))
+  local failed = tonumber(magi.store_get("dream_failed_epoch_v1:" .. magi.workdir()) or "0") or 0
+  if failed > 0 and now_epoch - failed < PRESSURE_COOLDOWN_SECONDS then return end
   run_dream("idle", "interval")
+  if magi.store_get(dkey) == "0" then
+    magi.store_set(ekey, tostring(epoch_of(magi.time()) or now_epoch))
+  end
 end
 
 local function check_memory_pressure()
@@ -2560,6 +2642,32 @@ local function maybe_pressure_dream(reason, core_chars)
   return true
 end
 
+-- Observational counters only. A verified turn following a recall is not
+-- proof that the recalled material caused the result.
+local function recall_stats()
+  local key = "recall_stats_v1:" .. magi.workdir()
+  local raw = magi.store_get(key) or ""
+  return magi.json_decode(raw == "" and "{}" or raw), key, raw
+end
+
+local function count_recall(ev, outcome)
+  if not ev.memory_shown then return end
+  for _ = 1, 5 do
+    local stats, key, raw = recall_stats()
+    if type(stats) ~= "table" then return end
+    local pulled = (tonumber(ev.memory_hits) or 0) > 0
+    local cohort = pulled and "hit" or ((tonumber(ev.memory_shown) or 0) > 0 and "excerpt" or "other")
+    local function add(k,n) stats[k] = (stats[k] or 0) + (tonumber(n) or 0) end
+    add("pulls", ev.memory_pulls)
+    add("hits", ev.memory_hits)
+    add("excerpts", ev.memory_shown)
+    add(cohort .. "_turns", 1)
+    add(cohort .. "_verified", outcome == "verified" and 1 or 0)
+    add(cohort .. "_tokens", ev.tokens)
+    if magi.store_compare_exchange(key, raw, magi.json_encode(stats)) then return end
+  end
+end
+
 magi.on("turn_finished", function(ev)
   flush_managed()
   if is_dream_session(ev.session) then
@@ -2567,6 +2675,7 @@ magi.on("turn_finished", function(ev)
   end
   push_recent(ev.session, "assistant", ev.text)
   local outcome = ev.outcome or "done"
+  if recordLessons() then count_recall(ev, outcome) end
   update_usage(ev.skills, outcome)
   if ANALYZE_OUTCOMES[outcome] and recordLessons() and not is_classifier_blocked(ev.reason) then
     local user = ev.user
@@ -2611,7 +2720,7 @@ magi.on("shutdown", function()
   if has_worthwhile_reflection_backlog() then
     run_reflection("shutdown", false)
   else
-    flush_facts_inbox(true, 1)
+    flush_facts_inbox(true)
   end
 end)
 
@@ -2639,11 +2748,11 @@ magi.register_command{
   name = "engram-flush-facts",
   description = "누적된 팩트(Facts) inbox를 즉시 분석 및 영구 저장소에 반영합니다.",
   execute = function()
-    local ok = flush_facts_inbox(true, 1)
+    local ok = flush_facts_inbox(true)
     if ok then
       return "engram: 팩트 inbox 플러시 완료."
     else
-      return "engram: 플러시할 팩트 inbox가 비어 있습니다."
+      return "engram: 처리 가능한 팩트가 없습니다. 대기 중인 실패 항목은 /engram-reflect로 재시도할 수 있습니다."
     end
   end,
 }
@@ -2675,6 +2784,7 @@ magi.register_slot{
     local refl_count = (refl_inbox and #refl_inbox) or 0
     local dirty = (magi.store_get("dream_dirty_v1:" .. magi.workdir()) or "0") ~= "0"
     local total_pending = facts_count + refl_count
+    local stats = recall_stats() or {}
 
     local status_label = "정상"
     local status_variant = "info"
@@ -2690,6 +2800,7 @@ magi.register_slot{
         badge = total_pending,
       },
       items = {
+        { id = "recall", label = "기억 조회 결과 / 호출", value = (stats.hits or 0) .. " / " .. (stats.pulls or 0) },
         { id = "facts", label = "미정리 팩트", value = tostring(facts_count) .. "건", warning = facts_count > 10 },
         { id = "reflection", label = "대기 교훈", value = tostring(refl_count) .. "건", warning = refl_count > 5 },
         { id = "dream", label = "드림 상태", value = dirty and "정리 필요" or "최신", warning = dirty },
@@ -2707,11 +2818,11 @@ magi.register_slot{
     elseif action_id == "dream" or action_id == "engram-dream" then
       return run_dream()
     elseif action_id == "flush_facts" or action_id == "engram-flush-facts" then
-      local ok = flush_facts_inbox(true, 1)
+      local ok = flush_facts_inbox(true)
       if ok then
         return "engram: 팩트 inbox 플러시 완료."
       else
-        return "engram: 플러시할 팩트 inbox가 비어 있습니다."
+        return "engram: 처리 가능한 팩트가 없습니다. 대기 중인 실패 항목은 /engram-reflect로 재시도할 수 있습니다."
       end
     end
     error("unknown slot action: " .. tostring(action_id))
@@ -2731,8 +2842,13 @@ magi.register_tool{
 -- Evidence remains local to this workspace and separate from causal claims.
 magi.register_command{
   name = "engram-evidence",
-  description = "최근 학습의 변경·대화 근거·불확실성을 조회합니다 (최대 10개).",
-  execute = function()
+  description = "최근 학습 근거(최대 10개) 또는 stats로 회상·턴 결과 집계를 조회합니다.",
+  execute = function(args)
+    if type(args) == "table" then args = table.concat(args, " ") end
+    if tostring(args or ""):match("^%s*stats%s*$") then
+      local stats = recall_stats()
+      return magi.json_encode(stats or {})
+    end
     local rows = magi.json_decode(magi.store_get("learning_evidence_v1:" .. magi.workdir()) or "[]")
     if type(rows) ~= "table" then return "engram: learning evidence is malformed; stored data was preserved" end
     local out = {}
@@ -2741,452 +2857,13 @@ magi.register_command{
   end,
 }
 
--- 로컬 임베딩 서버 연결 및 백그라운드 컨테이너/모델 프로비저닝.
--- 이미 떠 있는 루프백 서버가 있으면 즉시 연결하고(magi.set_embed_endpoint), 없으면 docker/podman 으로
--- magi-engram-embed 컨테이너(amd64는 TEI, arm64는 ollama/ollama) 기동과 bge-m3 모델 내려받기를 백그라운드 파이프(magi.pipe)로
--- 진행한다. 준비가 끝날 때까지 회상은 어휘 검색으로 동작하며 턴을 블로킹하지 않는다.
--- config.toml 에 embed_model 을 직접 둔 사용자는 그 설정을 존중해 손대지 않는다.
-local EMBED_DEFAULT_URL = "http://127.0.0.1:11434/v1"
-local EMBED_FALLBACK_URL = "http://127.0.0.1:11435/v1"
-local EMBED_DEFAULT_MODEL = "bge-m3"
-local EMBED_CONTAINER = "magi-engram-embed"
-local EMBED_VOLUME = "magi-engram-ollama:/root/.ollama"
-local EMBED_IMAGE = "ollama/ollama"
-local EMBED_TEI_IMAGE = "ghcr.io/huggingface/text-embeddings-inference:cpu-1.9.4"
-local EMBED_TEI_VOLUME = "magi-engram-tei:/data"
-local EMBED_TEI_MODEL = "BAAI/bge-m3"
-local EMBED_TEI_REVISION = "5617a9f61b028005a4858fdac845db406aefb181"
-local embed_state = { why = "아직 확인하지 않았습니다" }
-local embed_bg = { pipe = nil, stage = nil, rt = nil, arch = nil, want = nil, url = nil }
-
-local function embed_setting(key)
-  local v = magi.store_get(key)
-  if v == nil then return nil end
-  v = tostring(v)
-  if v == "" then return nil end
-  return v
-end
-
-local function embed_target_url()
-  return embed_setting("embed_url") or embed_setting("embed_managed_url") or EMBED_DEFAULT_URL
-end
-
--- 사용자가 config.toml 에 embed_model 을 직접 정했는가. 읽을 수 없으면(설정 경로 없음 등) 아니라고 본다.
-local function user_embed_configured()
-  local ok, v = pcall(magi.get_config_key, "embed_model", "")
-  return ok and v ~= nil and tostring(v) ~= ""
-end
-
-local function in_test_env()
-  if type(magi.in_test) == "function" and magi.in_test() then
-    return true
-  end
-  if flag("in_test", false) then
-    return true
-  end
-  return false
-end
-
-local function embed_close_pipe()
-  if embed_bg.pipe then
-    pcall(embed_bg.pipe.close)
-    embed_bg.pipe = nil
-  end
-end
-
--- 서버 아키텍처로 이미지를 한 번에 정한다(docs/ENGRAM_MEMORY §11.2). 차례로 시도하는 폴백은 없다.
-local function embed_image_for(arch)
-  if arch == "amd64" then return EMBED_TEI_IMAGE end
-  if arch == "arm64" then return EMBED_IMAGE end
-  return nil
-end
-
-local function embed_is_tei(img)
-  return img ~= nil and img:find("text-embeddings-inference", 1, true) ~= nil
-end
-
--- 컨테이너 런타임(docker -> podman)과 데몬 아키텍처(Server.Arch)를 감지해 캐시한다.
-local function embed_select_runtime(force)
-  if force then
-    magi.store_set("embed_runtime", "")
-    magi.store_set("embed_arch", "")
-    magi.store_set("embed_image", "")
-  end
-  local cached_rt = embed_setting("embed_runtime")
-  if cached_rt then
-    local r = magi.exec(cached_rt, { "version", "--format", "{{.Server.Arch}}" }, { timeout = "5s" })
-    if r and r.code == 0 then
-      local arch = (r.stdout or ""):gsub("%s+", "")
-      if arch == "" then arch = "unknown" end
-      -- 기록된 값을 믿지 않는다. TEI 이전 판은 아키텍처와 무관하게 ollama/ollama 를 기록했다.
-      local img = embed_image_for(arch)
-      magi.store_set("embed_arch", arch)
-      magi.store_set("embed_image", img or "")
-      return cached_rt, arch, img
-    end
-  end
-  for _, cand in ipairs({ "docker", "podman" }) do
-    local r = magi.exec(cand, { "version", "--format", "{{.Server.Arch}}" }, { timeout = "5s" })
-    if r and r.code == 0 then
-      local arch = (r.stdout or ""):gsub("%s+", "")
-      if arch == "" then arch = "unknown" end
-      magi.store_set("embed_runtime", cand)
-      magi.store_set("embed_arch", arch)
-      local img = embed_image_for(arch)
-      magi.store_set("embed_image", img or "")
-      return cand, arch, img
-    end
-  end
-  return nil, nil, nil
-end
-
--- TEI 는 /models 가 없고(404) /info 의 model_id 가 모델을 말한다(cpu-1.9.4 실측).
-local function embed_probe_info(base, want)
-  local root = base:gsub("/+$", ""):gsub("/v1$", "")
-  local r = magi.http{ url = root .. "/info", timeout = "2s" }
-  if not r or r.status ~= 200 then return nil end
-  local doc = magi.json_decode(r.body or "")
-  local id = type(doc) == "table" and doc.model_id
-  if type(id) ~= "string" then return nil end
-  if id == want or id:match("[^/]+$") == want then return id end
-  return nil
-end
-
--- base 의 /models 에서 want 모델(태그 포함, 예: bge-m3:latest)을 찾아 그 id 를 돌려준다.
--- Ollama 는 설치된 모델이 0개일 때 {"object":"list","data":null} 을 반환하므로 이를 빈 목록으로 처리한다.
-local function embed_probe(base, want)
-  -- This runs on the user_message and turn_finished paths with the plugin lock held.
-  local r, err = magi.http{ url = (base:gsub("/+$", "")) .. "/models", timeout = "2s" }
-  if not r then return nil, tostring(err) end
-  if r.status ~= 200 then
-    local info_id = embed_probe_info(base, want)
-    if info_id then return info_id end
-    return nil, "HTTP " .. tostring(r.status)
-  end
-  local doc = magi.json_decode(r.body or "")
-  if type(doc) ~= "table" or (type(doc.data) ~= "table" and doc.object ~= "list") then
-    return nil, "모델 목록 형식이 아닙니다"
-  end
-  for _, m in ipairs(type(doc.data) == "table" and doc.data or {}) do
-    local id = type(m) == "table" and tostring(m.id or "") or ""
-    if id == want or id:sub(1, #want + 1) == want .. ":" then return id end
-  end
-  return nil, want .. " 모델이 없습니다"
-end
-
-local function embed_connect()
-  if user_embed_configured() then
-    embed_state = { why = "config.toml 의 embed_model 설정을 사용합니다(플러그인은 연결하지 않음)" }
-    return false
-  end
-  local url = embed_target_url()
-  local want = embed_setting("embed_model") or EMBED_DEFAULT_MODEL
-  local id, why = embed_probe(url, want)
-  if not id and embed_setting("embed_url") == nil and url ~= EMBED_DEFAULT_URL then
-    local def_id = embed_probe(EMBED_DEFAULT_URL, want)
-    if def_id then
-      url = EMBED_DEFAULT_URL
-      id = def_id
-    end
-  end
-  if not id then
-    embed_state = { url = url, why = why }
-    return false
-  end
-  local ok, err = magi.set_embed_endpoint(url, id)
-  if not ok then
-    embed_state = { url = url, why = tostring(err) }
-    return false
-  end
-  embed_close_pipe()
-  embed_bg.stage = nil
-  embed_state = { url = url, model = id }
-  return true
-end
-
-local function embed_launch_pull(rt, arch, url, want)
-  embed_close_pipe()
-  local cur = magi.exec(rt, { "inspect", "--format", "{{.Config.Image}}", EMBED_CONTAINER }, { timeout = "5s" })
-  if embed_is_tei(cur and cur.code == 0 and cur.stdout or embed_setting("embed_image")) then
-    -- TEI 는 기동 인자로 모델을 받는다. 이 주소의 서버가 TEI 가 아니라는 뜻이므로 받을 곳이 없다.
-    embed_bg.stage = nil
-    embed_state = { url = url, why = want .. " 모델이 없습니다 (이 주소의 서버는 임베딩 컨테이너가 아닙니다)" }
-    return false
-  end
-  local p, err = magi.pipe(rt, { "exec", EMBED_CONTAINER, "ollama", "pull", want }, { idle = "10m" })
-  if not p then
-    embed_bg.stage = nil
-    embed_state = { url = url, why = want .. " 모델이 없습니다 (내려받기 시작 실패: " .. tostring(err) .. ")" }
-    return false
-  end
-  embed_bg = { pipe = p, stage = "pull", rt = rt, arch = arch, want = want, url = url }
-  embed_state = { url = url, why = want .. " 모델이 없습니다 — 백그라운드에서 내려받는 중 (" .. rt .. "/" .. arch .. ")" }
-  magi.log("engram: 임베딩 모델 백그라운드 내려받기 시작 — " .. want .. " (" .. rt .. "/" .. arch .. ")")
-  return false
-end
-
-local function embed_start(explicit)
-  if user_embed_configured() then
-    embed_state = { why = "config.toml 의 embed_model 설정을 사용합니다(플러그인은 연결하지 않음)" }
-    return false
-  end
-  if embed_connect() then return true end
-  if not explicit and in_test_env() and embed_setting("embed_auto_start") ~= "true" then
-    return false
-  end
-  if not explicit then
-    if embed_setting("embed_url") ~= nil and embed_setting("embed_auto_start") == nil then
-      return false
-    end
-    if not flag("embed_auto_start", true) then
-      return false
-    end
-  end
-  if embed_bg.pipe and embed_bg.pipe.alive() then
-    return false
-  end
-  local url = embed_target_url()
-  local want = embed_setting("embed_model") or EMBED_DEFAULT_MODEL
-  local rt, arch, img = embed_select_runtime(false)
-  if not rt then
-    embed_state = { url = url, why = tostring(embed_state.why or "연결 실패") .. " (docker/podman 런타임을 찾지 못함)" }
-    return false
-  end
-  if not img then
-    embed_state = { url = url, why = "서버 아키텍처 " .. tostring(arch) .. " 에 맞는 임베딩 이미지가 없습니다. 어휘 검색으로 회상합니다" }
-    return false
-  end
-  local ins = magi.exec(rt, { "inspect", "--format", "{{.State.Running}}", EMBED_CONTAINER }, { timeout = "5s" })
-  if ins and ins.code == 0 then
-    local running = (ins.stdout or ""):gsub("%s+", "") == "true"
-    if not running then
-      magi.exec(rt, { "start", EMBED_CONTAINER }, { timeout = "15s" })
-    end
-    if embed_connect() then return true end
-    url = embed_target_url()
-    if embed_state.why == want .. " 모델이 없습니다" then
-      return embed_launch_pull(rt, arch, url, want)
-    end
-    embed_bg = { pipe = nil, stage = "wait", rt = rt, arch = arch, want = want, url = url }
-    embed_state = { url = url, why = "컨테이너 기동 대기 중 (" .. rt .. "/" .. arch .. ")" }
-    return false
-  end
-  -- 기본 11434 포트를 다른 로컬 서버(예: 호스트 Ollama)가 이미 쓰고 있고 모델만 없는 상태라면
-  -- 포트 충돌을 피하기 위해 전용 루프백 포트(11435)로 컨테이너를 띄운다.
-  if embed_setting("embed_url") == nil and url == EMBED_DEFAULT_URL and embed_state.why == want .. " 모델이 없습니다" then
-    url = EMBED_FALLBACK_URL
-    magi.store_set("embed_managed_url", url)
-  end
-  local port = url:match("^https?://[^:/]+:(%d+)") or "11434"
-  local tei = embed_is_tei(img)
-  local run_args = {
-    "run", "-d", "--name", EMBED_CONTAINER,
-    "-p", "127.0.0.1:" .. port .. ":" .. (tei and "80" or "11434"),
-    "-v", tei and EMBED_TEI_VOLUME or EMBED_VOLUME,
-    img,
-  }
-  if tei then
-    run_args[#run_args + 1] = "--model-id"
-    run_args[#run_args + 1] = EMBED_TEI_MODEL
-    run_args[#run_args + 1] = "--revision"
-    run_args[#run_args + 1] = EMBED_TEI_REVISION
-  end
-  local p, err = magi.pipe(rt, run_args, { idle = "10m" })
-  if not p then
-    embed_state = { url = url, why = "컨테이너 실행 실패: " .. tostring(err) }
-    return false
-  end
-  embed_bg = { pipe = p, stage = "run", rt = rt, arch = arch, want = want, url = url }
-  embed_state = { url = url, why = "컨테이너 준비 중 — 백그라운드에서 기동 중 (" .. rt .. "/" .. arch .. ")" }
-  magi.log("engram: 임베딩 컨테이너 백그라운드 기동 시작 — " .. EMBED_CONTAINER .. " (" .. rt .. "/" .. arch .. ")")
-  return false
-end
-
-local function embed_tick()
-  if embed_state.model or user_embed_configured() or not embed_bg.stage then
-    return embed_state.model ~= nil
-  end
-  if embed_bg.pipe then
-    if embed_bg.pipe.alive() then
-      return false
-    end
-    embed_close_pipe()
-  end
-  local stage = embed_bg.stage
-  local rt, arch = embed_bg.rt, embed_bg.arch
-  local want = embed_bg.want or embed_setting("embed_model") or EMBED_DEFAULT_MODEL
-  local url = embed_bg.url or embed_target_url()
-  if embed_connect() then
-    magi.log("engram: 임베딩 서버 자동 연결 완료 — " .. tostring(embed_state.url) .. " (" .. tostring(embed_state.model) .. ")")
-    return true
-  end
-  if stage == "run" or stage == "wait" then
-    if embed_state.why == want .. " 모델이 없습니다" then
-      return embed_launch_pull(rt, arch, url, want)
-    end
-    embed_bg.stage = "wait"
-    embed_state = { url = url, why = "컨테이너 기동 대기 중 (" .. tostring(rt) .. "/" .. tostring(arch) .. ")" }
-    return false
-  end
-  embed_bg.stage = nil
-  return false
-end
-
-local function embed_status()
-  local rt = embed_setting("embed_runtime")
-  local arch = embed_setting("embed_arch")
-  local extra = (rt and arch) and (" [" .. rt .. "/" .. arch .. "]") or ""
-  if embed_state.model then
-    return "engram: 임베딩 서버 연결됨 — " .. embed_state.url .. " (" .. embed_state.model .. ")" .. extra
-  end
-  return "engram: 임베딩 서버 미연결 — " .. (embed_state.url and (embed_state.url .. ": ") or "") .. tostring(embed_state.why) .. extra ..
-    "\n의미 검색을 쓰려면 `/engram-embed start` 로 컨테이너·모델을 준비하거나, 루프백 서버에 bge-m3 를 받은 뒤 `/engram-embed connect` 를 실행하세요." ..
-    "\n다른 주소·모델은 [plugins.engram] embed_url / embed_model 로 지정합니다(루프백만 허용)."
-end
-
--- ── 임베딩 컨테이너 수명: 컴패니언 임대(lease) ───────────────────────────────
--- 컨테이너 하나를 여러 magi 프로세스(컴패니언)가 같이 쓴다. 프로세스마다 임대 한 줄을 플러그인
--- 저장소(프로세스 간 공유)에 두고 활동할 때마다 갱신한다. 종료하는 프로세스는 자기 임대를 지우고,
--- 살아 있는 임대가 하나도 남지 않으면 — 즉 연결한 컴패니언이 모두 끝나면 — 컨테이너를 멈춘다.
--- 오래 갱신되지 않은 임대(EMBED_LEASE_STALE)는 죽은 프로세스의 것으로 보고 정리한다. 오래 잠든
--- 프로세스의 임대가 그렇게 지워졌다가 다시 깨어나면, 다음 활동에서 컨테이너를 다시 띄운다.
-local EMBED_LEASE_KEY = "embed_leases_v1"
-local EMBED_LEASE_STALE = 6 * 3600
-local embed_lease_id = magi.nonce(8)
-
-local function embed_managed_here()
-  return embed_setting("embed_url") == nil and not user_embed_configured()
-end
-
--- lease_update(fn): 임대 표를 CAS로 고친다. fn(map, now)가 표를 바꾸고 결과를 돌려준다.
-local function lease_update(fn)
-  for _ = 1, 5 do
-    local raw = magi.store_get(EMBED_LEASE_KEY) or ""
-    local map = magi.json_decode(raw == "" and "{}" or raw)
-    if type(map) ~= "table" then map = {} end
-    local now = epoch_of(magi.time()) or 0
-    local result = fn(map, now)
-    local enc = next(map) == nil and "" or magi.json_encode(map)
-    if magi.store_compare_exchange(EMBED_LEASE_KEY, raw, enc) then return result end
-  end
-  return nil
-end
-
--- 임대를 갱신하고, 자기 임대가 사라져 있었는지(다른 프로세스가 컨테이너를 멈췄을 수 있음)를 돌려준다.
-embed_lease_touch = function()
-  return lease_update(function(map, now)
-    local missing = map[embed_lease_id] == nil
-    map[embed_lease_id] = now
-    return missing
-  end)
-end
-
--- 자기 임대를 지우고, 살아 있는 다른 임대가 남았는지를 돌려준다(오래된 임대는 함께 정리).
-local function embed_lease_release()
-  return lease_update(function(map, now)
-    map[embed_lease_id] = nil
-    local alive = false
-    for id, at in pairs(map) do
-      if now - (tonumber(at) or 0) > EMBED_LEASE_STALE then
-        map[id] = nil
-      else
-        alive = true
-      end
-    end
-    return alive
-  end)
-end
-
-local embed_last_health_check = 0
-
-local function embed_activity()
-  if in_test_env() then return end
-  local was_missing = embed_lease_touch()
-  local now = epoch_of(magi.time()) or 0
-  -- 처음 붙는 경우(startup)가 아니라 활동 중인데 임대가 사라져 있었다면, 다른 컴패니언이 마지막으로
-  -- 끝나며 컨테이너를 멈춘 것이다. 우리가 관리하는 컨테이너면 다시 띄운다.
-  if was_missing and embed_state.model and embed_managed_here() then
-    embed_state = { why = "다른 컴패니언 종료로 컨테이너가 멈춰 다시 기동합니다" }
-    embed_start(false)
-  elseif embed_state.model and embed_managed_here() and (now - embed_last_health_check) >= 60 then
-    embed_last_health_check = now
-    local want = embed_setting("embed_model") or EMBED_DEFAULT_MODEL
-    local id = embed_probe(embed_state.url or embed_target_url(), want)
-    if not id then
-      magi.log("engram: 임베딩 서버 연결 끊김 감지 — 자동 재기동 시도")
-      embed_state = { why = "임베딩 컨테이너 응답 없음(재기동 시도)" }
-      embed_start(false)
-    end
-  end
-  embed_tick()
-end
-
-magi.on("startup", function()
-  embed_lease_touch()
-  embed_start(false)
-end)
-
-magi.on("user_message", function()
-  embed_activity()
-end)
-
-magi.on("turn_finished", function()
-  embed_activity()
-end)
-
-magi.on("shutdown", function()
-  if in_test_env() then return end
-  embed_close_pipe()
-  local others = embed_lease_release()
-  if others ~= false then return end -- 다른 컴패니언이 아직 쓰는 중(또는 임대 갱신 실패 → 안전하게 유지)
-  if not flag("embed_auto_stop", true) or not embed_managed_here() then return end
-  local rt = embed_setting("embed_runtime")
-  if not rt then return end
-  local r = magi.exec(rt, { "stop", "-t", "2", EMBED_CONTAINER }, { timeout = "20s" })
-  if r and r.code == 0 then
-    magi.log("engram: 연결한 컴패니언이 모두 종료되어 임베딩 컨테이너를 멈췄습니다 — " .. EMBED_CONTAINER)
-  end
-end)
-
+-- The host supplies a fixed module, with the caller's existing sandbox permissions.
+local embedding = magi.embedding_runtime(flag)
+embed_lease_touch = embedding.touch
 magi.register_command{
   name = "engram-embed",
   description = "로컬 임베딩 서버 상태 확인/연결/기동 (/engram-embed [status|connect|start|reselect])",
-  execute = function(args)
-    if type(args) == "table" then args = table.concat(args, " ") end
-    local sub = ((tostring(args or "")):match("^%s*(%S*)") or ""):lower()
-    if sub == "" or sub == "status" then
-      embed_tick()
-      return embed_status()
-    elseif sub == "connect" then
-      embed_connect()
-      return embed_status()
-    elseif sub == "start" then
-      embed_start(true)
-      embed_tick()
-      return embed_status()
-    elseif sub == "reselect" then
-      local rt, arch, img = embed_select_runtime(true)
-      if not rt then
-        return "engram: 컨테이너 런타임(docker/podman)을 찾지 못했습니다."
-      end
-      local done = "engram: 컨테이너 런타임 재선택 완료 — " .. rt .. " (arch=" .. arch .. ", image=" .. tostring(img) .. ")"
-      -- 이름이 고정이라 이미지가 다른 컨테이너가 남아 있으면 새 이미지로 뜰 수 없다. 볼륨은 남긴다.
-      local cur = magi.exec(rt, { "inspect", "--format", "{{.Config.Image}}", EMBED_CONTAINER }, { timeout = "5s" })
-      local cur_img = cur and cur.code == 0 and (cur.stdout or ""):gsub("%s+", "") or ""
-      if img and cur_img ~= "" and not cur_img:find(img, 1, true) then
-        local rm = magi.exec(rt, { "rm", "-f", EMBED_CONTAINER }, { timeout = "20s" })
-        if not rm or rm.code ~= 0 then
-          return done .. "\n이미지가 다른 기존 컨테이너(" .. cur_img .. ")를 지우지 못했습니다."
-        end
-        embed_close_pipe()
-        embed_bg = { pipe = nil, stage = nil, rt = nil, arch = nil, want = nil, url = nil }
-        embed_state = { why = "이미지를 바꿔 컨테이너를 지웠습니다" }
-        return done .. "\n이미지가 다른 기존 컨테이너(" .. cur_img .. ")를 지웠습니다. `/engram-embed start` 로 새로 띄웁니다."
-      end
-      return done
-    end
-    return "engram: 사용법 /engram-embed [status|connect|start|reselect]"
-  end,
+  execute = embedding.command,
 }
 
 -- /engram-prune-days [N] — show or set the unused-skill archive cutoff (days). Human-
@@ -3244,46 +2921,34 @@ end
 magi.register_context_provider{
   name = "engram-lessons",
   provide = function(q)
-    embed_tick()
-    if not flag("inject_ledger", true) then return {} end
+    local force = flag("force_inject_ledger", false)
+    if not force and not flag("inject_ledger", false) then return {} end
     -- 의미 임베딩이 연결된 상태에서는 layered.Store가 <core_memory>와 <recalled_experience>로
     -- 기억을 회상하므로 SESSION_SUMMARY.md 표를 매 턴 중복 주입하지 않는다.
-    if (embed_state.model ~= nil or user_embed_configured()) and not flag("force_inject_ledger", false) then
+    if not force and embedding.connected() then
       return {}
     end
+    local _, qn = tokenize(q.prompt or "")
+    if qn < 2 then return {} end
     -- 활성부만: 아카이브(정정으로 밀려난 옛 주장·상한 초과분)는 주입되지 않는다.
     local raw = split_ledger(magi.read_file(SUMMARY))
     if not raw or raw == "" then return {} end
-    -- 관련성 게이트: 현재 질의와 토큰이 겹치는 교훈 행만 주입한다. 무관한 행(예:
-    -- 세션 첫 턴의 교훈)이 매 스텝 실리면 모델 추론이 그 옛 요청을 계속 되뇐다
-    -- (실측 버그 리포트). 질의가 짧아 겹침 판단이 무의미하면 최근 행으로 폴백.
-    local qset, qn = tokenize(q.prompt or "")
     local rows = {}
+    local qtext = string.lower(q.prompt or "")
     for line in string.gmatch(raw, "[^\n]+") do
-      local t = string.gsub(line, "^%s+", "")
-      -- 행 판정은 원장의 단일 판정(ledger_cells)이다 — 4라운드가 사이드카 다이제스트에서
-      -- 막은 사람 표가 리콜 주입으로는 그대로 새고 있었다(5라운드).
       if ledger_cells(line) then
-        if qn >= 3 then
-          -- 행 토큰이 질의 문자열의 부분문자열로 나타나는지로 겹침을 센다:
-          -- 한국어 조사("포트가" vs "포트") 때문에 토큰 동등 비교는 오탐 필터링한다.
-          local qtext = string.lower(q.prompt or "")
-          local rset = tokenize(t)
-          local inter = 0
-          for w in pairs(rset) do
-            if string.find(qtext, w, 1, true) then inter = inter + 1 end
-          end
-          if inter >= 2 then rows[#rows + 1] = t end
-        else
-          rows[#rows + 1] = t
+        local inter = 0
+        for w in pairs(tokenize(line)) do
+          if string.find(qtext, w, 1, true) then inter = inter + 1 end
         end
+        if inter >= 2 then rows[#rows + 1] = line end
       end
     end
     if #rows == 0 then return {} end
     local from = math.max(1, #rows - MAX_LESSON_ROWS + 1)
     local body = table.concat(rows, "\n", from)
     if #body > MAX_LESSON_CHARS then
-      body = string.sub(body, #body - MAX_LESSON_CHARS + 1)
+      body = utf8_safe_tail(body, MAX_LESSON_CHARS)
       local nl = string.find(body, "\n", 1, true)
       if nl then body = string.sub(body, nl + 1) end
     end

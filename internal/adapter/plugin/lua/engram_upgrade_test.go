@@ -61,7 +61,7 @@ func TestStage3EngramLessonsSuppressedWhenEmbeddingConnected(t *testing.T) {
 		EmbedReg:      &stubEmbedReg{},
 		DataDir:       t.TempDir(),
 		Runtime:       RuntimeInfo{Workdir: wd},
-		PluginConfigs: map[string]map[string]any{"engram": {"embed_url": srv.URL + "/v1"}},
+		PluginConfigs: map[string]map[string]any{"engram": {"embed_url": srv.URL + "/v1", "inject_ledger": true}},
 	})
 	if _, err := h.Load(context.Background(), src); err != nil {
 		t.Fatal(err)

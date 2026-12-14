@@ -148,7 +148,7 @@ func (s *Store) Retrieve(ctx context.Context, query string, agentGroups []string
 		if st == nil {
 			return
 		}
-		m, sk, err := st.Pool(ctx, query, agentGroups)
+		m, sk, err := st.Candidates(ctx, query, agentGroups)
 		if err != nil {
 			return // best-effort: a broken tier must not sink the other
 		}

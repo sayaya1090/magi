@@ -297,6 +297,7 @@ func (o *pluginObserver) TurnFinished(sid string, ob app.TurnObservation) {
 				sid, ob.Outcome, ob.SkillsLoaded, len(ob.FinalText))
 		}
 		h.FireEventWith("turn_finished", map[string]string{
+			"memory_shown": strconv.Itoa(ob.MemoryShown), "memory_pulls": strconv.Itoa(ob.MemoryPulls), "memory_hits": strconv.Itoa(ob.MemoryHits),
 			"session": sid, "text": ob.FinalText, "outcome": ob.Outcome, "reason": ob.Reason,
 			"input_tokens": strconv.Itoa(ob.InputTokens), "output_tokens": strconv.Itoa(ob.OutputTokens), "cached_tokens": strconv.Itoa(ob.CachedTokens), "cache_reported": strconv.FormatBool(ob.CacheReported),
 			"tokens": strconv.Itoa(ob.Tokens), "elapsed_ms": strconv.FormatInt(ob.ElapsedMS, 10), "model": ob.Model,

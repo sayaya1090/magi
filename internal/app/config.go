@@ -135,6 +135,7 @@ var turnOutcomes = []TurnOutcome{
 }
 
 type TurnObservation struct {
+	MemoryShown, MemoryPulls, MemoryHits    int
 	Tokens                                  int
 	InputTokens, CachedTokens, OutputTokens int
 	CacheReported                           bool

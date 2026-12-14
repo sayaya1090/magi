@@ -337,16 +337,16 @@ func (a *App) volatileContext(ctx context.Context, s session.Session, agent Agen
 	if retrievalQ == "" {
 		retrievalQ = lastUserText(raw)
 	}
-	// Shared experience (D13): advertise only how many team memories/skills match the
-	// current request — a one-line pointer, not the entries themselves. The agent pulls
-	// the detail on demand with recall_memory, so relevant knowledge stays reachable
-	// without spending context on it every turn — which is only true for an agent whose
+	// Shared experience: a count and bounded excerpts. Full entries are
+	// available on demand. Advertise them only to an agent whose
 	// allowlist HAS recall_memory. A restricted agent (the read-only spec-mine explorer, a
 	// workflow phase, a delegate with a narrowed set) was being handed the pointer anyway and
 	// then refused when it followed it.
 	if a.cfg.Experience != nil && retrievalQ != "" && agent.allows("recall_memory") && available["recall_memory"] {
-		if p := a.experiencePointerCached(ctx, s.ID, retrievalQ, agent.Groups); p != "" {
-			add("recall-memory", "# Shared experience\n"+p)
+		if q := memoryQuery(retrievalQ, evs); q != "" {
+			if p := a.experiencePointerCached(ctx, s.ID, q, agent.Groups); p != "" {
+				add("recall-memory", "# Shared experience\n"+p)
+			}
 		}
 	}
 	// Plugin-registered context providers (RAG).
@@ -418,7 +418,17 @@ func (a *App) volatileContext(ctx context.Context, s session.Session, agent Agen
 	}
 	out, decisions := assembleContext(sections, available)
 	a.mu.Lock()
-	a.stateLocked(s.ID).contextDecisions = decisions
+	st := a.stateLocked(s.ID)
+	st.contextDecisions = decisions
+	for _, d := range decisions {
+		if st.excerptPending != nil && d.ID == "tail/recall-memory" && d.State == "included" && st.expPtr != "" && strings.Contains(out, "# Shared experience\n"+st.expPtr) {
+			// Volatile passages disappear from the next request. Suppress
+			// only the previous delivery, then allow a useful reminder.
+			st.excerptSent = st.excerptPending
+			st.memoryShown += len(st.excerptPending)
+			st.excerptPending = nil
+		}
+	}
 	a.mu.Unlock()
 	return out
 }
@@ -445,7 +455,11 @@ func (a *App) experiencePointerCached(ctx context.Context, sid session.SessionID
 	}
 	a.noteMemoryArrivals(sid, mems)
 	p := experiencePointer(len(mems), len(skills))
-	if e := experienceExcerpts(mems); e != "" {
+	a.mu.Lock()
+	seen := a.stateLocked(sid).excerptSent
+	a.mu.Unlock()
+	e, pending := selectPassages(mems, seen)
+	if e != "" {
 		p += "\n" + e
 	}
 	// The wiki's advertisement rides the same cached line: the index says the pages EXIST (a
@@ -459,6 +473,7 @@ func (a *App) experiencePointerCached(ctx context.Context, sid session.SessionID
 	a.mu.Lock()
 	st = a.stateLocked(sid)
 	st.expPtrQ, st.expPtr = key, p
+	st.excerptPending = pending
 	a.mu.Unlock()
 	return p
 }
@@ -567,7 +582,7 @@ func (a *App) resetMemoryDelivery(sid session.SessionID) {
 	defer a.mu.Unlock()
 	st := a.stateLocked(sid)
 	st.expPtrQ, st.expPtr = "", ""
-	st.excerptSent = nil
+	st.excerptSent, st.excerptPending = nil, nil
 	st.coreBlock, st.coreBlockSet = "", false
 	st.skillBlock, st.skillBlockSet = "", false
 	st.turnSys, st.turnSysSet = "", false

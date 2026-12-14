@@ -132,3 +132,16 @@ func TestFieldScoresBM25F(t *testing.T) {
 		t.Fatalf("expected doc 0 to win for 포트 충돌: %v", scoresTitle)
 	}
 }
+
+func TestRecallFiltersQuestionNoiseAndKeepsIdentifiers(t *testing.T) {
+	docs := []string{"how are you", "CI worker pool", "설정창 너비", "설명서"}
+	if got := RecallScores("how do you check CI?", docs); got[0] != 0 || got[1] <= 0 {
+		t.Fatal(got)
+	}
+	if got := RecallScores("설정창에서 너비를", docs); got[2] <= 0 || got[3] != 0 {
+		t.Fatal(got)
+	}
+	if got := RecallScores("락", []string{"락이 걸렸다"}); got[0] == 0 {
+		t.Fatal(got)
+	}
+}

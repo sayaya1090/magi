@@ -264,10 +264,37 @@ func Scores(query string, documents []string) []float64 {
 
 // ScoresWithParams calculates BM25 scores with custom k1 and b parameters.
 func ScoresWithParams(query string, documents []string, k1, b float64) []float64 {
+	return scoresWithGroups(query, documents, k1, b, false)
+}
+
+func scoresWithGroups(query string, documents []string, k1, b float64, recall bool) []float64 {
+	groups := termGroups(query)
+	if recall {
+		for i, group := range groups {
+			if len(group) < 2 {
+				continue
+			}
+			kept := group[:0]
+			for _, t := range group {
+				r, size := utf8.DecodeRuneInString(t)
+				if size == len(t) && unicode.Is(unicode.Hangul, r) {
+					continue
+				}
+				kept = append(kept, t)
+			}
+			groups[i] = kept
+		}
+	}
 	scores := make([]float64, len(documents))
 	queryTerms := map[string]bool{}
-	for _, term := range Terms(query) {
-		queryTerms[term] = true
+	var terms []string
+	for _, group := range groups {
+		for _, term := range group {
+			if !queryTerms[term] {
+				terms = append(terms, term)
+				queryTerms[term] = true
+			}
+		}
 	}
 	if len(queryTerms) == 0 || len(documents) == 0 {
 		return scores
@@ -296,23 +323,16 @@ func ScoresWithParams(query string, documents []string, k1, b float64) []float64
 	average := float64(total) / float64(len(documents))
 	n := float64(len(documents))
 
-	var terms []string
-	seen := map[string]bool{}
-	for _, term := range Terms(query) {
-		if !seen[term] {
-			seen[term] = true
-			terms = append(terms, term)
-		}
-	}
-	var groups [][]string
+	unique := groups[:0]
 	groupSeen := map[string]bool{}
-	for _, group := range termGroups(query) {
+	for _, group := range groups {
 		key := strings.Join(group, "\x00")
 		if !groupSeen[key] {
+			unique = append(unique, group)
 			groupSeen[key] = true
-			groups = append(groups, group)
 		}
 	}
+	groups = unique
 	for i := range documents {
 		for _, term := range terms {
 			tf := float64(counts[i][term])

@@ -476,32 +476,32 @@ engram 플러그인이 켜지면(`startup`) 로컬 임베딩 서버를 준비합
 
 ### 11.3 청크 회상과 주입
 
-현재 회상은 문서 1건 전체를 점수 매기고 청크가 없습니다. 임베딩은 메모리 `Text` 전체, 스킬은 이름과 설명만 대상이며 스킬 본문은 임베딩하지 않습니다(`internal/adapter/experience/layered/store.go`의 `Retrieve`). 의미 검색 후보는 코사인이 0보다 크면 모두 들어가고, 임베딩은 `Retrieve` 안에서 동기로 돕니다.
+일반 요청은 마지막 사용자 요청으로 검색합니다. `계속`이나 `ㄱㄱ` 같은 후속 요청은 최근 512개 이벤트 안에서 직전 과제와 읽기 도구에 넘긴 파일명 최대 2개를 찾습니다. 이전 과제를 찾지 못하면 자동 검색을 생략합니다. 이 보강은 공유 기억 검색에만 적용하며 셸 인자와 도구 결과는 넣지 않습니다(`internal/app/memory_recall.go`).
 
-바꿀 내용은 다음과 같습니다.
+프로젝트·팀·전역 후보를 모아 BM25 순위를 한 번 계산합니다. 각 저장소에서 계산한 점수를 객체 ID 일치로 잘못 해석하지 않도록 순위 계산 전 후보를 합칩니다.
 
 - **청크**: 메모리 본문, 스킬 설명과 본문, 위키 본문을 1,200자 단위로 자릅니다. 문단 경계가 시작점에서 400자 넘게 떨어져 있으면 그 경계에서 자르고, 이웃 청크와 160자씩 겹칩니다(상대 `memory-core/src/recall/chunks.ts`의 값). 청크마다 `description`을 머리말로 붙입니다.
 - **색인**: 벡터는 저장 직후와 시작 직후에 백그라운드에서 만듭니다. 턴 안에서는 질의 임베딩만 하고 시간 예산(약 150ms)을 넘거나 색인이 덜 됐으면 어휘 순위만 씁니다.
 - **순위**: 문서 점수는 가장 잘 맞은 청크의 코사인입니다. 하한 미만은 버리고 `embed_min_similarity`로 조정합니다. bge-m3의 기본 하한은 0.5입니다(§11.6). 어휘 순위와 RRF(k=60)로 합치는 현재 원칙(`internal/core/embed/embed.go`의 `Fuse`)은 유지합니다. 파일 이름이나 오류 코드 같은 정확한 토큰이 비슷해 보이는 문서에 밀리지 않게 하기 위해서입니다.
-- **주입**: `description` + 가장 잘 맞은 청크 발췌(600자 이하) + 객체 ID를 넣습니다. 원문은 `recall_memory`로 읽습니다. 현재 구현은 객체 ID와 발췌입니다. 의미 순위에서 하한을 넘은 메모리만 `port.Memory.Excerpt`를 받고, 프롬프트의 개수 포인터 아래에 "Matching passages" 목록으로 들어갑니다(`internal/app/loop_helpers.go`의 `experienceExcerpts`). 이 필드는 저장하지 않으므로(`omitempty`) managed 레코드의 JSON과 operation digest는 바뀌지 않습니다. 어휘 순위만으로 뽑힌 메모리는 발췌가 없고 지금처럼 개수만 알립니다. `description` 필드는 아직입니다. 문체 필터는 2026-11-08에 구현했습니다(`internal/app/loop_helpers.go`의 `excerptStatement`). 발췌를 문장 단위로 나눠 2인칭 문장, 영어 명령형으로 시작하는 문장, 한국어 요청·명령 어미(`세요`, `십시오`, `하라`, `할 것`, `말 것`, `하지 마`)로 끝나는 문장을 뺍니다. 개인키 헤더, `AKIA…`, `ghp_…`, `sk-…`, JWT, `password=…` 같은 시크릿 패턴이 있으면 발췌 전체를 넣지 않습니다. 남는 문장이 없으면 발췌를 생략하고 개수 포인터와 `recall_memory`만 남습니다. 턴당 메모리 5개·스킬 3개·3,000토큰 예산(§5)은 유지합니다.
-- **세션 원장(넣지 않음, 2026-11-08)**: 발췌는 `volatileContext`, 즉 단계마다 끝에 붙고 기록에 저장되지 않는 임시 메시지로 들어갑니다(`internal/app/prompt.go`). 상대는 회상 메시지를 대화 기록에 남기므로 중복 억제가 의미가 있지만, 여기서 다음 턴의 재주입을 막으면 모델은 그 발췌를 더 볼 수 없습니다. 같은 질의의 반복은 포인터 캐시(`expPtrQ`)가, 기록에 남는 새 기억 도착 알림의 중복은 `memSeen`이 이미 막습니다.
-- **원장 표 주입 제거**: engram은 지금 교훈 원장 표를 통째로 컨텍스트에 넣습니다. 현재 작업과 무관한 행과 명령조 문장("~하세요")이 함께 들어가므로 위 발췌 주입으로 바꿉니다.
+- 설명과 의미 검색에서 일치한 발췌문을 최대 3건, 목록 전체 1,800바이트까지 보여 줍니다. 설명은 360바이트, 발췌문은 720바이트까지입니다. 원문은 `recall_memory`로 읽습니다.
+- 같은 턴에서는 조립한 내용을 재사용합니다. 바로 앞서 조립한 목록과 같은 발췌문은 한 번 건너뜁니다. 발췌문은 대화 기록에 남지 않아 이후 다시 노출할 수 있습니다. 정정되거나 압축된 뒤에는 바로 보여 줄 수 있습니다.
+- `SESSION_SUMMARY.md`는 기록용입니다. 이전 방식이 필요하면 `[plugins.engram] inject_ledger = true`로 설정합니다. 임베딩이 없고 검색어와 두 단어 이상 겹치는 행만 최대 3개, 1,500바이트까지 싣습니다.
 - **문체**: 회상 발췌는 사실 서술로만 넣습니다. 2인칭, 명령형 어미, 시크릿 패턴이 있는 발췌는 넣지 않습니다(상대 `recall/gate.ts`의 판단과 같습니다).
 - **상주 층 고정**: 상주 층은 세션 시작 때 정한 revision을 유지하고, 세션 중 바뀐 내용은 알림 한 줄로만 알립니다. 턴별 발췌는 지금처럼 `volatileContext`에 넣습니다(`internal/app/prompt.go`).
 
-**구현(2026-11-08)**: 청크마다 `embed.ChunksWithHeader`로 `Description`을 머리말에 붙이고(`internal/core/embed/chunk.go`), `managed:<id>` 정확 일치 점수를 보강해 객체 ID로 `recall_memory`를 부르면 항상 해당 레코드가 회상됩니다(`internal/adapter/experience/git/managed.go`). `tier="core"`이면서 `status="observed"`인 기억은 세션 첫 스텝에서 `coreBlockFor`로 `@<revision>` 해시를 뺀 채 최대 2,400자까지 고정해 세션 중 시스템 프롬프트 앞부분이 흔들리지 않게 했습니다(`internal/app/loop.go`). 세션 도중 새로 만들어진 코어 기억이나 현 세션의 근거에서 나온 기억은 원천 맥락이 이미 최근 대화 창에 들어 있으므로 세션 중간 도착 알림(`noteMemoryArrivals`)을 생략하고, 최근 맥락이 요약되어 사라지는 **세션 압축(`resetMemoryDelivery`) 또는 재시작·새 세션** 경계에서만 `# Core memory` 블록을 갱신합니다(`internal/app/prompt.go`, `internal/app/compact.go`). 또한 한국어 대화 도중 짧은 ASCII 응답(`ok`, `1`, 명령어 등)이 와도 시스템 프롬프트 0번 위치의 언어 지시문이 빠지지 않도록 세션 단위로 고정(`sessionLangDirective`)하고, 상태를 유지하는 CLI 파이프(`claudecode`, `antigravity`)에서는 같은 턴의 툴 결과 연속 스텝마다 변하지 않은 `# Runtime context` 재전송을 생략해 KV 캐시 히트율을 지킵니다. 로컬 임베딩 서버가 연결되면 `engram-lessons` 컨텍스트 프로바이더는 `SESSION_SUMMARY.md` 표 주입을 멈추고, 임베딩 서버가 없을 때만 어휘 폴백으로 동작합니다(`plugins/engram/init.lua`).
+**구현(2026-11-08)**: 청크마다 `embed.ChunksWithHeader`로 `Description`을 머리말에 붙이고(`internal/core/embed/chunk.go`), `managed:<id>` 정확 일치 점수를 보강해 객체 ID로 `recall_memory`를 부르면 항상 해당 레코드가 회상됩니다(`internal/adapter/experience/git/managed.go`). `tier="core"`이면서 `status="observed"`인 기억은 세션 첫 스텝에서 `coreBlockFor`로 `@<revision>` 해시를 뺀 채 최대 2,400자까지 고정해 세션 중 시스템 프롬프트 앞부분이 흔들리지 않게 했습니다(`internal/app/loop.go`). 세션 도중 새로 만들어진 코어 기억이나 현 세션의 근거에서 나온 기억은 원천 맥락이 이미 최근 대화 창에 들어 있으므로 세션 중간 도착 알림(`noteMemoryArrivals`)을 생략하고, 최근 맥락이 요약되어 사라지는 **세션 압축(`resetMemoryDelivery`) 또는 재시작·새 세션** 경계에서만 `# Core memory` 블록을 갱신합니다(`internal/app/prompt.go`, `internal/app/compact.go`). 또한 한국어 대화 도중 짧은 ASCII 응답(`ok`, `1`, 명령어 등)이 와도 시스템 프롬프트 0번 위치의 언어 지시문이 빠지지 않도록 세션 단위로 고정(`sessionLangDirective`)하고, 상태를 유지하는 CLI 파이프(`claudecode`, `antigravity`)에서는 같은 턴의 툴 결과 연속 스텝마다 변하지 않은 `# Runtime context` 재전송을 생략해 KV 캐시 히트율을 지킵니다.
 
 ### 11.4 facts·reflection·dream 실행
 
-현재 engram은 `turn_finished`마다 사이드카 모델로 그 턴을 분석해 교훈이나 스킬 1건을 남깁니다. 저장 뒤 다시 정리하는 단계는 없습니다. 상대는 사실 추출(facts), 세션 구간 정리(reflection), 여러 세션 통합(dream)을 나눠 돌립니다.
+호스트의 `turn_finished` 판정에 따라 관찰을 대기열에 넣습니다. 검증된 턴만 자동 스킬을 만들 수 있습니다.
 
 실행 방식은 호스트 제약에서 정해집니다. `magi.spawn`은 `model`, `provider`, `tools`(허용 목록), `max_steps`, `timeout`, `review`를 받지만 **도구 호출 안에서만** 동작합니다. 이벤트 핸들러에는 도구 환경이 없어 실패합니다(`internal/adapter/plugin/lua/bridge.go`의 `bridgeSpawn`). 데몬 cron의 `prompt` 작업은 독립 세션의 일반 턴으로 제출되므로(`internal/app/cron.go`의 `SubmitPrompt`), 그 턴에서 engram 도구를 부르면 서브에이전트를 띄울 수 있습니다.
 
 | 과정 | 시점 | 실행 | 하는 일 |
 |---|---|---|---|
-| facts | 4턴 누적, 종료, 압축 | 단발 `magi.analyze` | 영속 inbox의 턴 요약을 한 번에 분석해 후보를 냅니다. 임베딩으로 같은 내용이 있으면 근거만 덧붙입니다 |
+| facts | 검증 성공·오류·가드 종료는 기본 1건, 미검증은 4건 | 같은 세션·사용자·판정끼리 분석 | 종료·압축·유휴 시 남은 묶음도 처리합니다 |
 | reflection | 압축(`context_compacted`), 25턴 누적(관찰 3건 이상+확정 결과 포함 시), 유휴(`idle`), 종료(`shutdown`), `/engram-reflect` | 관찰당 `magi.analyze` 1회 | 관찰 하나와 관련 기억을 함께 분석합니다. 완료한 관찰만 반영 후 인박스에서 제거합니다 |
-| dream | 최소 12시간 경과 + 30분 유휴(`idle`) + 새 관찰 누적 시 자동, 또는 데몬 cron / `/engram-dream` | 백그라운드 자동 실행 또는 `engram_dream` 도구 | 임베딩 군집 병합, 2개 세션 이상 일치한 가설의 `observed` 승격, `valid_until` 만료, 상주 층 예산 관리, 스킬 점검(미사용·중복), 모순 보고 |
+| dream | 직전 유휴 정리 완료 후 12시간 경과 + 30분 유휴(`idle`) + 새 관찰 누적 시 자동, 또는 데몬 cron / `/engram-dream` | 백그라운드 자동 실행 또는 `engram_dream` 도구 | 임베딩 군집 병합, 2개 세션 이상 일치한 가설의 `observed` 승격, `valid_until` 만료, 상주 층 예산 관리, 스킬 점검(미사용·중복), 모순 보고 |
 
 reflection을 서브에이전트로 돌리려면 이벤트 핸들러에서 spawn을 허용하는 호스트 변경이 따로 필요합니다. 플러그인이 관찰 하나와 관련 맥락을 모델 호출에 직접 넘깁니다.
 
@@ -517,7 +517,18 @@ reflection을 서브에이전트로 돌리려면 이벤트 핸들러에서 spawn
 
 engram 매니페스트에는 지금 `spawn` 능력이 없습니다. 저장소에서 `spawn`을 선언한 플러그인은 s2-engine뿐입니다.
 
-**구현(2026-11-08)**: `unverified`·`ungated` 턴은 `engram_inbox_v1:<workdir>`에 4턴씩 모아 `magi.analyze`를 한 번만 부르고, `magi.search_experience`(유사도 하한 0.78)로 같은 기억이 이미 있으면 새 객체를 만들지 않고 기존 객체의 `evidence`만 CAS로 덧붙이며 2개 세션 이상에서 관측되면 `hypothesis`를 `observed`로 승격합니다(`plugins/engram/init.lua`). 호스트는 대화 압축 완료 때 `context_compacted` 플러그인 이벤트를 발행하고(`internal/app/compact.go`, `cmd/magi/pluginops.go`), 사용자가 30분간 입력도 턴 진행도 없는 조용한 구간을 감지해 `idle` 이벤트를 발행합니다(`internal/adapter/plugin/lua/host.go`). engram은 **세션 압축(`context_compacted`)·25턴 누적(관찰 백로그 3건 이상 및 확정 결과 포함 시에만)·30분 유휴(`idle`)·종료(`shutdown`)·`/engram-reflect`** 시점에 관찰 하나와 관련 관리 기억을 `magi.analyze`에 넘겨 갱신·생성·충돌 표시를 저장소에 반영하되, 진행 중인 세션의 `# Core memory` 시스템 프롬프트 주입은 다음 압축이나 재시작 때까지 지연합니다. `dream`은 **정기 유휴 모드(12시간 경과 + 30분 유휴 + 변경 누적)** 외에도, 코어 티어가 2,400자 상한을 초과하거나 미성찰 백로그가 15건 이상 과적되었을 때 12시간 쿨다운을 바이패스하여 5분 최소 쿨다운과 +200자 히스테리시스 가드로 즉각 발동하는 **긴급 압박(pressure dream) 모드**를 지원합니다. pressure 드림은 2시간 이내 신생 기억을 보호하는 유예 기간(Nursery Grace Period)과 인용·경과일수 기반 퇴출 점수(Eviction Score)를 적용해 오래된 무인용 코어부터 결정론적으로 `reference`로 내리고, 필요 시 원본 세부사항을 `reference`에 무손실 보존(Split & Link)하면서 코어 본문만 1줄 규칙+[ref: id] 포인터로 고밀도 합성하여 최종 코어를 80%(1,920자) 이하로 반드시 수축시킵니다. 또한 오프라인 폴백 및 하이브리드 검색을 위해 CamelCase·경로 분해 서브토크나이저, 한글 Unigram+Bigram 및 조사 스트리퍼, 4글자 이하 기술 영단어 원형 보존 Stop-Stemming, 필드별 가중치(ID 3배, Title 2배, Body 1배)와 b=0.45, k1=1.2를 갖춘 Unified Lexical BM25 엔진을 탑재하여 벡터 임베딩 없이도 고정밀 검색을 보장하며, CAS 충돌 시 3자 의미 화해(Semantic 3-Way Reconcile)로 단일 교훈 합성을 완료합니다. 또한 facts 사이드카(`analyze_and_record`)의 스킬 다이제스트 입력은, 모든 스킬 본문을 전부 인라인하여 입력의 대부분을 차지하던 구조에서 스킬 다이제스트 주입을 기본 제외(`include_skills=false`)하고, 옵션 활성화 시 **전체 스킬 요약 목록(이름·한 줄 설명·사용 실적)과 선별된 상위 k개 본문(이번 턴 사용 스킬 + 대화 창 어휘 중복 스킬, 기본 k=5)**으로 분리 전달하도록 개선했습니다. 스킬 다이제스트가 활성화되었을 때 본문이 전달되지 않은 기존 스킬을 모델이 갱신하려는 시도는 사람의 편집 내용 유실을 막기 위해 저장을 차단합니다. 아울러 무인 장기 실행의 회복력을 위해 3회 실패 시 지수 백오프(최대 1시간) 후 1회 Half-Open 프로브로 복구하는 서킷 브레이커, 성찰 중 유입된 관찰의 유실과 중복 처리를 차단하는 인박스 차집합(Set-Difference) CAS 원자적 드레인, 1,500자 관찰 축약 및 3회 실패 시 독성 페이로드를 격리하는 Dead-letter 큐, 상호 배타적 areas의 오병합 방지 클러스터링 가드를 적용합니다.
+`engram_inbox_v1:<workdir>`에는 최대 64건을 보관합니다. 가득 차면 새 관찰을 거절하고 로그에 남깁니다. 처리 중인 묶음은 11분간 다른 실행에서 제외합니다. 추출 결과를 먼저 저장하므로 기록 실패 후에는 모델을 다시 부르지 않고 기록부터 재시도합니다. 재시도 간격은 1분부터 최대 1시간까지 늘어나며 `/engram-reflect`로 앞당길 수 있습니다. 스킬 본문 전달은 기본으로 꺼져 있습니다(`include_skills=false`).
+
+회고는 관찰당 관련 기억 최대 4건을 합계 4,096바이트로 제한합니다. 일부만 보낸 기억은 모델이 수정할 수 없습니다. 드림은 통합본을 저장한 다음 원본을 보관합니다. 유휴 드림이 미완료되면 12시간 주기를 갱신하지 않습니다. 분석 실패 후에는 최소 5분을 기다립니다.
+
+`/engram-evidence stats`로 작업공간의 발췌문 수, 조회 횟수와 결과가 있는 조회 횟수를 봅니다. 조회 결과가 있는 턴(`hit`), 발췌문만 있는 턴(`excerpt`), 나머지 턴(`other`)별로 턴 수·검증 성공·토큰을 집계합니다. 성공에 기억이 얼마나 기여했는지는 이 집계만으로 알 수 없습니다.
+
+외부 평가셋을 지정하면 모델 호출 없이 관리 기억 검색을 재현합니다.
+
+```sh
+MAGI_RECALL_EVAL="$PWD/../oh-my-codemate/qa/fixtures/recall-eval/dataset.json" \
+  go test -count=1 -v ./internal/adapter/experience/layered -run TestRecallEvaluation
+```
 
 ### 11.5 순서와 검증
 

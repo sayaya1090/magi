@@ -27,11 +27,12 @@ func TestProbeEngramPluginEndToEnd(t *testing.T) {
 	var notesMu sync.Mutex
 	var notes []string
 	h := NewHostWithConfig(HostConfig{
-		ToolSink:   builtin.NewRegistry(),
-		ContextReg: reg,
-		Analyzer:   fa,
-		DataDir:    t.TempDir(),
-		Runtime:    RuntimeInfo{Workdir: wd},
+		PluginConfigs: map[string]map[string]any{"engram": {"inject_ledger": true}},
+		ToolSink:      builtin.NewRegistry(),
+		ContextReg:    reg,
+		Analyzer:      fa,
+		DataDir:       t.TempDir(),
+		Runtime:       RuntimeInfo{Workdir: wd},
 		Notify: func(sid, text string) {
 			notesMu.Lock()
 			notes = append(notes, sid+": "+text)

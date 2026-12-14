@@ -133,6 +133,18 @@ func (s *Store) Retrieve(ctx context.Context, query string, agentGroups []string
 // large pool is one embedding for the query — the same trade the MCP search already makes — and a
 // bound here would silently decide which documents can never be found, by file order.
 func (s *Store) Pool(ctx context.Context, query string, agentGroups []string) ([]Scored[port.Memory], []Scored[port.Skill], error) {
+	mems, skills, err := s.Candidates(ctx, query, agentGroups)
+	if err != nil {
+		return nil, nil, err
+	}
+	RankCJK(query, mems, func(m port.Memory) string { return m.Text })
+	RankCJK(query, skills, func(s port.Skill) string { return s.Name + "\n" + s.Description + "\n" + s.Body })
+	return mems, skills, nil
+}
+
+// Candidates leaves BM25 to the caller combining tiers. Ranking each tier
+// first would turn a local BM25 score >= 1000 into a spurious exact-ID bonus.
+func (s *Store) Candidates(ctx context.Context, query string, agentGroups []string) ([]Scored[port.Memory], []Scored[port.Skill], error) {
 	terms := tokenize(query)
 
 	var mems []Scored[port.Memory]
@@ -171,8 +183,6 @@ func (s *Store) Pool(ctx context.Context, query string, agentGroups []string) ([
 	}
 	mems = append(mems, managedMem...)
 	skills = append(skills, managedSkills...)
-	RankCJK(query, mems, func(m port.Memory) string { return m.Text })
-	RankCJK(query, skills, func(s port.Skill) string { return s.Name + "\n" + s.Description + "\n" + s.Body })
 	return mems, skills, nil
 }
 

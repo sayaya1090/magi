@@ -18,7 +18,7 @@ func RankCJK[T any](query string, candidates []Scored[T], textOf func(T) string)
 	for i, candidate := range candidates {
 		docs[i] = textOf(candidate.V)
 	}
-	for i, score := range lexical.Scores(query, docs) {
+	for i, score := range lexical.RecallScores(query, docs) {
 		bonus := 0
 		if candidates[i].Score >= 1000 {
 			bonus = candidates[i].Score

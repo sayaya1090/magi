@@ -40,7 +40,7 @@ func TestRealEngramSlotAnswers(t *testing.T) {
 		t.Fatalf("want the engram slot, got %d", len(slots))
 	}
 	s := slots[0]
-	if s.Plugin != "engram" || s.Status == nil || len(s.Items) != 3 || len(s.Actions) != 3 {
+	if s.Plugin != "engram" || s.Status == nil || len(s.Items) != 4 || s.Items[0].ID != "recall" || len(s.Actions) != 3 {
 		t.Fatalf("unexpected slot: %+v", s)
 	}
 }

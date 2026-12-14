@@ -104,12 +104,14 @@ type sessionState struct {
 	// prompt consolidates them for free. A skill removed mid-session stays in the head until then.
 	// Compaction is the one mid-session boundary that re-freezes it (resetMemoryDelivery), because
 	// it rewrites the transcript prefix anyway.
-	skillBlock    string
-	skillBlockSet bool
-	skillSeen     map[string]bool
-	coreBlock     string
-	coreBlockSet  bool
-	excerptSent   map[string]string // memory ID -> fingerprint of full Excerpt already injected this session
+	skillBlock                           string
+	skillBlockSet                        bool
+	skillSeen                            map[string]bool
+	coreBlock                            string
+	coreBlockSet                         bool
+	excerptPending                       map[string]string
+	memoryShown, memoryPulls, memoryHits int
+	excerptSent                          map[string]string // previously assembled passage fingerprints
 	// The same arrangement for team memories, with one difference of source: a memory has no
 	// timestamp, so "new" is read off the RETRIEVAL — the first match set of the session is the
 	// baseline (the count pointer already advertises it), and an ID that enters the match set
@@ -513,6 +515,8 @@ func (a *App) resetForNewTopLevel(sid session.SessionID) {
 	}
 	st.interjectSeen = keep
 	st.expPtrQ, st.expPtr = "", ""
+	st.excerptPending = nil
+	st.memoryShown, st.memoryPulls, st.memoryHits = 0, 0, 0
 	st.turnNotes = nil
 	st.doing, st.doingCall, st.doingProgress, st.doingStages = "", "", nil, nil
 	st.ragDecisions, st.contextDecisions, st.systemDecisions, st.arrivalDecisions = nil, nil, nil, nil

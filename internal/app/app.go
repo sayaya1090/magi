@@ -493,6 +493,8 @@ func (a *App) observeTurnFinished(ctx context.Context, sid session.SessionID) {
 	seen := a.stateLocked(sid).observedEvents
 	a.stateLocked(sid).observedEvents = len(evs)
 	userLabel := a.stateLocked(sid).userLabel
+	state := a.stateLocked(sid)
+	shown, pulls, hits := state.memoryShown, state.memoryPulls, state.memoryHits
 	a.mu.Unlock()
 	if seen > len(evs) {
 		seen = 0 // defensive: store shrank (should not happen)
@@ -600,6 +602,7 @@ func (a *App) observeTurnFinished(ctx context.Context, sid session.SessionID) {
 		outcome, reason = OutcomeUngated, "no verification gate ran on a tool-using turn"
 	}
 	a.cfg.Observer.TurnFinished(string(sid), TurnObservation{
+		MemoryShown: shown, MemoryPulls: pulls, MemoryHits: hits,
 		InputTokens: usage.In, CachedTokens: usage.Cached, OutputTokens: usage.Out, CacheReported: usage.CacheReported,
 		Tokens: tokens, ElapsedMS: elapsedMS, Model: a.sessionInfo(ctx, sid).Model.Model,
 		FinalText: finalText, Outcome: outcome, Reason: reason,

@@ -815,9 +815,21 @@ func (a *App) executeToolLive(ctx context.Context, s session.Session, agent Agen
 			// (so two phrasings of one topic don't both spend it, and a miss is free).
 			return a.recallContext(ctx, sid, query, guard)
 		},
-		RecallMemory: a.recallMemoryFn(ctx, agent, guardExperience(guard)),
-		CodingTask:   func(c context.Context, raw json.RawMessage) (string, error) { return a.codingTask(c, workdir, raw) },
-		WikiAdvise:   func(page string) string { return a.wikiNeighborNote(ctx, page) },
+		RecallMemory: func(q string) (string, error) {
+			out, err := a.recallMemoryFn(ctx, agent, guardExperience(guard))(q)
+			if depth == 0 {
+				a.mu.Lock()
+				st := a.stateLocked(sid)
+				st.memoryPulls++
+				if err == nil && out != "" {
+					st.memoryHits++
+				}
+				a.mu.Unlock()
+			}
+			return out, err
+		},
+		CodingTask: func(c context.Context, raw json.RawMessage) (string, error) { return a.codingTask(c, workdir, raw) },
+		WikiAdvise: func(page string) string { return a.wikiNeighborNote(ctx, page) },
 		Schedule: func(c port.ScheduleChange) (string, error) {
 			return a.EditSchedule(s.Workdir, c)
 		},
