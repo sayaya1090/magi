@@ -20,6 +20,7 @@ type Type string
 
 // Fact events — persisted, replayable.
 const (
+	TypeReaderRun         Type = "reader.run"
 	TypeSessionCreated    Type = "session.created"
 	TypePromptSubmitted   Type = "prompt.submitted"
 	TypePartAppended      Type = "part.appended"

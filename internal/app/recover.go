@@ -103,6 +103,12 @@ func (a *App) recoverSelected(ctx context.Context, workdir string, selected sess
 			out = append(out, RecoveredTurn{SessionID: m.ID, Err: err})
 			continue
 		}
+		// Reusable readers have their own child-first receipt and recovery
+		// protocol. Generic recovery would append a second ending and invalidate
+		// the exact sequence from which the next reader request resumes.
+		if m.Parent != "" && isReaderLog(evs) {
+			continue
+		}
 		_, _, endless := endlessInterruption(evs)
 		_, pending := unfinishedTurn(evs)
 		if !endless && !pending && m.Parent != "" {

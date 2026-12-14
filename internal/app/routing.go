@@ -73,6 +73,9 @@ func (a *App) agentFor(s session.Session) AgentSpec {
 	// Its tools are the four that only look, which is what lets it run beside another turn — see
 	// WritingRun. The narrowing is enforced twice over, at advertising and at execution, by the
 	// same gate a spawned child's allowlist goes through.
+	if s.Agent == readerAgent {
+		return AgentSpec{Name: readerAgent, Tools: ReadOnlyToolNames(), Trial: true}
+	}
 	if s.Agent == LookingAgent {
 		return AgentSpec{Name: LookingAgent, System: a.cfg.System, Tools: ReadOnlyToolNames(), Provider: a.sessionProviderRoute(s.ID)}
 	}

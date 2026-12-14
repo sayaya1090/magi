@@ -201,3 +201,21 @@ func TestExploreChildrenReallyRunAtOnce(t *testing.T) {
 		}
 	}
 }
+
+func TestExploreExplicitReaderOperations(t *testing.T) {
+	tool := loadExplore(t)
+	var got port.SpawnSpec
+	env := port.ToolEnv{Spawn: func(_ context.Context, sp port.SpawnSpec) (port.SpawnResult, error) {
+		got = sp
+		return port.SpawnResult{Text: "receipt"}, nil
+	}}
+	for _, raw := range []string{`{"reader":{"action":"list"}}`, `{"question":"continue","reader":{"action":"resume","ref":"abc","request":"req"}}`} {
+		res, err := tool.Execute(context.Background(), json.RawMessage(raw), env)
+		if err != nil || res.IsError || got.Reader == nil || got.Reader.Action == "" || len(got.Tools) != 4 {
+			t.Fatal(res, err, got)
+		}
+	}
+	if got.Reader.Ref != "abc" || got.Reader.Request != "req" {
+		t.Fatal(got.Reader)
+	}
+}

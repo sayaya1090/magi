@@ -21,6 +21,9 @@ func (a *App) Fork(ctx context.Context, sid session.SessionID, upToSeq int64) (s
 	if err != nil {
 		return "", err
 	}
+	if isReaderLog(evs) {
+		return "", fmt.Errorf("use explore from the owning session to fork this reader")
+	}
 	var batch []event.Event
 	for _, e := range evs {
 		if upToSeq > 0 && e.Seq > upToSeq {

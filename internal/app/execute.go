@@ -466,6 +466,22 @@ func (a *App) executeToolLive(ctx context.Context, s session.Session, agent Agen
 	// action ∈ {queue,redirect,append}; this records the signal for the loop to drain and apply
 	// at its next step.
 	hooks := a.spawnFnFor(depth, s, actor, tc.CallID, tc.Name)
+	if hooks.Spawn != nil && tc.Name == "explore" {
+		spawn := hooks.Spawn
+		hooks.Spawn = func(ctx context.Context, spec port.SpawnSpec) (port.SpawnResult, error) {
+			if spec.Reader != nil {
+				if tc.Parent != "" || agent.Trial {
+					return port.SpawnResult{}, fmt.Errorf("reader operations require a direct parent call")
+				}
+				for _, name := range spec.Tools {
+					if !agent.allows(name) {
+						return port.SpawnResult{}, fmt.Errorf("reader exceeds caller's available tools")
+					}
+				}
+			}
+			return spawn(ctx, spec)
+		}
+	}
 	if hooks.Close != nil {
 		defer hooks.Close()
 	}

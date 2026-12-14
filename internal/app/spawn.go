@@ -194,18 +194,26 @@ func (a *App) spawnChildFrom(ctx context.Context, parent session.Session, actor 
 	if workdir != parent.Workdir {
 		project = parent.Workdir
 	}
-	child, err := a.CreateSession(ctx, command.CreateSession{
-		Workdir: workdir,
-		Parent:  string(parent.ID),
-		Project: project,
-		Agent:   spawnAgentName,
-		Model:   model,
-		Actor:   actor,
-	})
-	if err != nil {
-		return port.SpawnResult{}, fmt.Errorf("spawn: %w", err)
-	}
+	child, reusable := ctx.Value(readerChildKey{}).(session.SessionID)
+	previous := 0
+	if reusable {
+		previous = a.countTurns(ctx, child)
+	} else {
+		var err error
+		child, err = a.CreateSession(ctx, command.CreateSession{
+			Workdir: workdir,
+			Parent:  string(parent.ID),
+			Project: project,
+			Agent:   spawnAgentName,
+			Model:   model,
+			Actor:   actor,
+		})
+		if err != nil {
+			return port.SpawnResult{}, fmt.Errorf("spawn: %w", err)
+		}
 
+	}
+	spentThisRun := func() int { return max(0, a.countTurns(context.WithoutCancel(ctx), child)-previous) }
 	// The scratch directory is created at depth 0 only, and scratchFor reads the session's OWN
 	// pointer — so without this the child's tools are handed empty log/tmp paths. Sharing the
 	// parent's is what scratch.go's own comment describes: a child inherits the pointer and must
@@ -261,8 +269,8 @@ func (a *App) spawnChildFrom(ctx context.Context, parent session.Session, actor 
 	a.mu.Unlock()
 	defer func() {
 		a.mu.Lock()
-		// Evict the child's whole state entry, not just its cancel. A child is spawned for one bounded
-		// task and is never resumed (restore.go deletes its journal for the same reason), and the
+		// Evict the child's whole state entry, not just its cancel. A reusable reader rebuilds its
+		// state from the log on demand. For a one-shot child the
 		// parent takes the child's result through the SpawnResult return — its text, its step count
 		// off the store — not through this map, so nothing reads states[child] after the run ends.
 		// Left in, every spawned child leaked a sessionState (with up to eight maps) for the process
@@ -301,7 +309,7 @@ func (a *App) spawnChildFrom(ctx context.Context, parent session.Session, actor 
 		if rerr != nil || cctx.Err() != nil || spec.Review == nil {
 			break
 		}
-		spent := a.countTurns(ctx, child)
+		spent := spentThisRun()
 		if left = steps - spent; left <= 0 {
 			break // the child has spent its whole budget; there is nothing to send it back with
 		}
@@ -348,7 +356,7 @@ func (a *App) spawnChildFrom(ctx context.Context, parent session.Session, actor 
 	// this runs, and the per-call budget reads the same count. It cannot become a way to exceed the
 	// call's budget either — the caller reserves before the child starts, and this is bounded by
 	// wrapUpSteps whatever the child asked for.
-	if rerr == nil && cctx.Err() == nil && a.countTurns(ctx, child) >= steps {
+	if rerr == nil && cctx.Err() == nil && !reusable && spentThisRun() >= steps {
 		if err := a.appendPromptText(cctx, child, event.Actor{Kind: event.ActorUser, ID: spawnAgentName},
 			"You have used your whole step budget and this run is ending now. Do not start any new "+
 				"work, and do not call any tool: reply with what you found and what you did, "+
@@ -369,7 +377,7 @@ func (a *App) spawnChildFrom(ctx context.Context, parent session.Session, actor 
 	// loose files. base..HEAD is then exactly the child's work — the parent's own uncommitted
 	// changes are below the baseline and do not travel home as though the child had written them.
 	head := base
-	spentSteps := a.countTurns(ctx, child) // verifier records are host actions, not model steps
+	spentSteps := spentThisRun() // verifier records are host actions, not model steps
 	var verification *port.TrialVerification
 	if verifier != nil && rerr == nil && cctx.Err() == nil {
 		verification = a.verifyTrial(cctx, a.sessionInfo(cctx, child), verifier)
@@ -556,6 +564,10 @@ func (a *App) spawnFnFor(depth int, s session.Session, actor event.Actor, callID
 		// This is what makes ReadOnlyChildren a mechanism instead of a promise — the loop runs two
 		// of these at once on the strength of it, and what it is promising about is two children
 		// writing the same file at the same time.
+		if spec.Reader != nil && (toolName != "explore" || spec.Workspace != "" || spec.Trial || spec.Review != nil || spec.VerifyPath != "" || spec.CheckpointBranch != "" || childCanWrite(spec.Tools) || port.ExploreReadScope(sctx) != "" || exploreComparisonFrom(sctx) != nil || len(a.cfg.Hooks) > 0) {
+			refund()
+			return port.SpawnResult{}, fmt.Errorf("reader: incompatible tool, scope, hooks or workspace")
+		}
 		if err := onlyLooks(a.tools, toolName, spec.Tools); err != nil {
 			refund()
 			return port.SpawnResult{}, err
@@ -652,9 +664,14 @@ func (a *App) spawnFnFor(depth int, s session.Session, actor event.Actor, callID
 				spec.Workspace = "clone"
 			}
 		}
-		res, err := a.spawnChildFrom(sctx, s, actor, spec, func(line string) {
-			a.emitToolProgress(s.ID, actor, callID, toolName, line)
-		}, source, capturedMemory, checkpoint)
+		progress := func(line string) { a.emitToolProgress(s.ID, actor, callID, toolName, line) }
+		var res port.SpawnResult
+		var err error
+		if spec.Reader != nil {
+			res, err = a.readerOperation(sctx, s, actor, spec, progress)
+		} else {
+			res, err = a.spawnChildFrom(sctx, s, actor, spec, progress, source, capturedMemory, checkpoint)
+		}
 		if toolName == "explore" && port.ExploreReadScope(sctx) != "" {
 			port.ReportExploreMetrics(sctx, res.Metrics, spec.Model, spec.Provider)
 		}
@@ -668,8 +685,10 @@ func (a *App) spawnFnFor(depth int, s session.Session, actor event.Actor, callID
 		mu.Lock()
 		usedSteps += max(res.Steps, 1) - reserved // settle the reservation to the real spend
 		children++
-		accounts = append(accounts, childAccount(res, err))
-		if res.SessionID != "" {
+		if spec.Reader == nil {
+			accounts = append(accounts, childAccount(res, err))
+		}
+		if res.SessionID != "" && spec.Reader == nil {
 			mine[res.SessionID] = true
 			trialChildren[res.SessionID] = spec.Trial
 			spaces[res.SessionID] = [3]string{res.Workspace, res.BaseCommit, res.HeadCommit}

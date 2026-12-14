@@ -1066,6 +1066,8 @@ type ChildRun struct {
 // model somebody chose on purpose. magi ships none; the seam is unreachable until a plugin
 // registers a tool that uses it.
 type SpawnSpec struct {
+	Reader *ReaderRequest // opt-in, restricted to top-level explore
+
 	CheckpointBranch string // host-issued branch ID; executes only in that branch
 
 	VerifyPath string // optional trial verifier script, read from pinned source before model execution
@@ -1288,4 +1290,20 @@ type CheckpointDocument interface {
 type CheckpointDocuments interface {
 	OpenCopy(context.Context, string) (CheckpointDocument, error)
 	ConfirmClosed(context.Context, string) error
+}
+
+// ReaderRequest names a host-owned read-only exploration. References are
+// resolved against the calling parent, never treated as filesystem paths.
+type ReaderRequest struct {
+	Action     string `json:"action"`
+	Request    string `json:"request,omitempty"`
+	Ref        string `json:"ref,omitempty"`
+	Run        string `json:"run,omitempty"`
+	Seq        int64  `json:"seq,omitempty"`
+	Evidence   string `json:"evidence,omitempty"`
+	First      int    `json:"first,omitempty"`
+	Last       int    `json:"last,omitempty"`
+	Page       int    `json:"page,omitempty"`
+	Query      string `json:"query,omitempty"`
+	QuestionID string `json:"question_id,omitempty"`
 }

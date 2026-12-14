@@ -118,7 +118,7 @@ func (s *Store) index() error {
 func durableBoundary(evs []event.Event) bool {
 	for _, e := range evs {
 		switch e.Type {
-		case event.TypeSessionCreated, event.TypePromptSubmitted, event.TypeTurnFinished, event.TypeError,
+		case event.TypeReaderRun, event.TypeSessionCreated, event.TypePromptSubmitted, event.TypeTurnFinished, event.TypeError,
 			event.TypePromptAbandoned, event.TypeSessionMoved, event.TypeToolResolved:
 			return true
 		}

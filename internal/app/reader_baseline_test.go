@@ -10,7 +10,7 @@ import (
 )
 
 // Compare provider observations at the same boundary. A child already bills
-// the parent's usage ledger, so never add that ledger to its RunMetrics.
+// the global usage ledger, so never add that ledger to its RunMetrics.
 func TestReaderCostBaseline(t *testing.T) {
 	ctx := context.Background()
 	llm := &usageLLM{text: "finding", in: 100, out: 10}
@@ -34,6 +34,9 @@ func TestReaderCostBaseline(t *testing.T) {
 		if cost.Calls != 1 || !cost.TokensKnown || cost.Input != 100 || cost.Output != 10 || cost.CacheReported {
 			t.Fatal(cost)
 		}
+	}
+	if total := a.UsageTotal(); total.In != 200 || total.Out != 20 {
+		t.Fatal(total)
 	}
 	m.start()
 	m.finish(event.Usage{CacheReported: true, Cached: 4}, true)

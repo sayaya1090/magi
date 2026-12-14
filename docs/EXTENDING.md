@@ -927,6 +927,27 @@ magi.register_tool{
 
 The bundled `explore` plugin (`plugins/explore`, embedded and on by default) is this pattern in use. Its `explore` tool hands one question to a child limited to `read`, `grep`, `glob` and `list`, and returns the child's findings with `path:line` evidence; a child's failure comes back as a tool error with its reason. The tool's own description tells the model when to use it: read one or two files directly, and delegate only when there is a lot to read or search, one independent question per call, several calls in one step so they run in parallel. Writing and editing stay in the main conversation. `[plugins.explore] enabled = false` turns it off. The `depth` argument picks how far the reader digs: `quick` (8 steps, 120s) to locate one thing, `normal` (24 steps, 300s, the default), `thorough` (40 steps, 600s) to trace a flow across many files. `[plugins.explore] model = "..."` runs readers on a cheaper model on the same backend; unset, they use the session model. Readers are spawned `lean`: their system prompt keeps their own instructions, the environment and the project memory, and leaves out the guides written for the main conversation (output formatting, companion ownership and purpose, coding workflow). Two things the core does for every subagent tool, not only this one: its result reaches the parent framed as the subagent's words (a header, lines shaped like harness markup escaped with a leading backslash and counted, at most 8000 characters), and the subagent calls of one step take one of `[limits] max_parallel_children` slots (default 4) — the rest wait for a slot rather than being refused.
 
+#### Following up with the same reader
+
+Leave out `reader` for a one-off question. When the next question depends on what a child has already read, the model can ask `explore` to keep that conversation. For example, send these calls separately, substituting the first result's `ref` in the second call.
+
+```json
+{"question":"Where does a cancelled turn stop?","reader":{"action":"create","request":"cancel-1"}}
+```
+```json
+{"question":"Which of those paths also runs on shutdown?","reader":{"action":"resume","ref":"<ref>","request":"cancel-2"}}
+```
+
+The child keeps its own history. It reads the live workspace without importing the parent's conversation or project memory. The parent gets an interpretation, run metrics and references to tool results. The model chooses whether to reuse the history. Routine discovery makes no such decision.
+
+- Give each new question a fresh `request` (up to 128 bytes). Retry the same call unchanged to retrieve its receipt. A busy reader returns `running`. Use `list` with optional `query` and zero-based `page` for five entries at a time, or `result` with `ref` and `run` for a specific receipt. These lookups need no question.
+- To try another hypothesis, use `fork` with the source `ref`, a completed `seq`, a fresh request and a question. Only history through that boundary travels. Both children see current files. For `waiting`, send `answer` with `ref`, `run`, `question_id`, a fresh request and the answer in `question`. Use `archive` with `ref` to retire an idle reader.
+- To check a claim, use `evidence` with `ref`, `run` and one issued `evidence` ID. Optional `first` and `last` count output lines from one. The default is 20 lines, capped at 4096 bytes with room for JSON escaping. Known credential patterns are masked. Check `failed` and `truncated`. Even a matching Git revision says nothing about uncommitted edits. To give an independent reader just that observation, include the same selectors in `create`.
+
+Only the owning parent can use these references under matching access and model settings. Reuse requires a locking store and excludes configured hooks, scoped comparisons and nested script calls. After a restart, listing or retrying can recover a child receipt missing from the parent log. A run interrupted after the prompt without a receipt stays interrupted. Start a fresh request or fork an earlier completed boundary.
+
+Run `go test ./internal/app -run '^TestReader'` for the local checks. The comparison uses a simulated provider with equal step limits and checks that the prior conclusion stays private. It establishes no savings or quality gain on a live model. Missing usage and cache reports remain unknown.
+
 #### `isolated_children` — the same bargain for children that write
 
 `readonly_children` buys concurrency by taking writing away. `isolated_children` buys it with

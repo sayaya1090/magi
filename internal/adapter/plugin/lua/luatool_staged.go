@@ -89,6 +89,15 @@ func (t *luaTool) prepareSpawn(ctx context.Context, env port.ToolEnv, args any) 
 		L.Pop(2)
 		if tbl, ok := ret.(*lua.LTable); ok && !isErr {
 			sp = t.plugin.spawnSpecFrom(L, tbl)
+			if v := tbl.RawGetString("reader"); v != lua.LNil {
+				raw, err := scriptJSON(v)
+				var q port.ReaderRequest
+				if err != nil || json.Unmarshal(raw, &q) != nil || q.Action == "" {
+					early, done = errResult("invalid reader operation"), true
+					return
+				}
+				sp.Reader = &q
+			}
 			return
 		}
 		early, done = luaResult(ret, isErr), true

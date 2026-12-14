@@ -315,6 +315,9 @@ func (a *App) CreateSession(ctx context.Context, c command.CreateSession) (sessi
 
 // Submit appends the user's prompt and starts the agent loop asynchronously.
 func (a *App) Submit(ctx context.Context, c command.SubmitPrompt) error {
+	if a.sessionInfo(ctx, c.SessionID).Agent == readerAgent {
+		return fmt.Errorf("use explore from the owning session to resume this reader")
+	}
 	if err := a.beginPromptAdmission(); err != nil {
 		return err
 	}
@@ -365,6 +368,9 @@ func isUnattended(actor event.Actor) bool {
 // each step) instead of the user having to wait for the turn to finish. If no
 // turn is running, it behaves like Submit and starts one.
 func (a *App) Steer(ctx context.Context, c command.SubmitPrompt) error {
+	if a.sessionInfo(ctx, c.SessionID).Agent == readerAgent {
+		return fmt.Errorf("use explore from the owning session to resume this reader")
+	}
 	if err := a.beginPromptAdmission(); err != nil {
 		return err
 	}

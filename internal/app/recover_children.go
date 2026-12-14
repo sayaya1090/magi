@@ -92,6 +92,9 @@ func (a *App) recoveryChildren(ctx context.Context, parent []event.Event, childr
 		if err != nil {
 			return "", nil, fmt.Errorf("read child %s: %w", child.ID, err)
 		}
+		if isReaderLog(evs) {
+			continue
+		}
 		status := "saved child log; inspect its result before repeating its work"
 		needsCheck := false
 		for _, e := range evs {

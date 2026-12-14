@@ -33,21 +33,31 @@ magi.register_tool{
     "costs a whole child turn. Use this when there is a lot to read or search: give each call one independent " ..
     "question, and put several explore calls in one step so they run in parallel. Do not use it for writing, " ..
     "editing, running commands, or work that depends on this conversation's context. " ..
-    "depth: quick to locate one thing, normal by default, thorough to trace a flow across many files.",
+    "Optional reader: create with request ID, resume by ref and new request ID, fork by ref and completed seq, answer with run and question_id, list, archive, result by ref/run or evidence by ref/run/evidence. Create with ref/run/evidence to share just one historical observation. Omit for independent one-off work. depth: quick to locate one thing, normal by default, thorough to trace a flow across many files.",
   schema = {
     type = "object", additionalProperties = false,
     properties = {
+      reader = {type="object", additionalProperties=false, required={"action"}, properties={
+        action={type="string",enum={"list","create","resume","fork","answer","archive","result","evidence"}},
+        request={type="string",description="Unique request ID. Retry unchanged to recover."},
+        ref={type="string"}, run={type="string"}, seq={type="integer",minimum=1},
+        question_id={type="string"}, evidence={type="string"}, first={type="integer",minimum=1},
+        last={type="integer",minimum=1}, page={type="integer",minimum=0}, query={type="string"},
+      }},
       question = { type = "string", maxLength = 4000, description = "One self-contained question about the workspace, with the names or paths the child needs." },
       scope = { type = "string", maxLength = 500, description = "Optional directory or file pattern to look in first." },
       depth = { type = "string", enum = { "quick", "normal", "thorough" }, description = "quick: locate one thing; normal (default); thorough: trace a flow across many files." },
     },
-    required = { "question" },
+
   },
   -- prepare builds the child's spec under the plugin lock; the host runs the child with the lock
   -- released, so several explore calls of one step really run at once; finish turns the child's
   -- result into the tool result.
   prepare = function(args)
     local q = type(args) == "table" and type(args.question) == "string" and args.question:match("^%s*(.-)%s*$") or ""
+    local reader=type(args)=="table" and args.reader
+    if reader~=nil and type(reader)~="table" then return "invalid reader request",true end
+    if reader and (reader.action=="list" or reader.action=="archive" or reader.action=="result" or reader.action=="evidence") then q=reader.action end
     if q == "" then return "explore: question is required", true end
     local prompt = q
     if type(args.scope) == "string" and args.scope:match("%S") then
@@ -55,6 +65,7 @@ magi.register_tool{
     end
     local d = DEPTHS[args.depth] or DEPTHS.normal
     local spec = { system = SYSTEM, prompt = prompt, tools = READERS, max_steps = d.steps, timeout = d.timeout, lean = true }
+    spec.reader=reader
     if MODEL ~= "" then spec.model = MODEL end
     return spec
   end,
