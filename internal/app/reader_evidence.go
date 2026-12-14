@@ -4,7 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -40,10 +43,11 @@ func readerSnippet(s string, limit int) string {
 }
 
 type readerSource struct {
-	id     string
-	seq    int64
-	call   toolCallBrief
-	result *session.ToolResult
+	id       string
+	seq      int64
+	call     toolCallBrief
+	result   *session.ToolResult
+	observed time.Time
 }
 
 // Resolve each observation only within this run. A reused provider call ID
@@ -69,10 +73,75 @@ func readerSources(log []event.Event, r readerRecord) []readerSource {
 			}
 			delete(calls, v.CallID)
 			id := readerHash([]any{r.Child, r.Run, e.Seq, c, v})[:24]
-			rows = append(rows, readerSource{id, e.Seq, toolCallBrief{name: c.Name, args: evidenceArgs(c.Name, c.Args)}, v})
+			rows = append(rows, readerSource{id, e.Seq, toolCallBrief{name: c.Name, args: evidenceArgs(c.Name, c.Args)}, v, e.TS})
 		}
 	}
 	return rows
+}
+
+// Compare metadata only. Never replay the read or follow a path outside the
+// workspace. A matching stamp cannot prove that file contents are unchanged.
+func (src readerSource) fileStamp(workdir string) string {
+	if src.call.name != "read" || src.result.IsError || src.observed.IsZero() {
+		return ""
+	}
+	path := src.call.args
+	if filepath.IsAbs(path) {
+		rel, err := filepath.Rel(workdir, path)
+		if err != nil {
+			return ""
+		}
+		path = rel
+	}
+	if !filepath.IsLocal(path) {
+		return ""
+	}
+	root, err := os.OpenRoot(workdir)
+	if err != nil {
+		return ""
+	}
+	defer root.Close()
+	info, err := root.Stat(path)
+	if os.IsNotExist(err) {
+		return "missing"
+	}
+	if err != nil || !info.Mode().IsRegular() {
+		return ""
+	}
+	if info.ModTime().After(src.observed) {
+		return "modified"
+	}
+	return readerHash([]any{info.Size(), info.ModTime().UnixNano(), info.Mode()})
+}
+
+func readerEnvironment() string {
+	return readerHash([]string{runtime.GOOS, runtime.GOARCH, runtime.Version(), os.Getenv("LANG"), os.Getenv("LC_ALL"), os.Getenv("TZ")})
+}
+
+func readerComparison(previous, current string) string {
+	if previous == "" || current == "" {
+		return "unknown"
+	}
+	if previous != current || current == "modified" || current == "missing" {
+		return "changed"
+	}
+	return "match"
+}
+
+// Scope the check to the selected completed run. Do not copy paths, file
+// contents, environment values or another reader's conclusions into the note.
+func readerDrift(workdir string, previous readerRecord, log []event.Event) string {
+	changed := 0
+	for _, src := range readerSources(log, previous) {
+		if stamp := previous.FileMetadata[src.id]; stamp != "" && readerComparison(stamp, src.fileStamp(workdir)) != "match" {
+			changed++
+		}
+	}
+	env := readerComparison(previous.Environment, readerEnvironment())
+	if changed == 0 && env == "match" {
+		return ""
+	}
+	return fmt.Sprintf("\n\nHistorical context: %d prior file observations changed or unavailable, runtime environment: %s. Recheck affected assumptions.", changed, env)
 }
 
 func (a *App) readerHistory(ctx context.Context, r readerRecord) ([]event.Event, error) {
@@ -92,11 +161,7 @@ func (a *App) readerHistory(ctx context.Context, r readerRecord) ([]event.Event,
 	return nil, fmt.Errorf("reader: original boundary unavailable")
 }
 
-func (a *App) readerBranch(ctx context.Context, r readerRecord) (event.Event, error) {
-	log, err := a.readerHistory(ctx, r)
-	if err != nil {
-		return event.Event{}, err
-	}
+func readerBranch(r readerRecord, log []event.Event) (event.Event, error) {
 	msgs := reconstruct(log)
 	if len(msgs) == 0 || len(checkpointHistoryBoundary(msgs)) != len(msgs) {
 		return event.Event{}, fmt.Errorf("incomplete reader history")
@@ -146,7 +211,9 @@ func (a *App) readerEvidence(ctx context.Context, s session.Session, r readerRec
 			"run": r.Run, "ref": r.Ref, "evidence": src.id, "seq": src.seq, "call_id": readerSnippet(src.result.CallID, 256),
 			"source": readerSnippet(evidenceLine(src.call, status, ""), 512), "observation": text, "failed": src.result.IsError,
 			"first": start, "last": end, "total_lines": len(lines), "bytes": len(raw), "truncated": len(text) < len(part) || start > 1 || end < len(lines),
-			"historical": true, "observed_at": r.Updated, "revision": r.Revision, "current_revision": rev, "same_revision": rev != "" && rev == r.Revision,
+			"file_metadata":       readerComparison(r.FileMetadata[src.id], src.fileStamp(s.Workdir)),
+			"runtime_environment": readerComparison(r.Environment, readerEnvironment()),
+			"historical":          true, "observed_at": src.observed, "revision": r.Revision, "current_revision": rev, "same_revision": rev != "" && rev == r.Revision,
 		})
 	}
 	return zero, fmt.Errorf("original reader evidence missing or changed")

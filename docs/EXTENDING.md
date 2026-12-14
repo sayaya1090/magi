@@ -946,7 +946,13 @@ The child keeps its own history. It reads the live workspace without importing t
 
 Only the owning parent can use these references under matching access and model settings. Reuse requires a locking store and excludes configured hooks, scoped comparisons and nested script calls. After a restart, listing or retrying can recover a child receipt missing from the parent log. A run interrupted after the prompt without a receipt stays interrupted. Start a fresh request or fork an earlier completed boundary.
 
-Run `go test ./internal/app -run '^TestReader'` for the local checks. The comparison uses a simulated provider with equal step limits and checks that the prior conclusion stays private. It establishes no savings or quality gain on a live model. Missing usage and cache reports remain unknown.
+Reuse a known reference directly. Without a reference, try `list` for recent work. A `query` searches the stored topic and interpretation using the memory index's Unicode tokenization and BM25 ranking. It favors exact fragments and filters weak overlaps before paging. The list omits metrics and evidence IDs. Fetch those with `result`.
+
+Evidence reports `file_metadata` and `runtime_environment` as `match`, `changed` or `unknown`. For successful file reads, the host checks size, modification time and mode within the workspace. The runtime check covers OS, architecture, Go version, locale and time zone settings. Neither check proves the contents are current. When resuming or branching, the child gets a warning if a recorded file stamp from the selected run has changed or become unavailable, or the runtime check did not match.
+
+Run `go test ./internal/app -run '^TestReader'` for the local checks. The three-vote Council fixture compares independent reviews with and without an observation under equal simulated generation budgets. It checks evidence delivery and unanimous tallying. Live quality and savings remain unmeasured.
+
+For offline replay, set `MAGI_READER_REPLAY` to a platform-separated list of project log directories and run `go test ./internal/app -run '^TestReaderReplayLocal$' -count=1 -v`. The test compares recent and keyword results using only earlier finished readers under the same parent, workspace and model. It counts duplicate tool outputs with matching arguments once per later investigation. Output bytes measure overlap. They cannot predict token savings, cache hits or which reader a model would choose.
 
 #### `isolated_children` — the same bargain for children that write
 

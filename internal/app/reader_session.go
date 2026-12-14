@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/sayaya1090/magi/internal/core/event"
+	"github.com/sayaya1090/magi/internal/core/lexical"
 	"github.com/sayaya1090/magi/internal/core/session"
 	"github.com/sayaya1090/magi/internal/port"
 )
@@ -24,6 +25,8 @@ type readerLocker interface {
 	LockReader(context.Context, session.SessionID) (func(), error)
 }
 type readerRecord struct {
+	Environment                    string            `json:",omitempty"`
+	FileMetadata                   map[string]string `json:",omitempty"`
 	Steps                          int
 	Timeout                        time.Duration
 	Owner, Access, Request, Digest string
@@ -199,7 +202,7 @@ func (a *App) readerOperation(ctx context.Context, s session.Session, actor even
 			return readerReply(r.readerResult)
 		}
 	} else {
-		r = readerRecord{Owner: string(s.ID), Access: access, Request: q.Request, Digest: digest,
+		r = readerRecord{Environment: readerEnvironment(), Owner: string(s.ID), Access: access, Request: q.Request, Digest: digest,
 			Steps: min(spec.MaxSteps, spawnMaxSteps), Timeout: spec.Timeout,
 			readerResult: readerResult{State: "running", Run: newID(), Topic: readerSnippet(spec.Prompt, 160),
 				Updated: time.Now(), Revision: readerRevision(ctx, s.Workdir)}}
@@ -227,9 +230,6 @@ func (a *App) readerOperation(ctx context.Context, s session.Session, actor even
 				}
 			} else if current.State != "completed" {
 				return zero, fmt.Errorf("reader cannot resume from %s", current.State)
-			}
-			if _, err := a.readerHistory(ctx, current); err != nil {
-				return zero, err
 			}
 			r.Ref, r.Child, r.Start = current.Ref, current.Child, current.Seq
 		}
@@ -288,6 +288,31 @@ func (a *App) readerOperation(ctx context.Context, s session.Session, actor even
 	} else if r.Start != 0 && q.Action != "create" && q.Action != "fork" {
 		return zero, fmt.Errorf("reader history missing")
 	}
+	// Refresh the warning even on a retry before prompt delivery. Keep the
+	// new information in the child prompt so the system prefix stays stable.
+	var history []event.Event
+	if q.Action == "resume" || q.Action == "answer" || q.Action == "fork" {
+		var previous readerRecord
+		if q.Action == "fork" {
+			previous = source
+		} else if prior.Run == "" {
+			previous = current
+		} else {
+			for _, receipt := range readerRecords(childLog, s.ID) {
+				if receipt.Child == r.Child && receipt.Ref == r.Ref && receipt.Seq == r.Start && receipt.Access == r.Access {
+					previous = receipt
+				}
+			}
+		}
+		if previous.Run == "" {
+			return zero, fmt.Errorf("reader source unavailable")
+		}
+		history, err = a.readerHistory(ctx, previous)
+		if err != nil {
+			return zero, err
+		}
+		spec.Prompt += readerDrift(s.Workdir, previous, history)
+	}
 	var seed []event.Event
 	if len(childLog) == 0 {
 		model := s.Model
@@ -303,7 +328,7 @@ func (a *App) readerOperation(ctx context.Context, s session.Session, actor even
 			if source.State != "completed" || source.Ref != r.Source || source.Seq != r.ForkSeq {
 				return zero, fmt.Errorf("reader fork source unavailable")
 			}
-			fork, err := a.readerBranch(ctx, source)
+			fork, err := readerBranch(source, history)
 			if err != nil {
 				return zero, err
 			}
@@ -358,6 +383,12 @@ func (a *App) runReader(ctx context.Context, s session.Session, actor event.Acto
 			break
 		}
 		r.Evidence = append(r.Evidence, e.id)
+		if stamp := e.fileStamp(s.Workdir); stamp != "" {
+			if r.FileMetadata == nil {
+				r.FileMetadata = map[string]string{}
+			}
+			r.FileMetadata[e.id] = stamp
+		}
 	}
 	msgs := reconstruct(childLog)
 	if len(checkpointHistoryBoundary(msgs)) != len(msgs) {
@@ -367,6 +398,7 @@ func (a *App) runReader(ctx context.Context, s session.Session, actor event.Acto
 		r.State = "interrupted"
 		r.Summary = "Reader access changed during the run"
 		r.Evidence = nil
+		r.FileMetadata = nil
 	}
 	if err := a.recordReader(done, r.Child, r); err != nil {
 		return zero, err
@@ -424,16 +456,56 @@ func isReaderLog(log []event.Event) bool {
 }
 
 func readerList(latest map[string]readerRecord, q port.ReaderRequest) (port.SpawnResult, error) {
+	// Rank only accessible records, before clipping summaries or paging.
+	// Exact fragments remain searchable even for short identifiers.
+	query := lexical.Normalize(strings.TrimSpace(q.Query))
 	rows := []readerResult{}
+	var docs []string
 	for _, r := range latest {
-		if r.State != "archived" && strings.Contains(strings.ToLower(r.Topic+" "+r.Summary), strings.ToLower(q.Query)) {
-			v := r.readerResult
-			v.Summary = readerSnippet(v.Summary, 240)
-			v.Evidence = nil
-			rows = append(rows, v)
+		if r.State == "archived" {
+			continue
 		}
+		docs = append(docs, r.Topic+" "+r.Summary)
+		v := r.readerResult
+		v.Summary = readerSnippet(v.Summary, 120)
+		v.Evidence = nil
+		rows = append(rows, v)
+	}
+	scores := map[string]float64{}
+	if query != "" {
+		ranked := lexical.Scores(query, docs)
+		terms := map[string]bool{}
+		for _, term := range lexical.Terms(query) {
+			terms[term] = true
+		}
+		selected := rows[:0]
+		for i, r := range rows {
+			score := ranked[i]
+			if strings.Contains(lexical.Normalize(docs[i]), query) {
+				score += 1
+			} else if score > 0 {
+				// A lone generic match in a long question is rarely useful.
+				hits := map[string]bool{}
+				for _, term := range lexical.Terms(docs[i]) {
+					if terms[term] {
+						hits[term] = true
+					}
+				}
+				if len(hits) < min(2, len(terms)) || 3*len(hits) < len(terms) {
+					continue
+				}
+			}
+			if score > 0 {
+				scores[r.Ref] = score
+				selected = append(selected, r)
+			}
+		}
+		rows = selected
 	}
 	sort.Slice(rows, func(i, j int) bool {
+		if a, b := scores[rows[i].Ref], scores[rows[j].Ref]; a != b {
+			return a > b
+		}
 		if rows[i].Updated.Equal(rows[j].Updated) {
 			return rows[i].Ref < rows[j].Ref
 		}
@@ -443,7 +515,22 @@ func readerList(latest map[string]readerRecord, q port.ReaderRequest) (port.Spaw
 	if q.Page < 0 || q.Page > len(rows)/size {
 		return port.SpawnResult{}, fmt.Errorf("invalid page")
 	}
-	return readerReply(rows[q.Page*size : min(len(rows), q.Page*size+size)])
+	// Keep the discovery page small. Full metrics and evidence IDs live in result.
+	type entry struct {
+		Ref        string    `json:"ref"`
+		Run        string    `json:"run"`
+		State      string    `json:"state"`
+		Seq        int64     `json:"seq"`
+		Topic      string    `json:"topic"`
+		Updated    time.Time `json:"updated"`
+		QuestionID string    `json:"question_id,omitempty"`
+		Summary    string    `json:"interpretation,omitempty"`
+	}
+	page := []entry{}
+	for _, v := range rows[q.Page*size : min(len(rows), q.Page*size+size)] {
+		page = append(page, entry{v.Ref, v.Run, v.State, v.Seq, v.Topic, v.Updated, v.QuestionID, v.Summary})
+	}
+	return readerReply(page)
 }
 
 func (a *App) readerIndex(ctx context.Context, s session.Session, locks readerLocker, q port.ReaderRequest, access string) (map[string]readerRecord, readerRecord, readerRecord, error) {

@@ -33,7 +33,7 @@ magi.register_tool{
     "costs a whole child turn. Use this when there is a lot to read or search: give each call one independent " ..
     "question, and put several explore calls in one step so they run in parallel. Do not use it for writing, " ..
     "editing, running commands, or work that depends on this conversation's context. " ..
-    "Optional reader: create with request ID, resume by ref and new request ID, fork by ref and completed seq, answer with run and question_id, list, archive, result by ref/run or evidence by ref/run/evidence. Create with ref/run/evidence to share just one historical observation. Omit for independent one-off work. depth: quick to locate one thing, normal by default, thorough to trace a flow across many files.",
+    "For investigations likely to need follow-up, set reader={action=\"create\",request=\"unique-id\"}. Reuse a known ref directly. If needed, reader={action=\"list\"} shows recent readers first. Add query keywords or paths for older work. Resume by ref, fork by ref and completed seq, or answer by ref/run/question_id, each with a new request ID. Retrieve result by ref/run, evidence by ref/run/evidence, archive by ref. Create with ref/run/evidence to share one historical observation. Omit reader for one-off work. depth: quick to locate one thing, normal by default, thorough to trace a flow across many files.",
   schema = {
     type = "object", additionalProperties = false,
     properties = {
