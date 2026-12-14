@@ -167,3 +167,43 @@ func TestApplicationsNeedAnActiveReferenceAndRevisionMatch(t *testing.T) {
 		t.Fatal("expired task reference accepted")
 	}
 }
+
+func TestApplicationBreaksOnlyCurrentRevisionTies(t *testing.T) {
+	s, ref, now := activityStore(t)
+	ctx := context.Background()
+	check := func(applied bool) {
+		t.Helper()
+		_, skills, err := s.Pool(ctx, "procedure", nil)
+		if err != nil || len(skills) != 1 || skills[0].Applied != applied {
+			t.Fatalf("skills=%+v err=%v", skills, err)
+		}
+		peer := Scored[port.Skill]{Score: skills[0].Score, V: port.Skill{Name: "peer"}}
+		if got := topSkills([]Scored[port.Skill]{peer, skills[0]}, 1); len(got) != 1 || (got[0].Name == "compiler") != applied {
+			t.Fatal(got)
+		}
+		peer.Score++
+		if skills[0].BetterThan(peer) {
+			t.Fatal("application displaced stronger match")
+		}
+	}
+	if err := s.ProtectExperience(ctx, ref, "turn", now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+	if err := s.ConfirmExperienceApplication(ctx, ref, "turn:call", "call:hash"); err != nil {
+		t.Fatal(err)
+	}
+	check(true)
+	rows, err := s.SearchManagedExperience(ctx, "compiler", "skill", 0, 1)
+	if err != nil || len(rows) != 1 {
+		t.Fatal(rows, err)
+	}
+	c := managedChange()
+	c.Kind, c.HostOutcome, c.Memory = "skill", "verified", nil
+	c.OperationID, c.ObservationID, c.ExpectedRevision = "correction", "correctionobs", rows[0].Revision
+	c.Skill = &port.Skill{Name: "compiler", Body: "revised procedure", DocumentDigest: "newdocument", VerificationDigest: "newscript"}
+	if _, err := s.ApplyExperience(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+}

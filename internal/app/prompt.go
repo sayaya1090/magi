@@ -449,7 +449,13 @@ func (a *App) experiencePointerCached(ctx context.Context, sid session.SessionID
 		return p
 	}
 	a.mu.Unlock()
-	mems, skills, err := a.cfg.Experience.Retrieve(ctx, q, groups)
+	retrieve := a.cfg.Experience.Retrieve
+	if store, ok := a.cfg.Experience.(interface {
+		RetrieveForPrompt(context.Context, string, []string) ([]port.Memory, []port.Skill, error)
+	}); ok {
+		retrieve = store.RetrieveForPrompt
+	}
+	mems, skills, err := retrieve(ctx, q, groups)
 	if err != nil {
 		return ""
 	}

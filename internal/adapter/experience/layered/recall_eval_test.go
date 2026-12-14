@@ -37,30 +37,40 @@ func TestRecallEvaluation(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, k := range []string{"ko", "en", "indirect"} {
-		one, five, empty := 0, 0, 0
-		for _, n := range data.Notes {
-			q := n.Questions[k]
-			if q == "" {
-				t.Fatal("missing question", k, n.ID)
-			}
-			ms, _, err := s.Retrieve(ctx, q, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(ms) == 0 {
-				empty++
-			}
-			for i, m := range ms {
-				if strings.Contains(m.ID, "managed:"+n.ID+"@") {
-					if i == 0 {
-						one++
+	for _, mode := range []string{"explicit", "prompt"} {
+		retrieve := s.Retrieve
+		if mode == "prompt" {
+			retrieve = s.RetrieveForPrompt
+		}
+		for _, k := range []string{"ko", "en", "indirect"} {
+			one, three, five, empty, total := 0, 0, 0, 0, 0
+			for _, n := range data.Notes {
+				q := n.Questions[k]
+				if q == "" {
+					t.Fatal("missing question", k, n.ID)
+				}
+				ms, _, err := retrieve(ctx, q, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				total += len(ms)
+				if len(ms) == 0 {
+					empty++
+				}
+				for i, m := range ms {
+					if strings.Contains(m.ID, "managed:"+n.ID+"@") {
+						if i == 0 {
+							one++
+						}
+						if i < 3 {
+							three++
+						}
+						five++
+						break
 					}
-					five++
-					break
 				}
 			}
+			t.Logf("%s %s n=%d hit1=%d hit3=%d hit5=%d empty=%d candidates=%d", mode, k, len(data.Notes), one, three, five, empty, total)
 		}
-		t.Logf("%s n=%d hit1=%d hit5=%d empty=%d", k, len(data.Notes), one, five, empty)
 	}
 }

@@ -197,3 +197,82 @@ func TestEngramLedgerRequiresOptInAndRelevantQuery(t *testing.T) {
 		}
 	}
 }
+
+func TestEngramReflectionOnlySkipsItsOwnVerifiedObservation(t *testing.T) {
+	for _, tc := range []struct {
+		name, status, outcome string
+		calls                 int
+	}{
+		{"isolated", "observed", "verified", 0},
+		{"uncertain", "hypothesis", "verified", 1},
+		{"unverified", "observed", "unverified", 1},
+		{"competing", "observed", "verified", 1},
+		{"changed middle", "observed", "verified", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wd, data := t.TempDir(), t.TempDir()
+			a := &journalAnalyzer{reply: fmt.Sprintf(`{"lesson":{"task":"journal recovery","approach":"replay","outcome":"success","status":%q,"lesson":%q}}`, tc.status, strings.Repeat("checkpoint ", 160)+"end")}
+			h := journalHost(t, wd, data, a)
+			h.FireEventWith("user_message", map[string]string{"session": "once", "text": "investigate journal recovery"})
+			h.FireEventWith("turn_finished", map[string]string{"session": "once", "text": "replayed the journal", "outcome": "verified"})
+			h.DrainEvents(5 * time.Second)
+			k := "reflection_inbox_v1:" + wd
+			state := readEngramStore(t, data)
+			var items []map[string]any
+			if err := json.Unmarshal([]byte(fmt.Sprint(state[k])), &items); err != nil || len(items) != 1 || items[0]["object_id"] == nil {
+				t.Fatalf("missing queued lesson: %v %v", err, items)
+			}
+			if tc.outcome != "verified" {
+				items[0]["outcome"] = tc.outcome
+				raw, _ := json.Marshal(items)
+				state[k] = string(raw)
+				writeEngramStore(t, data, state)
+				h = journalHost(t, wd, data, a)
+			}
+			if tc.name == "competing" || tc.name == "changed middle" {
+				s := expgit.New(filepath.Join(wd, "experience"))
+				ctx := context.Background()
+				rows, err := s.SearchManagedExperience(ctx, "journal", "memory", 0, 1)
+				if err != nil || len(rows) != 1 {
+					t.Fatal(rows, err)
+				}
+				r := rows[0]
+				id, rev := "other", ""
+				if tc.name == "changed middle" {
+					id, rev = r.ObjectID, r.Revision
+				}
+				m := *r.Memory
+				m.Text = m.Text[:850] + " corrected " + m.Text[850:]
+				if _, err := s.ApplyExperience(ctx, port.ExperienceChange{ObjectID: id, ExpectedRevision: rev, OperationID: "another", ObservationID: "anotherobs", Owner: "plugin:engram", Kind: "memory", State: "active", HostOutcome: "verified", Memory: &m, Source: "plugin:engram"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			a.inputs = nil
+			a.reply = `{"actions":[]}`
+			_, err := h.DispatchCommand("/engram-reflect", nil)
+			if len(a.inputs) != tc.calls || strings.Contains(fmt.Sprint(readEngramStore(t, data)[k]), "checkpoint") {
+				t.Fatalf("calls=%d want %d: %v", len(a.inputs), tc.calls, err)
+			}
+		})
+	}
+}
+
+func TestEngramCompactionSurvivesReflectionBackoff(t *testing.T) {
+	wd, data := t.TempDir(), t.TempDir()
+	writeEngramStore(t, data, map[string]any{"reflection_failures_v1:" + wd: "3", "reflection_fail_epoch_v1:" + wd: fmt.Sprint(time.Now().Unix())})
+	a := &journalAnalyzer{reply: `{"actions":[]}`}
+	h := journalHost(t, wd, data, a)
+	for i := 0; i < 2; i++ {
+		h.FireEventWith("context_compacted", map[string]string{"session": "a", "summary": "deferred summary"})
+		h.DrainEvents(5 * time.Second)
+	}
+	k := "reflection_inbox_v1:" + wd
+	if len(a.inputs) != 0 || strings.Count(fmt.Sprint(readEngramStore(t, data)[k]), "deferred summary") != 1 {
+		t.Fatalf("expected one pending summary, calls=%d", len(a.inputs))
+	}
+	h = journalHost(t, wd, data, a)
+	h.DispatchCommand("/engram-reflect", nil)
+	if len(a.inputs) != 1 || !strings.Contains(a.inputs[0], "deferred summary") || strings.Contains(fmt.Sprint(readEngramStore(t, data)[k]), "deferred summary") {
+		t.Fatal("summary was not replayed once after reload")
+	}
+}

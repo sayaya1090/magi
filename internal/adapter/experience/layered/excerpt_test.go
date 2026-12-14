@@ -55,3 +55,25 @@ func TestAnEmptyExcerptIsNotSerialized(t *testing.T) {
 		t.Fatalf("stored form changed: %s", b)
 	}
 }
+
+func TestPromptFiltersWeakMatchesWithoutRestrictingRecall(t *testing.T) {
+	dir := t.TempDir()
+	writeMemory(t, dir, "alpha.md", "deployment deployment invoice 결제")
+	writeMemory(t, dir, "beta.md", "deployment zebra")
+	ctx := context.Background()
+	s := New(dir, "", "")
+	for q, want := range map[string]int{"deployment irrigation": 0, "project managed": 0, "invoice frequency": 1, "결제는 언제쯤": 1, "deployment": 2} {
+		ms, _, err := s.RetrieveForPrompt(ctx, q, nil)
+		if err != nil || len(ms) != want {
+			t.Fatalf("%q: %v %v", q, ms, err)
+		}
+	}
+	if ms, _, err := s.Retrieve(ctx, "deployment irrigation", nil); err != nil || len(ms) != 2 {
+		t.Fatal(ms, err)
+	}
+	emb := (&ruleEmbedder{}).add("invoice", 0, 1, 0).add("zebra", 1, 0, 0).add("equine", 1, 0, 0)
+	ms, _, err := s.WithEmbedder(emb).WithMinSimilarity(.5).RetrieveForPrompt(ctx, "deployment equine", nil)
+	if err != nil || len(ms) != 1 || !strings.Contains(ms[0].Excerpt, "zebra") {
+		t.Fatal(ms, err)
+	}
+}

@@ -20,6 +20,16 @@ var questionWords = func() map[string]bool {
 // grammatical syllable does not identify the subject. Keep explicit one-word
 // searches, Han characters and identifiers such as CI.
 func RecallScores(query string, docs []string) []float64 {
+	return recallScores(query, docs, explicitRecall)
+}
+
+// PromptScores is for unsolicited hints. An explicit recall still searches
+// partial matches, including common vocabulary.
+func PromptScores(query string, docs []string) []float64 {
+	return recallScores(query, docs, promptRecall)
+}
+
+func recallScores(query string, docs []string, mode searchMode) []float64 {
 	words := strings.FieldsFunc(query, isCodeDelimiter)
 	var kept []string
 	for _, w := range words {
@@ -28,5 +38,22 @@ func RecallScores(query string, docs []string) []float64 {
 		}
 		kept = append(kept, w)
 	}
-	return scoresWithGroups(strings.Join(kept, " "), docs, DefaultK1, DefaultB, true)
+	return scoresWithGroups(strings.Join(kept, " "), docs, DefaultK1, DefaultB, mode)
+}
+
+// Repeated occurrences and overlapping bigrams do not add independent
+// coverage. A single match must be distinctive in the visible corpus.
+func distinctiveMatch(groups [][]string, counts, df map[string]int, size int) bool {
+	for _, group := range groups {
+		for _, word := range group {
+			if counts[word] == 0 || df[word] > max(1, size/10) {
+				continue
+			}
+			n := utf8.RuneCountInString(word)
+			if n >= 3 || n == 2 && HasCJK(word) {
+				return true
+			}
+		}
+	}
+	return false
 }

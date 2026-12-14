@@ -478,6 +478,10 @@ The vector cache key is backend + model + revision. TEI's original weights and O
 
 A new request uses the latest user text. For a continuation such as `keep going`, MAGI looks back up to 512 events for the previous task and up to two file names from read tools. It skips automatic recall if no task is found. Only shared memory retrieval sees this expanded query. Shell arguments and tool results stay out (`internal/app/memory_recall.go`).
 
+For automatic recall, when only one of several query terms matches, MAGI checks how rare the clue is. Repetitions count once. A matching token must have at least three characters (two for CJK) and occur in at most 10% of visible documents, with one document allowed in small collections. Lexical scoring ignores tier labels and managed IDs. Exact ID matching and semantic search remain independent. Explicit `recall_memory` searches skip this filter.
+
+When lexical scores tie, MAGI prefers a skill whose current revision has a successful verification script run confirmed by the host. Opening the document or finishing a turn successfully grants no preference. A content change requires fresh verification.
+
 MAGI ranks project, team and global candidates together with BM25. Combining them before scoring prevents a high local score from receiving the bonus for an exact object ID match.
 
 - **Chunks**: memory bodies, skill descriptions and bodies, and wiki bodies are cut into 1,200-character chunks. A paragraph break more than 400 characters past the start becomes the cut, and neighbouring chunks overlap by 160 characters (the values in the other project's `memory-core/src/recall/chunks.ts`). Each chunk carries the `description` as a header.
@@ -493,6 +497,8 @@ MAGI ranks project, team and global candidates together with BM25. Combining the
 
 ### 11.4 Running facts, reflection and dream
 
+When a newly saved lesson is the sole search result, Engram compares its object ID and the SHA-256 of the full text before truncation. If both match, the host outcome is `verified` and the memory is `observed`, Engram clears the observation without calling the model. Corrections, compaction summaries, legacy queue entries and observations with competing hits still go to the model. Engram queues compaction summaries even during reflection backoff. Each run allows up to four model calls and checkpoints each completed item.
+
 The host outcome on `turn_finished` determines which observations enter the queue. Only verified turns can produce automatic skills.
 
 Host constraints decide how each runs. `magi.spawn` accepts `model`, `provider`, `tools` (an allowlist), `max_steps`, `timeout` and `review`, but works **only inside a tool call**; an event handler has no tool environment and the call fails (`bridgeSpawn` in `internal/adapter/plugin/lua/bridge.go`). A daemon cron `prompt` job is submitted as an ordinary turn in its own session (`SubmitPrompt` in `internal/app/cron.go`), so an engram tool called in that turn can start a subagent.
@@ -500,7 +506,7 @@ Host constraints decide how each runs. `magi.spawn` accepts `model`, `provider`,
 | Process | When | How | What it does |
 |---|---|---|---|
 | facts | By default one verified, error or guard turn, or four unverified or ungated turns | Group by session, user and outcome | Shutdown, compaction and idle can process a partial batch |
-| reflection | On compaction (`context_compacted`), every 25 turns (when >= 3 observations with a settled outcome have accumulated), on idle (`idle`), on shutdown (`shutdown`), `/engram-reflect` | One `magi.analyze` call per observation | The plugin analyzes one observation with related memories and removes it from the inbox after applying the outcome |
+| reflection | On compaction (`context_compacted`), every 25 turns (when >= 3 observations with a settled outcome have accumulated), on idle (`idle`), on shutdown (`shutdown`), `/engram-reflect` | At most one `magi.analyze` call per observation | The plugin analyzes one observation with related memories and removes it from the inbox after applying the outcome |
 | dream | At least 12 hours since the last completed idle run + 30m idle + new observations accumulated, or via daemon cron / `/engram-dream` | Background auto-run or `engram_dream` tool | Merges embedding clusters, promotes hypotheses matched in two or more sessions to `observed`, expires past `valid_until`, keeps the core tier within budget, audits skills (unused, duplicate) and reports contradictions |
 
 Running reflection as a subagent would need a separate host change to allow spawn from event handlers. Because the plugin can gather the needed context itself and pass one observation per model call, this design leaves that out.

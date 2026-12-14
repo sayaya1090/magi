@@ -198,7 +198,7 @@ func (s *Store) managedPool(ctx context.Context, query string) ([]Scored[port.Me
 			if matchesManagedID(query, r.Change.ObjectID, "managed:"+r.Change.ObjectID) {
 				score += 1000
 			}
-			skills = append(skills, Scored[port.Skill]{Score: score, Cold: retention.Cold, V: sk})
+			skills = append(skills, Scored[port.Skill]{Score: score, Cold: retention.Cold, Applied: !retention.LastApplied.IsZero(), V: sk})
 		}
 	}
 	return memories, skills, nil

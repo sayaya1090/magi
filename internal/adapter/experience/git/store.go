@@ -369,9 +369,19 @@ func (s *Store) gitCommit(ctx context.Context, msg string) {
 // ranks across tiers and needs the score to fuse with, not just the order this tier would have
 // used.
 type Scored[T any] struct {
-	Cold  bool
-	Score int
-	V     T
+	Applied bool // host-confirmed application of this revision only
+	Cold    bool
+	Score   int
+	V       T
+}
+
+// Higher relevance always wins. A verified application breaks a lexical
+// tie without giving an unrelated record a positive score.
+func (x Scored[T]) BetterThan(y Scored[T]) bool {
+	if x.Score != y.Score {
+		return x.Score > y.Score
+	}
+	return x.Applied && !y.Applied
 }
 
 func topMemories(xs []Scored[port.Memory], n int) []port.Memory {
@@ -379,7 +389,7 @@ func topMemories(xs []Scored[port.Memory], n int) []port.Memory {
 		if xs[i].Cold != xs[j].Cold {
 			return !xs[i].Cold
 		}
-		return xs[i].Score > xs[j].Score
+		return xs[i].BetterThan(xs[j])
 	})
 	var out []port.Memory
 	for _, x := range xs {
@@ -399,7 +409,7 @@ func topSkills(xs []Scored[port.Skill], n int) []port.Skill {
 		if xs[i].Cold != xs[j].Cold {
 			return !xs[i].Cold
 		}
-		return xs[i].Score > xs[j].Score
+		return xs[i].BetterThan(xs[j])
 	})
 	var out []port.Skill
 	for _, x := range xs {

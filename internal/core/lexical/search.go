@@ -264,12 +264,20 @@ func Scores(query string, documents []string) []float64 {
 
 // ScoresWithParams calculates BM25 scores with custom k1 and b parameters.
 func ScoresWithParams(query string, documents []string, k1, b float64) []float64 {
-	return scoresWithGroups(query, documents, k1, b, false)
+	return scoresWithGroups(query, documents, k1, b, standardSearch)
 }
 
-func scoresWithGroups(query string, documents []string, k1, b float64, recall bool) []float64 {
+type searchMode uint8
+
+const (
+	standardSearch searchMode = iota
+	explicitRecall
+	promptRecall
+)
+
+func scoresWithGroups(query string, documents []string, k1, b float64, mode searchMode) []float64 {
 	groups := termGroups(query)
-	if recall {
+	if mode != standardSearch {
 		for i, group := range groups {
 			if len(group) < 2 {
 				continue
@@ -350,6 +358,10 @@ func scoresWithGroups(query string, documents []string, k1, b float64, recall bo
 					break
 				}
 			}
+		}
+		if mode == promptRecall && covered == 1 && len(groups) > 1 && !distinctiveMatch(groups, counts[i], df, len(documents)) {
+			scores[i] = 0
+			continue
 		}
 		if len(groups) > 0 {
 			coverage := float64(covered) / float64(len(groups))

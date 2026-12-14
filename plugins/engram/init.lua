@@ -726,7 +726,7 @@ local function enqueue_managed(key, payload, old_key)
   request.observation_id = magi.nonce()
   state.queue[#state.queue + 1] = request
   if not persist_managed(state) then return false end
-  return flush_managed()
+  return flush_managed(), id
 end
 
 local function enqueue_managed_object(id, expected_revision, payload)
@@ -1148,19 +1148,20 @@ local function truncate_observation(txt)
   return head .. "\n... [truncated] ...\n" .. tail
 end
 
-local function push_reflection_observation(sid, host_outcome, text)
+local function push_reflection_observation(sid, host_outcome, text, object_id)
   if not text or text == "" then return end
   local key = "reflection_inbox_v1:" .. magi.workdir()
   local observation = truncate_observation(text)
+  local digest = magi.sha256(text)
   for _ = 1, 6 do
     local prev = magi.store_get(key) or ""
     local items = magi.json_decode(prev == "" and "[]" or prev)
     if type(items) ~= "table" then return false end
     for _, item in ipairs(items) do
-      if item.session == sid and item.text == observation and item.outcome == host_outcome then return true end
+      if item.session == sid and item.digest == digest and item.object_id == object_id and item.outcome == host_outcome then return true end
     end
     if #items >= 64 then magi.log("engram: reflection queue full") return false end
-    items[#items+1] = {session=sid, at=magi.time(), outcome=host_outcome, text=observation}
+    items[#items+1] = {session=sid, at=magi.time(), outcome=host_outcome, text=observation, digest=digest, object_id=object_id}
     if magi.store_compare_exchange(key, prev, magi.json_encode(items)) then
       magi.store_set("dream_dirty_v1:" .. magi.workdir(), "1")
       return true
@@ -1236,9 +1237,9 @@ local function record_extracted_lesson(sid, lesson, user, host_outcome)
     magi.log("engram: 교훈 기록 — " .. tostring(lesson.task))
     note_kept(sid, "lesson: " .. tostring(lesson.task) .. " — " .. tostring(lesson.lesson))
     local payload = build_memory_payload(lesson, host_outcome, full_text)
-    local synced = enqueue_managed("lesson:" .. new_row, payload, previous_row and ("lesson:" .. previous_row) or nil)
+    local synced, object_id = enqueue_managed("lesson:" .. new_row, payload, previous_row and ("lesson:" .. previous_row) or nil)
     if not synced then magi.notify(sid, "engram: 교훈은 로컬에 기록했지만 경험 저장소 반영은 대기 중입니다.") end
-    push_reflection_observation(sid, host_outcome, full_text)
+    push_reflection_observation(sid, host_outcome, full_text, synced and not replaces and object_id or nil)
   end
 end
 
@@ -1792,7 +1793,18 @@ end
 
 local function reflection_item_sig(it)
   if type(it) ~= "table" then return "" end
-  return tostring(it.session or "") .. "|" .. tostring(it.at or "") .. "|" .. tostring(it.text or "")
+  return tostring(it.session or "") .. "|" .. tostring(it.at or "") .. "|" .. tostring(it.digest or it.text or "")
+    .. "|" .. tostring(it.outcome or "") .. "|" .. tostring(it.object_id or "")
+end
+
+-- Only the original successful write can discharge its own observation.
+-- Corrections, legacy items, summaries and competing hits still need review.
+local function already_recorded(it, hits)
+  if not it.object_id or it.outcome ~= "verified" or #hits ~= 1 then return false end
+  local h = hits[1]
+  return type(h) == "table" and h.owner == "plugin:engram" and h.object_id == it.object_id
+    and h.host_outcome == it.outcome and h.status == "observed"
+    and type(h.text) == "string" and magi.sha256(h.text) == it.digest
 end
 
 local function is_payload_error(err)
@@ -1891,6 +1903,11 @@ local function remove_dead_letters(dead_key, restored)
 end
 
 local function run_reflection(trigger_reason, explicit, compaction_summary)
+  -- Persist the summary before facts processing can time out or the
+  -- reflection circuit breaker can defer model calls.
+  if compaction_summary and compaction_summary ~= "" then
+    push_reflection_observation("", "compaction_summary", compaction_summary)
+  end
   if explicit then
     edit_facts(function(list)
       local changed = false
@@ -1954,32 +1971,30 @@ local function run_reflection(trigger_reason, explicit, compaction_summary)
     magi.log("engram: reflection 서킷 브레이커 half-open 시험 실행 중 (연속 실패 " .. fails .. "회 후 백오프 경과)")
   end
 
-  if compaction_summary and compaction_summary ~= "" then
-    push_reflection_observation("", "compaction_summary", compaction_summary)
-  end
   local rraw = magi.store_get(rkey) or ""
   local items = magi.json_decode(rraw == "" and "[]" or rraw)
   if type(items) ~= "table" or #items == 0 then
     return "engram: 성찰할 새 관찰 항목이 없습니다."
   end
 
-  local completed, applied_total = 0, 0
+  local completed, applied_total, calls = 0, 0, 0
   local deadline = now_epoch + 120
   for _, it in ipairs(items) do
-    if completed >= 4 or (completed > 0 and (epoch_of(magi.time()) or 0) >= deadline) then break end
+    if calls >= 4 or (completed > 0 and (epoch_of(magi.time()) or 0) >= deadline) then break end
     if type(it) == "table" and type(it.text) == "string" then
       local sig = reflection_item_sig(it)
       local processed_sigs = { [sig] = true }
       local obs_lines = { "[session=" .. tostring(it.session or "") .. " outcome=" .. tostring(it.outcome or "") .. "] " .. it.text }
-      local query_parts = { it.text }
       local existing_by_id = {}
+      local skip = false
       local mem_lines, remaining = {}, 4096
       if type(magi.search_experience) == "function" then
         local hits = magi.search_experience{
-          query = table.concat(query_parts, " "), kind = "memory", state = "active",
+          query = it.text, kind = "memory", state = "active",
           limit = 4, min_similarity = 0.20,
         }
         if type(hits) == "table" then
+          skip = already_recorded(it, hits)
           for _, h in ipairs(hits) do
             if type(h) == "table" and h.object_id and remaining > 256 then
               local body = tostring(h.text or "")
@@ -1999,38 +2014,42 @@ local function run_reflection(trigger_reason, explicit, compaction_summary)
         end
       end
 
-      local prompt_text = "[성찰 트리거] " .. tostring(trigger_reason or "manual")
-        .. "\n\n[최근 관찰 inbox]\n" .. table.concat(obs_lines, "\n")
-      if #mem_lines > 0 then
-        prompt_text = prompt_text .. "\n\n[관련 기존 관리 기억]\n" .. table.concat(mem_lines, "\n")
-      end
-
-      local model = magi.store_get("sidecar_model")
-      local raw, err = magi.analyze{ system = REFLECT_PROMPT, text = prompt_text, model = model, label = "reflection" }
-      if not raw then
-        fails = fails + 1
-        magi.store_set(fail_key, tostring(fails))
-        magi.store_set(fail_ts_key, tostring(epoch_of(magi.time()) or now_epoch))
-        if is_payload_error(err) then
-          isolate_poison_pills(rkey, processed_sigs)
-        else
-          magi.log("engram: 일시적 모델 통신/용량 오류 — inbox 관찰 항목을 보존하고 서킷 브레이커만 갱신합니다: " .. tostring(err))
+      local parsed = {actions={}}
+      if not skip then
+        calls = calls + 1
+        local prompt_text = "[성찰 트리거] " .. tostring(trigger_reason or "manual")
+          .. "\n\n[최근 관찰 inbox]\n" .. table.concat(obs_lines, "\n")
+        if #mem_lines > 0 then
+          prompt_text = prompt_text .. "\n\n[관련 기존 관리 기억]\n" .. table.concat(mem_lines, "\n")
         end
-        magi.log("engram: reflection 분석 실패 (" .. fails .. "/" .. REFLECT_FAILURE_LIMIT .. "): " .. tostring(err))
-        return "engram: reflection 미완료 — 관찰 " .. completed .. "건 완료, " .. applied_total .. "건 반영: " .. tostring(err)
-      end
-      local parsed = parse_cortex_json(raw)
-      if type(parsed) ~= "table" or type(parsed.actions) ~= "table" then
-        fails = fails + 1
-        magi.store_set(fail_key, tostring(fails))
-        magi.store_set(fail_ts_key, tostring(now_epoch))
-        isolate_poison_pills(rkey, processed_sigs)
-        magi.log("engram: reflection 응답 파싱 실패 (" .. fails .. "/" .. REFLECT_FAILURE_LIMIT .. ")")
-        return "engram: reflection 응답 형식 오류 — 관찰 " .. completed .. "건 완료, " .. applied_total .. "건 반영"
-      end
 
-      magi.store_set(fail_key, "0")
-      magi.store_set(fail_ts_key, "0")
+        local model = magi.store_get("sidecar_model")
+        local raw, err = magi.analyze{ system = REFLECT_PROMPT, text = prompt_text, model = model, label = "reflection" }
+        if not raw then
+          fails = fails + 1
+          magi.store_set(fail_key, tostring(fails))
+          magi.store_set(fail_ts_key, tostring(epoch_of(magi.time()) or now_epoch))
+          if is_payload_error(err) then
+            isolate_poison_pills(rkey, processed_sigs)
+          else
+            magi.log("engram: 일시적 모델 통신/용량 오류 — inbox 관찰 항목을 보존하고 서킷 브레이커만 갱신합니다: " .. tostring(err))
+          end
+          magi.log("engram: reflection 분석 실패 (" .. fails .. "/" .. REFLECT_FAILURE_LIMIT .. "): " .. tostring(err))
+          return "engram: reflection 미완료 — 관찰 " .. completed .. "건 완료, " .. applied_total .. "건 반영: " .. tostring(err)
+        end
+        parsed = parse_cortex_json(raw)
+        if type(parsed) ~= "table" or type(parsed.actions) ~= "table" then
+          fails = fails + 1
+          magi.store_set(fail_key, tostring(fails))
+          magi.store_set(fail_ts_key, tostring(now_epoch))
+          isolate_poison_pills(rkey, processed_sigs)
+          magi.log("engram: reflection 응답 파싱 실패 (" .. fails .. "/" .. REFLECT_FAILURE_LIMIT .. ")")
+          return "engram: reflection 응답 형식 오류 — 관찰 " .. completed .. "건 완료, " .. applied_total .. "건 반영"
+        end
+
+        magi.store_set(fail_key, "0")
+        magi.store_set(fail_ts_key, "0")
+      end
 
       local applied, save_failed = 0, false
       for index, act in ipairs(parsed.actions) do
@@ -2110,12 +2129,12 @@ local function run_reflection(trigger_reason, explicit, compaction_summary)
       end
       if not drained then return "engram: reflection 인박스 갱신 미완료 — 관찰을 보존합니다." end
       completed, applied_total = completed + 1, applied_total + applied
-      notify_knowledge_change()
+      if applied > 0 then notify_knowledge_change() end
     end
   end
   local applied = applied_total
   magi.log("engram: reflection 완료 (" .. applied .. "건 반영, 사유=" .. tostring(trigger_reason or "manual") .. ")")
-  return "engram: reflection 완료 — " .. applied .. "건 반영"
+  return "engram: reflection 완료 — " .. applied .. "건 반영, 모델 " .. calls .. "회, 동일 기록 " .. (completed - calls) .. "건"
 end
 
 local function reflection_backlog_count()
