@@ -22,6 +22,10 @@ import (
 func TestAnExpiredQuestionTellsTheScreensToPutItAway(t *testing.T) {
 	a, wd := newApp(t, &fakeLLM{}, Config{AnswerWait: 30 * time.Millisecond, Permission: "auto", Interactive: true})
 	sid, _ := a.CreateSession(context.Background(), command.CreateSession{Workdir: wd})
+	// Only a turn nobody started has a timer on its question (questionBound); a person's waits.
+	a.mu.Lock()
+	a.stateLocked(sid).unattended = isUnattended(cronActor("nightly"))
+	a.mu.Unlock()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	evs, stop, err := a.Subscribe(ctx, sid, 0)

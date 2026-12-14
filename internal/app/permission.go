@@ -49,8 +49,11 @@ func (a *App) askUserFn(ctx context.Context, s session.Session, depth int, tc *s
 			Report: grounds, Index: q.Index, Total: q.Total})
 		a.syncBeforeWaiting(ctx, sid)
 		a.publishTransient(sid, event.TypeQuestionRequested, event.Actor{Kind: event.ActorSystem, ID: "loop"}, qd)
+		// questionBound, not answerBound: a question waits for its person in every mode, and only a
+		// turn nobody started (a cron firing) has a timer on it at all.
 		var expired <-chan time.Time
-		if bound := a.answerBound(sid); bound > 0 {
+		bound := a.questionBound(sid)
+		if bound > 0 {
 			t := time.NewTimer(bound)
 			defer t.Stop()
 			expired = t.C
@@ -105,11 +108,9 @@ func (a *App) askUserFn(ctx context.Context, s session.Session, depth int, tc *s
 			// support turned "nobody answered in time" into "this environment has no UI", and the
 			// run acted on the second.
 			//
-			// So it says what it knows. Whether the wait should fire at all while a viewer is
-			// subscribed is a separate question — the bound is deliberately finite because a viewer
-			// closed hours ago must not stop the agent for ever — and it belongs with whoever
-			// decides that policy, not with this message.
-			return "", fmt.Errorf("nobody answered within %s — decide for yourself and say which way you went", a.answerBound(sid))
+			// So it says what it knows. Whether the wait should fire at all is questionBound's to
+			// decide, and it now fires only for a turn nobody started; this path is reached only then.
+			return "", fmt.Errorf("nobody answered within %s — decide for yourself and say which way you went", bound)
 		case <-ctx.Done():
 			if ans, answered := withdraw(); answered {
 				return ans, nil
@@ -346,7 +347,8 @@ func (a *App) requestPermission(ctx context.Context, sid session.SessionID, acto
 	}
 }
 
-// answerBound is how long THIS prompt waits, read from the mode as it stands now.
+// answerBound is how long THIS prompt waits, read from the mode as it stands now. It governs tool
+// permission prompts; an ask_user question is bounded by questionBound instead.
 //
 // Config.AnswerWait says whether an answerer is somewhere else at all — a property of the process,
 // decided when it started: a terminal has the person in front of it and waits, a daemon has whoever
@@ -389,6 +391,25 @@ func (a *App) answerBound(sid session.SessionID) time.Duration {
 	}
 	if a.cfg.AnswerWait > 0 && a.Permission() != "ask" {
 		return a.cfg.AnswerWait
+	}
+	return 0
+}
+
+// questionBound is how long an ask_user question waits for its answer.
+//
+// Not answerBound, because the two prompts fall back on different things. A tool prompt under auto
+// or allow has a policy to resolve by, and the daemon bound exists so a viewer closed hours ago
+// does not leave one standing for ever. A question has no policy: its fallback is "decide for
+// yourself", which is the agent answering its own question. Bounded by the same three minutes, that
+// fallback ran while NERV still held the question card in its inbox — a system built on work being
+// left alone for a long time — and the run went on without the person it had asked (CASE-184).
+//
+// So a question a person's turn raised waits until it is answered or the turn is cancelled, in
+// every mode. A turn nobody started keeps the bound answerBound gives it: a schedule must not be
+// held for the rest of the night by one question.
+func (a *App) questionBound(sid session.SessionID) time.Duration {
+	if a.isUnattendedSession(sid) {
+		return a.answerBound(sid)
 	}
 	return 0
 }
