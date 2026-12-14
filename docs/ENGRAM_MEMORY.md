@@ -478,7 +478,7 @@ The vector cache key is backend + model + revision. TEI's original weights and O
 
 A new request uses the latest user text. For a continuation such as `keep going`, MAGI looks back up to 512 events for the previous task and up to two file names from read tools. It skips automatic recall if no task is found. Only shared memory retrieval sees this expanded query. Shell arguments and tool results stay out (`internal/app/memory_recall.go`).
 
-For automatic recall, when only one of several query terms matches, MAGI checks how rare the clue is. Repetitions count once. A matching token must have at least three characters (two for CJK) and occur in at most 10% of visible documents, with one document allowed in small collections. Lexical scoring ignores tier labels and managed IDs. Exact ID matching and semantic search remain independent. Explicit `recall_memory` searches skip this filter.
+Automatic recall and `recall_memory` use the same ranking for a given query. A single shared term can be the only clue in a paraphrase. The prompt shows up to three memory excerpts.
 
 When lexical scores tie, MAGI prefers a skill whose current revision has a successful verification script run confirmed by the host. Opening the document or finishing a turn successfully grants no preference. A content change requires fresh verification.
 

@@ -139,16 +139,6 @@ const (
 // the injected context, and one ranking across the union is also the only place a team memory can
 // legitimately outrank a project one on merit.
 func (s *Store) Retrieve(ctx context.Context, query string, agentGroups []string) ([]port.Memory, []port.Skill, error) {
-	return s.retrieve(ctx, query, agentGroups, false)
-}
-
-// RetrieveForPrompt uses the same corpus, visibility and budgets as explicit
-// recall but requires stronger evidence for lexical suggestions.
-func (s *Store) RetrieveForPrompt(ctx context.Context, query string, agentGroups []string) ([]port.Memory, []port.Skill, error) {
-	return s.retrieve(ctx, query, agentGroups, true)
-}
-
-func (s *Store) retrieve(ctx context.Context, query string, agentGroups []string, automatic bool) ([]port.Memory, []port.Skill, error) {
 	// Every candidate every tier holds, lexical score attached. Tier order is preserved and is the
 	// tie-break: what this workspace learned beats what the team decided, which beats what the
 	// machine knows.
@@ -175,26 +165,13 @@ func (s *Store) retrieve(ctx context.Context, query string, agentGroups []string
 	add(s.project, "[project]")
 	add(s.team, "[team]")
 	add(s.global, "[global]")
-	expgit.RankRecall(query, mems, func(m port.Memory) string {
-		if automatic {
-			_, id, _ := strings.Cut(m.ID, " ")
-			_, body, _ := strings.Cut(m.Text, " ")
-			if strings.HasPrefix(id, "managed:") {
-				id = ""
-			}
-			return id + "\n" + m.Description + "\n" + body
-		}
+	expgit.RankCJK(query, mems, func(m port.Memory) string {
 		if m.Description != "" {
 			return m.ID + "\n" + m.Description + "\n" + m.Text
 		}
 		return m.ID + "\n" + m.Text
-	}, automatic)
-	expgit.RankRecall(query, skills, func(k port.Skill) string {
-		if automatic {
-			_, k.Name, _ = strings.Cut(k.Name, " ")
-		}
-		return k.Name + "\n" + k.Description + "\n" + k.Body
-	}, automatic)
+	})
+	expgit.RankCJK(query, skills, func(k port.Skill) string { return k.Name + "\n" + k.Description + "\n" + k.Body })
 
 	minSim := s.floor()
 	outMem := rankWithin(ctx, s.emb, minSim, query, mems, memCap, func(m port.Memory) string { return m.Text },

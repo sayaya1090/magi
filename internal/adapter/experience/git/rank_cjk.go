@@ -11,12 +11,6 @@ import (
 // It applies to all scripts, English, and code identifiers while preserving
 // exact-match bonuses (such as ID matches >= 1000).
 func RankCJK[T any](query string, candidates []Scored[T], textOf func(T) string) {
-	RankRecall(query, candidates, textOf, false)
-}
-
-// RankRecall gates only the lexical side. The semantic pass can still
-// recover a paraphrase when its own similarity threshold is met.
-func RankRecall[T any](query string, candidates []Scored[T], textOf func(T) string, automatic bool) {
 	if strings.TrimSpace(query) == "" || len(candidates) == 0 {
 		return
 	}
@@ -24,11 +18,7 @@ func RankRecall[T any](query string, candidates []Scored[T], textOf func(T) stri
 	for i, candidate := range candidates {
 		docs[i] = textOf(candidate.V)
 	}
-	scoreFn := lexical.RecallScores
-	if automatic {
-		scoreFn = lexical.PromptScores
-	}
-	for i, score := range scoreFn(query, docs) {
+	for i, score := range lexical.RecallScores(query, docs) {
 		bonus := 0
 		if candidates[i].Score >= 1000 {
 			bonus = candidates[i].Score
