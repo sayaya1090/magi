@@ -11,9 +11,10 @@ import (
 
 type trialMetricsKey struct{}
 type trialMetrics struct {
-	mu      sync.Mutex
-	data    port.RunMetrics
-	started time.Time
+	mu           sync.Mutex
+	data         port.RunMetrics
+	started      time.Time
+	cacheReports int
 }
 
 func (m *trialMetrics) start() {
@@ -30,13 +31,16 @@ func (m *trialMetrics) finish(u event.Usage, reported bool) {
 	m.data.Input += u.In
 	m.data.Output += u.Out
 	m.data.Cached += u.Cached
-	m.data.CacheReported = m.data.CacheReported || u.CacheReported
+	if reported && u.CacheReported {
+		m.cacheReports++
+	}
 }
 func (m *trialMetrics) snapshot() port.RunMetrics {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	r := m.data
 	r.TokensKnown = r.Calls > 0 && r.UsageReports == r.Calls
+	r.CacheReported = r.TokensKnown && m.cacheReports == r.Calls
 	r.ElapsedMS = time.Since(m.started).Milliseconds()
 	return r
 }
