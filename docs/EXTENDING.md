@@ -954,6 +954,12 @@ Run `go test ./internal/app -run '^TestReader'` for the local checks. The three-
 
 For offline replay, set `MAGI_READER_REPLAY` to a platform-separated list of project log directories and run `go test ./internal/app -run '^TestReaderReplayLocal$' -count=1 -v`. The test compares recent and keyword results using only earlier finished readers under the same parent, workspace and model. It counts duplicate tool outputs with matching arguments once per later investigation. Output bytes measure overlap. They cannot predict token savings, cache hits or which reader a model would choose.
 
+#### Reader statistics for NERV
+
+NERV sets `MAGI_READER_STATS=1` and an absolute `MAGI_DATA_DIR` for its persistent workspace sessions. Export is off by default. After the parent records a completed turn or a request for input, MAGI writes one file to `$MAGI_DATA_DIR/reader-stats-v1/<run>.json`. A retry cannot overwrite the file. If the write fails, the reader still returns its result and the report may undercount.
+
+Version 1 records UTC time, reuse (`resume` or `answer`), and 24-digit hexadecimal hashes for the run, reader, question, first successful relative file read’s directory and up to eight evidence references. A fork starts a separate reader. Hashes let the report group observations within a parent. They confer no access to the text. MAGI includes total input and output tokens when known and `estimated_usd` when both model rates are available. This estimate ignores cache discounts.
+
 #### `isolated_children` — the same bargain for children that write
 
 `readonly_children` buys concurrency by taking writing away. `isolated_children` buys it with

@@ -243,7 +243,8 @@ type Config struct {
 	// passes it so the sandbox can keep it read-only, because it sits under the user's cache
 	// directory and that whole directory is writable so build tools keep working. Without it a
 	// confined command can rewrite the record of what it just did.
-	StoreDir string
+	StoreDir          string
+	ExportReaderStats bool // enabled only by an isolated harness owner
 	// Confine wraps an argv so the OS runs it under this machine's sandbox, or reports that there
 	// is nothing to wrap with. Supplied by the binary that has the platform-specific code; nil
 	// means unconfined, which is what a test gets and what a build with no sandbox has.

@@ -31,6 +31,9 @@ type readerLocker interface {
 	LockReader(context.Context, session.SessionID) (func(), error)
 }
 type readerRecord struct {
+	Reused                         bool              `json:",omitempty"`
+	Area                           string            `json:",omitempty"`
+	EstimatedUSD                   *float64          `json:",omitempty"`
 	Environment                    string            `json:",omitempty"`
 	FileMetadata                   map[string]string `json:",omitempty"`
 	Steps                          int

@@ -17,7 +17,11 @@ func (a *App) recordReader(ctx context.Context, id session.SessionID, r readerRe
 	if err != nil {
 		return err
 	}
-	return a.appendFact(ctx, id, event.TypeReaderRun, event.Actor{Kind: event.ActorSystem, ID: "reader"}, b)
+	err = a.appendFact(ctx, id, event.TypeReaderRun, event.Actor{Kind: event.ActorSystem, ID: "reader"}, b)
+	if err == nil && string(id) == r.Owner {
+		a.publishReaderStat(r)
+	}
+	return err
 }
 func readerRecords(evs []event.Event, parent session.SessionID) []readerRecord {
 	var out []readerRecord
@@ -86,6 +90,7 @@ func planReader(ctx context.Context, s session.Session, spec port.SpawnSpec, acc
 			} else if current.State != readerCompleted {
 				return zero, false, fmt.Errorf("reader cannot resume from %s", current.State)
 			}
+			r.Reused = true
 			r.Ref, r.Child, r.Start = current.Ref, current.Child, current.Seq
 		}
 	}

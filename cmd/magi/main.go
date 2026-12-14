@@ -971,7 +971,8 @@ func runWithContext(runCtx context.Context) int {
 		Sandbox:             cfg.Sandbox,
 		// Where the transcripts are, so the sandbox can keep them out of reach of the commands it
 		// confines. Not a setting: it is this process telling the policy where its own record is.
-		StoreDir: plat.DataDir(),
+		StoreDir:          plat.DataDir(),
+		ExportReaderStats: os.Getenv("MAGI_READER_STATS") == "1" && filepath.IsAbs(os.Getenv("MAGI_DATA_DIR")),
 		// The platform's own confinement, handed to the core so the children IT starts — a hook on
 		// every tool event — go through the same wrapper the bash tool does.
 		Confine:             builtin.SandboxWrap,

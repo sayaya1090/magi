@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -89,6 +90,13 @@ func (a *App) runReader(ctx context.Context, s session.Session, actor event.Acto
 	r.Summary = readerSnippet(res.Text, 2048)
 	r.Updated = time.Now()
 	r.Metrics = res.Metrics
+	if a.cfg.ExportReaderStats && r.Metrics.TokensKnown {
+		price := a.cfg.Models.Get(res.Model)
+		if price.InputCost > 0 && price.OutputCost > 0 {
+			cost := price.Cost(r.Metrics.Input, r.Metrics.Output)
+			r.EstimatedUSD = &cost
+		}
+	}
 	if len(childLog) == 0 {
 		return zero, fmt.Errorf("reader history disappeared")
 	}
@@ -98,6 +106,9 @@ func (a *App) runReader(ctx context.Context, s session.Session, actor event.Acto
 			break
 		}
 		r.Evidence = append(r.Evidence, e.id)
+		if a.cfg.ExportReaderStats && r.Area == "" && e.call.name == "read" && !e.result.IsError && filepath.IsLocal(e.call.args) {
+			r.Area = statKey(s.Workdir, filepath.Dir(e.call.args))
+		}
 		if stamp := e.fileStamp(s.Workdir); stamp != "" {
 			if r.FileMetadata == nil {
 				r.FileMetadata = map[string]string{}
