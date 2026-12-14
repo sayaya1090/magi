@@ -56,11 +56,15 @@ func (a *App) routineSimilarity(query string, skills []port.Skill) map[string]fl
 // Match observed task vocabulary even when the generated prose is in another language.
 // Persisted terms are salted by the workspace. Raw prompts never enter the skill.
 type routineMatch struct {
-	name, hint string
-	score      int
+	name  string
+	score int
 }
 
 func (a *App) rankRoutines(sid session.SessionID, wd, query string, skills []port.Skill) []routineMatch {
+	return matchRoutines(sid, wd, query, skills, a.routineSimilarity(query, skills))
+}
+
+func matchRoutines(sid session.SessionID, wd, query string, skills []port.Skill, semantic map[string]float64) []routineMatch {
 	var hits, recent []routineMatch
 	sessionHash := fmt.Sprintf("%x", sha256.Sum256([]byte(wd+"\x00"+string(sid))))[:20]
 	tokens := skillTokens(query)
@@ -78,7 +82,6 @@ func (a *App) rankRoutines(sid session.SessionID, wd, query string, skills []por
 			break
 		}
 	}
-	semantic := a.routineSimilarity(query, skills)
 	for _, s := range skills {
 		if !routineSkillFile(s) {
 			continue
@@ -147,12 +150,12 @@ func (a *App) rankRoutines(sid session.SessionID, wd, query string, skills []por
 					if len(recent) > 0 && count > recent[0].score {
 						recent = nil
 					}
-					recent = append(recent, routineMatch{name, oneLineHint(s.Description), count})
+					recent = append(recent, routineMatch{name, count})
 				}
 			}
 			continue
 		}
-		hits = append(hits, routineMatch{name, oneLineHint(s.Description), score})
+		hits = append(hits, routineMatch{name, score})
 	}
 	if len(hits) == 0 && len(recent) == 1 {
 		hits = recent
@@ -169,26 +172,61 @@ func (a *App) rankRoutines(sid session.SessionID, wd, query string, skills []por
 	return hits
 }
 
+// Routine descriptions have a separate allowance so they never evict an
+// authored skill. Only overflow needs semantic ranking. Always render in
+// name order so a different query with the same selection costs no prefix.
 func (a *App) routineHints(sid session.SessionID, wd, query string, seq int64) string {
-	hits := a.rankRoutines(sid, wd, query, a.availableSkills(wd))
-	if len(hits) == 0 {
+	var routines []port.Skill
+	for _, s := range a.availableSkills(wd) {
+		if routineSkillFile(s) {
+			routines = append(routines, s)
+		}
+	}
+	if len(routines) == 0 {
 		return ""
 	}
+	limit := a.maxPromptSkills()
+	overflow := limit > 0 && len(routines) > limit
+	var semantic map[string]float64
+	if overflow && seq > 0 {
+		semantic = a.routineSimilarity(query, routines)
+	}
 	var eligible, shown []string
+	scores := map[string]int{}
+	for _, m := range matchRoutines(sid, wd, query, routines, semantic) {
+		eligible = append(eligible, m.name)
+		scores[m.name+".routine"] = m.score
+	}
+	omitted := 0
+	if overflow {
+		sort.SliceStable(routines, func(i, j int) bool {
+			x, y := routines[i], routines[j]
+			if scores[x.Name] != scores[y.Name] {
+				return scores[x.Name] > scores[y.Name]
+			}
+			manualX, manualY := strings.Contains(x.Body, "\nbinding: manual\n"), strings.Contains(y.Body, "\nbinding: manual\n")
+			if manualX != manualY {
+				return !manualX
+			}
+			return x.Observations > y.Observations
+		})
+		omitted = len(routines) - limit
+		routines = routines[:limit]
+		sort.Slice(routines, func(i, j int) bool { return routines[i].Name < routines[j].Name })
+	}
 	var out strings.Builder
-	out.WriteString("# Relevant skills (skill{name: \"<name>.routine\"} for details, run_routine uses the base name)")
-	for _, h := range hits {
-		eligible = append(eligible, h.name)
-		if len(shown) >= 3 {
-			continue
-		}
-		line := "\n- " + h.name + ".routine: " + h.hint
+	out.WriteString("\n\n# Available routine skills (load details with skill, use the base name with run_routine)")
+	for _, s := range routines {
+		line := "\n- " + s.Name + ": " + oneLineHint(s.Description)
 		out.WriteString(line)
-		shown = append(shown, fmt.Sprintf("%s=%d", h.name, len(line)))
+		shown = append(shown, fmt.Sprintf("%s=%d", strings.TrimSuffix(s.Name, ".routine"), len(line)))
+	}
+	if omitted > 0 {
+		fmt.Fprintf(&out, "\n- ... (+%d more, search with skill or routine_catalog)", omitted)
 	}
 	if o, ok := a.cfg.Observer.(interface {
 		RoutineImpressions(string, string, string, string)
-	}); ok {
+	}); ok && seq > 0 {
 		o.RoutineImpressions(string(sid), fmt.Sprint(seq), strings.Join(eligible, ","), strings.Join(shown, ","))
 	}
 	return out.String()

@@ -35,7 +35,7 @@ func TestRoutineGrepLoopAndRequestLocalRecall(t *testing.T) {
 	if !strings.Contains(hints, ".routine") || !strings.Contains(hints, "grep") {
 		t.Fatalf("hints: %s log: %s", hints, r.logs.text())
 	}
-	if other := r.a.routineHints(r.sid, r.s.Workdir, "다른 주제", 2); other != "" {
+	if other := r.a.routineHints(r.sid, r.s.Workdir, "다른 주제", 2); other != hints {
 		t.Fatal(other)
 	}
 	if strings.Contains(r.a.skillBlockFor(r.sid, r.s.Workdir), ".routine:") {
@@ -147,12 +147,12 @@ func TestRoutineLearnsTransitiveResultGraph(t *testing.T) {
 	}
 }
 
-func TestRoutineSkillInFirstPlanningRequestOnly(t *testing.T) {
+func TestRoutineSkillPersistsUntilNextTurn(t *testing.T) {
 	r := newRoutineRig(t, t.TempDir(), routineFile)
 	r.put(t, ".magi/routines/reconcile/routine.md", routineDoc("reconcile outstanding invoices"))
 	r.fire("user_message", "text", "reconcile outstanding invoices")
 	ctx := context.Background()
-	if err := r.a.appendPrompt(ctx, command.SubmitPrompt{SessionID: r.sid, Parts: []session.Part{{Kind: session.PartText, Text: "reconcile outstanding invoices"}}, Actor: event.Actor{Kind: event.ActorUser, ID: "cli"}}); err != nil {
+	if err := r.a.appendPrompt(ctx, command.SubmitPrompt{SessionID: r.sid, Parts: []session.Part{{Kind: session.PartText, Text: "other topic"}}, Actor: event.Actor{Kind: event.ActorUser, ID: "cli"}}); err != nil {
 		t.Fatal(err)
 	}
 	evs, err := r.a.store.Read(ctx, r.sid, 0)
@@ -163,15 +163,32 @@ func TestRoutineSkillInFirstPlanningRequestOnly(t *testing.T) {
 	check := func(step int, want bool) {
 		t.Helper()
 		req, _ := r.a.buildStepRequest(ctx, tc, evs, step, 0)
-		b, _ := json.Marshal(req)
-		if strings.Contains(string(b), "reconcile.routine") != want {
+		b, _ := json.Marshal(req.Messages)
+		if strings.Contains(string(b), "reconcile.routine") {
+			t.Fatal("routine leaked into transcript")
+		}
+		if strings.Contains(req.System, "reconcile.routine:") != want {
 			t.Fatalf("step %d trial=%t, want hint %t", step, tc.agent.Trial, want)
 		}
 	}
 	check(0, true)
-	check(1, false)
+	if err := os.Remove(filepath.Join(r.s.Workdir, ".magi/skills/reconcile.routine.md")); err != nil {
+		t.Fatal(err)
+	}
+	check(1, true)
+	r.a.resetTurnPrompt(r.sid)
+	check(0, false)
+	r.fire("user_message", "text", "other topic")
+	r.a.resetTurnPrompt(r.sid)
+	check(0, true)
+	r.a.resetTurnPrompt(r.sid)
+	tc.depth = 1
+	check(0, false)
+	tc.depth = 0
+	r.a.resetTurnPrompt(r.sid)
 	tc.agent.Trial = true
 	check(0, false)
+	r.a.resetTurnPrompt(r.sid)
 	tc.agent = AgentSpec{Name: "reader", Tools: []string{"skill", "read"}}
 	check(0, false)
 }
@@ -240,7 +257,13 @@ func TestRoutineSemanticWarmupAndShortFollowupIsolation(t *testing.T) {
 	cache := &routineVectorCache{}
 	r.a.cfg.RoutineVectors = cache
 	hints := func() string { return r.a.routineHints(r.sid, r.s.Workdir, "회계 자료", 1) }
-	if hints() != "" || !cache.warm {
+	if !strings.Contains(hints(), "books.routine") || cache.warm {
+		t.Fatal("uncapped list must skip embedding")
+	}
+	r.put(t, ".magi/routines/aaa/routine.md", routineDoc("other purpose"))
+	r.fire("user_message", "text", "회계 자료")
+	r.a.cfg.MaxPromptSkills = 1
+	if strings.Contains(hints(), "books.routine") || !cache.warm {
 		t.Fatal("cold lookup")
 	}
 	if !strings.Contains(hints(), "books.routine") {
@@ -257,12 +280,12 @@ func TestRoutineSemanticWarmupAndShortFollowupIsolation(t *testing.T) {
 	if got := r.a.routineHints(r.sid, r.s.Workdir, "계속", 2); !strings.Contains(got, "write-") {
 		t.Fatalf("no repeat: %s %s", got, r.logs.text())
 	}
-	if got := r.a.routineHints("other", r.s.Workdir, "계속", 2); got != "" {
+	if got := r.a.routineHints("other", r.s.Workdir, "계속", 2); strings.Contains(got, "write-") {
 		t.Fatal(got)
 	}
 	r.fire("user_message", "text", "다른 작업")
 	r.fire("turn_finished")
-	if got := r.a.routineHints(r.sid, r.s.Workdir, "계속", 3); got != "" {
+	if got := r.a.routineHints(r.sid, r.s.Workdir, "계속", 3); strings.Contains(got, "write-") {
 		t.Fatal(got)
 	}
 }
@@ -308,5 +331,32 @@ func TestRoutineLearnedProcedureApprovalStaysInWorkspace(t *testing.T) {
 	}
 	if out, asks, bad := a.call(t, "again", "run_routine", args, "deny"); bad || len(asks) != 0 {
 		t.Fatal(out, asks)
+	}
+}
+
+func TestRoutinePassiveVisibilityDoesNotRetireSkills(t *testing.T) {
+	r := newRoutineRig(t, t.TempDir(), routineFile)
+	for _, name := range []string{"aaa", "bbb", "ccc", "ddd", "zzz"} {
+		r.put(t, ".magi/routines/"+name+"/routine.md", routineDoc("check "+name+" entries"))
+	}
+	r.fire("user_message", "text", "unrelated")
+	for i := range 21 {
+		r.fire("routine_impressions", "request", fmt.Sprint(i), "eligible", "", "shown", "zzz=45")
+	}
+	r.fire("idle")
+	all := r.a.routineHints(r.sid, r.s.Workdir, "unrelated", 1)
+	if strings.Count(all, ".routine:") != 5 || strings.Contains(all, "source:") {
+		t.Fatal(all)
+	}
+	if out, _, failed := r.call(t, "use", "run_routine", map[string]any{"name": "zzz"}, "allow"); failed {
+		t.Fatal(out)
+	}
+	r.fire("turn_finished")
+	r.a.cfg.MaxPromptSkills = 1
+	if h := r.a.routineHints(r.sid, r.s.Workdir, "unrelated", 2); !strings.Contains(h, "zzz.routine:") || strings.Contains(h, "aaa.routine:") {
+		t.Fatal(h)
+	}
+	if h := r.a.routineHints(r.sid, r.s.Workdir, "bbb.routine", 3); !strings.Contains(h, "bbb.routine:") {
+		t.Fatal(h)
 	}
 }

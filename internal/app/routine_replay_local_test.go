@@ -13,6 +13,11 @@ import (
 	"github.com/sayaya1090/magi/internal/core/session"
 )
 
+func eventsForReplay(q string, turn int) []event.Event {
+	data, _ := json.Marshal(event.PromptSubmittedData{Parts: []session.Part{{Kind: session.PartText, Text: q}}})
+	return []event.Event{{Type: event.TypePromptSubmitted, Actor: event.Actor{Kind: event.ActorUser}, Seq: int64(turn), Data: data}}
+}
+
 // TestRoutineReplayLocal is an opt-in, forward-only diagnostic. The rig only
 // receives observations. Never execute recorded scripts or print prompt text.
 // Probe the originating request separately after measuring natural retrieval.
@@ -60,12 +65,16 @@ func TestRoutineReplayLocal(t *testing.T) {
 				shown, repeated, matched int
 			}
 			observed := map[string]*stats{}
-			count := 0
+			count, peakBytes := 0, 0
 			for turn := steps[0].Turn; turn <= len(prompts); turn++ {
 				count++
 				q := prompts[turn]
 				r.fire("user_message", "text", q)
-				hints := r.a.routineHints(r.sid, r.s.Workdir, q, int64(turn))
+				r.a.resetTurnPrompt(r.sid)
+				hints := r.a.stepSystemFor(r.sid, AgentSpec{Name: "main"}, r.s.Workdir, eventsForReplay(q, turn), map[string]bool{"skill": true, "run_routine": true}, 0)
+				if start := strings.LastIndex(hints, "\n\n# Available routine skills"); start >= 0 {
+					peakBytes = max(peakBytes, len(hints)-start)
+				}
 				for _, s := range steps {
 					if s.Turn != turn || s.Pending || s.ResponseID == "" {
 						continue
@@ -117,10 +126,15 @@ func TestRoutineReplayLocal(t *testing.T) {
 				t.Fatal("tool observer error")
 			}
 			routines, _ := filepath.Glob(filepath.Join(r.s.Workdir, ".magi/routines/*/routine.md"))
-			t.Logf("turns=%d steps=%d saved=%d skills=%d", count, len(steps), len(routines), len(observed))
+			t.Logf("turns=%d steps=%d saved=%d skills=%d peak_bytes=%d", count, len(steps), len(routines), len(observed), peakBytes)
 			for name, item := range observed {
-				probe := r.a.routineHints(r.sid, r.s.Workdir, prompts[item.first], int64(item.first))
-				t.Logf("%s first=%d shown=%d repeated=%d matched=%d origin_query=%t", name, item.first, item.shown, item.repeated, item.matched, strings.Contains(probe, name+".routine:"))
+				probe := false
+				for _, h := range r.a.rankRoutines(r.sid, r.s.Workdir, prompts[item.first], r.a.availableSkills(r.s.Workdir)) {
+					if h.name == name {
+						probe = true
+					}
+				}
+				t.Logf("%s first=%d shown=%d repeated=%d matched=%d origin_query=%t", name, item.first, item.shown, item.repeated, item.matched, probe)
 			}
 		})
 	}

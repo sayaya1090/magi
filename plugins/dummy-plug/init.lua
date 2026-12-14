@@ -2670,6 +2670,11 @@ magi.on("routine_impressions", function(ev)
       t.offered[name] = true
       if e.last_impression ~= request then
         e.last_impression, e.exposed = request, (e.exposed or 0)+1
+        -- An unrelated turn can show the persistent skill without giving
+        -- the model a reason to use it. Only relevant misses age it out.
+        if e.last_opportunity==request then
+          e.relevant_shown=(e.relevant_shown or 0)+1
+        end
         e.xscore, e.xat = RV.decay(e.xscore,e.xat,now)+1, now
         e.line_tokens = math.ceil(tonumber(bytes)/4)
       end
@@ -3217,7 +3222,7 @@ local function routine_skill_text(row)
   local case = stored(context_key(row.name))
   local activity = case.digest == r.file_sha256 and case.context
   local cue = activity and ("Observed during " .. activity .. ". ") or ""
-  local mark = SKILL_MARK
+  local mark = SKILL_MARK.."\nobserved: "..(row.e.runs or 0)
   if row.e.recent then mark=mark.."\nrecent: "..row.e.recent.." "..row.e.batches end
   if case.digest == r.file_sha256 then
     local terms = {}
@@ -3276,13 +3281,13 @@ local function routine_skill_text(row)
   end
   local summary = cue .. usage.when:gsub("%s+", " ")
   -- Keep the task visible even for long generated command descriptions.
-  local detail = table.concat({structure or "", benefit}, " "):match("^%s*(.-)%s*$")
+  local detail = structure or benefit
   local limit = 240 - #detail - 1
   if #summary > limit then summary = summary:sub(1, limit - 3):gsub("[\192-\255][\128-\191]*$", "") .. "..." end
   if detail ~= "" then summary = summary .. " " .. detail end
   local headline = guide and summary or (summary .. " " .. call)
   return "---\ndescription: " .. headline .. "\n" .. mark .. "\n---\n\n" ..
-    evidence .. usage_markdown(usage) .. (structure and ("\n**Why use this routine?** " .. structure .. "\n") or "") .. "\n" .. call .. "\n" .. (guide or "")
+    evidence .. usage_markdown(usage) .. (structure and ("\n**Why use this routine?** " .. structure .. " " .. benefit .. "\n") or "") .. "\n" .. call .. "\n" .. (guide or "")
 end
 local function is_routine_skill(text)
   local fm = type(text) == "string" and frontmatter(text)
@@ -3899,7 +3904,7 @@ do
       local idx, dropped = stored(ikey), false
       local prior = RV.prior(idx, now)
       for name, e in pairs(idx) do
-        if type(e) == "table" and not e.dropped and (e.exposed or 0) >= 20 then
+        if type(e) == "table" and not e.dropped and (e.relevant_shown or 0) >= 20 then
           local ok, r = pcall(load_routine, name)
           local sv = ok and r and RV.of(r) or nil
           if RV.value(e, sv, now, prior) <= 0 then e.dropped, dropped = true, true end

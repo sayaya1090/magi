@@ -1088,7 +1088,7 @@ func (a *App) buildStepRequest(ctx context.Context, tc turnCtx, evs []event.Even
 			evs = a.rereadWithoutUnscannedSteers(ctx, sid, scanned)
 		}
 	}
-	sys := a.stepSystemFor(sid, agent, s.Workdir, a.liveEvents(sid, evs), available)
+	sys := a.stepSystemFor(sid, agent, s.Workdir, a.liveEvents(sid, evs), available, tc.depth)
 
 	// Unfiltered reconstruction of the whole log, built ONCE per step and shared by the
 	// volatile-context retrieval query and the compaction sizing check below — reconstruct
@@ -1135,20 +1135,6 @@ func (a *App) buildStepRequest(ctx context.Context, tc turnCtx, evs []event.Even
 			vol += "\nCouncil is enabled for work performed in this turn. Declare completed tool work with the council tool. For an ordinary conversational answer with no tool work, answer directly and end without council. Prior turns do not make this turn a work task."
 		} else {
 			vol += "\nCouncil is disabled for this turn. Do not call the council tool; report the result directly when finished. This overrides any older council completion guidance."
-		}
-	}
-	// Generated skills have their own request-local ranking. They are
-	// discoverable at planning time without a permanent mid-turn arrival.
-	if step == 0 && tc.depth == 0 && !agent.Trial && available["skill"] && available["run_routine"] {
-		live := a.liveEvents(sid, evs)
-		for i := len(live) - 1; i >= 0; i-- {
-			if live[i].Type != event.TypePromptSubmitted || live[i].Actor.Kind != event.ActorUser {
-				continue
-			}
-			if hints := a.routineHints(sid, s.Workdir, lastUserPromptText(live[i:]), live[i].Seq); hints != "" {
-				vol += "\n\n" + hints
-			}
-			break
 		}
 	}
 	// Append the volatile context as an ephemeral trailing user message (not persisted, so

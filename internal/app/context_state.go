@@ -330,7 +330,12 @@ func (a *App) assembledParts(sid session.SessionID, s session.Session, evs []eve
 	}
 	shownSk, omittedSk := selectPromptSkills(a.availableSkills(s.Workdir), taskSeedText(evs), a.maxPromptSkills())
 	sys += renderSkillBlockSelected(shownSk, omittedSk)
-	sh := event.PromptShape{System: len(sys) / 4, Tools: toolSpecTokens(a.toolSpecs(sid, agent))}
+	specs := a.toolSpecs(sid, agent)
+	available := contextToolNames(specs)
+	if available["skill"] && available["run_routine"] && !agent.Trial {
+		sys += a.routineHints(sid, s.Workdir, lastUserPromptText(evs), 0)
+	}
+	sh := event.PromptShape{System: len(sys) / 4, Tools: toolSpecTokens(specs)}
 	measureMessages(&sh, msgs)
 	return partsOf(sh), true
 }
