@@ -160,6 +160,9 @@ func since(sec int) string {
 // Long enough to walk back to the desk or pick up a phone; short enough that a viewer closed hours
 // ago does not leave the agent stopped in front of one question. On expiry the prompt resolves by
 // policy and says so in the transcript, so the record shows a default rather than a decision.
+//
+// It bounds tool permission prompts only. An ask_user question has no policy to fall back on, so in
+// a turn a person started it waits for its answer in every mode (internal/app: questionBound).
 const daemonAnswerWait = 3 * time.Minute
 
 // answerableRun reports whether a question raised by this run can reach a person.
