@@ -140,6 +140,9 @@ func (x *turnExperience) load(ctx context.Context, name, body string) string {
 	var commands []string
 	for _, ref := range refs {
 		dir := filepath.Join(x.workdir, ".claude", "skills", name)
+		if _, err := os.Stat(filepath.Join(dir, "SKILL.md")); os.IsNotExist(err) {
+			dir = filepath.Join(x.workdir, ".magi", "skills", "learned", name)
+		}
 		r := loadedExperience{ref: ref, document: filepath.Join(dir, "SKILL.md"), script: filepath.Join(dir, "scripts", "verify.sh")}
 		// Never offer a command from a stale/mismatched publication snapshot.
 		if ref.DocumentDigest != "" && ref.VerificationDigest != "" && fileDigest(r.document) == ref.DocumentDigest && fileDigest(r.script) == ref.VerificationDigest {

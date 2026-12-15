@@ -71,11 +71,17 @@ func TestEngramFactsRetryAndIsolateBatches(t *testing.T) {
 func TestEngramFactsCheckpointSurvivesWriteFailure(t *testing.T) {
 	wd, data := t.TempDir(), t.TempDir()
 	k := "engram_inbox_v1:" + wd
-	path := filepath.Join(wd, "SESSION_SUMMARY.md")
-	if err := os.Mkdir(path, 0700); err != nil {
+	path := filepath.Join(wd, "experience", "managed")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		t.Fatal(err)
 	}
+
 	a := &journalAnalyzer{reply: `{"lesson":{"task":"disk retry","approach":"recover","outcome":"success","lesson":"preserve the initial extraction"}}`}
+	a.during = func() {
+		if err := os.WriteFile(path, []byte("blocked"), 0600); err != nil {
+			t.Error(err)
+		}
+	}
 	h := journalHost(t, wd, data, a)
 	h.FireEventWith("user_message", map[string]string{"session": "a", "text": "check the repository journal"})
 	h.FireEventWith("turn_finished", map[string]string{"session": "a", "text": "verified the journal state", "outcome": "verified"})
@@ -91,9 +97,12 @@ func TestEngramFactsCheckpointSurvivesWriteFailure(t *testing.T) {
 	state[k] = strings.ReplaceAll(state[k].(string), `"until_epoch":`, `"expired":`)
 	writeEngramStore(t, data, state)
 	h.DispatchCommand("/engram-flush-facts", nil)
-	b, err := os.ReadFile(path)
-	if err != nil || !strings.Contains(string(b), "initial extraction") || len(a.inputs) != 1 {
-		t.Fatalf("calls %d err %v: %s", len(a.inputs), err, b)
+	rows, err := expgit.New(filepath.Join(wd, "experience")).SearchManagedExperience(context.Background(), "", "memory", 0, 0)
+	if err != nil || len(rows) != 1 || !strings.Contains(rows[0].Memory.Text, "initial extraction") || len(a.inputs) != 1 {
+		t.Fatalf("calls %d err %v: %v", len(a.inputs), err, rows)
+	}
+	if _, err := os.Stat(filepath.Join(wd, "SESSION_SUMMARY.md")); !os.IsNotExist(err) {
+		t.Fatal("managed learning created a root ledger")
 	}
 }
 
@@ -274,5 +283,207 @@ func TestEngramCompactionSurvivesReflectionBackoff(t *testing.T) {
 	h.DispatchCommand("/engram-reflect", nil)
 	if len(a.inputs) != 1 || !strings.Contains(a.inputs[0], "deferred summary") || strings.Contains(fmt.Sprint(readEngramStore(t, data)[k]), "deferred summary") {
 		t.Fatal("summary was not replayed once after reload")
+	}
+}
+
+type testDreamStore interface {
+	port.ExperienceStore
+	port.ManagedExperienceInspector
+}
+
+type dreamInventory struct {
+	testDreamStore
+	fail bool
+}
+
+func (s dreamInventory) SearchManagedExperience(_ context.Context, q, kind string, _ float64, limit int) ([]port.ManagedRecordSummary, error) {
+	if s.fail {
+		return nil, fmt.Errorf("inventory unavailable")
+	}
+	if q != "" {
+		return nil, nil
+	}
+	var rows []port.ManagedRecordSummary
+	for i := 0; i < 201 && (limit == 0 || i < limit); i++ {
+		m := &port.Memory{Text: fmt.Sprintf("record %d", i)}
+		if i == 200 {
+			m.Status = "conflicted"
+		}
+		rows = append(rows, port.ManagedRecordSummary{Memory: m, ObjectID: fmt.Sprintf("id%d", i), Kind: kind, State: "active", Revision: "current"})
+	}
+	return rows, nil
+}
+func TestEngramDreamInventoryCompleteness(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		wd, data := t.TempDir(), t.TempDir()
+		a := &journalAnalyzer{reply: `{"merges":[]}`}
+		h := NewHostWithConfig(HostConfig{ToolSink: builtin.NewRegistry(), ContextReg: &fakeContextReg{}, Analyzer: a, Experience: dreamInventory{expgit.New(t.TempDir()), fail}, DataDir: data, Runtime: RuntimeInfo{Workdir: wd}})
+		if _, err := h.Load(context.Background(), filepath.Join("..", "..", "..", "..", "plugins", "engram")); err != nil {
+			t.Fatal(err)
+		}
+		_, out := h.DispatchCommand("/engram-dream", nil)
+		if fail {
+			if !strings.Contains(fmt.Sprint(out), "미완료") || readEngramStore(t, data)["dream_dirty_v1:"+wd] != "1" {
+				t.Fatal(out)
+			}
+		} else if len(a.inputs) != 1 || !strings.Contains(a.inputs[0], "id200") {
+			t.Fatal(out, len(a.inputs))
+		}
+	}
+}
+
+func TestEngramMigrationAndExportKeepOriginals(t *testing.T) {
+	wd, data := t.TempDir(), t.TempDir()
+	dir := filepath.Join(wd, ".magi", "experience")
+	if err := os.MkdirAll(filepath.Join(dir, "memories"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	seed := "human paragraph\n| 2026-01-01 | me | build | cache | use | ✅ 성공 | cache hit |\n## 이전 기록 (정정·아카이브 — 회상에 주입되지 않음)\n| 2026-01-01 | me | build | obsolete | use | ✅ 성공 | obsolete |\n"
+	originals := map[string]string{filepath.Join(wd, "SESSION_SUMMARY.md"): seed, filepath.Join(dir, "memories", "old.md"): "legacy pineapple\n"}
+	for path, body := range originals {
+		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store := expgit.New(dir)
+	h := NewHostWithConfig(HostConfig{ToolSink: builtin.NewRegistry(), ContextReg: &fakeContextReg{}, Experience: store, DataDir: data, Runtime: RuntimeInfo{Workdir: wd}})
+	ctx := context.Background()
+	if _, err := h.Load(ctx, filepath.Join("..", "..", "..", "..", "plugins", "engram")); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		_, msg := h.DispatchCommand("/engram-migrate", nil)
+		rows, err := store.SearchManagedExperience(ctx, "", "memory", 0, 0)
+		if err != nil || len(rows) != 2 {
+			t.Fatalf("%v %v %v", msg, rows, err)
+		}
+	}
+	if ms, _, err := store.Retrieve(ctx, "pineapple", nil); err != nil || len(ms) != 1 {
+		t.Fatal(ms, err)
+	}
+	_, out := h.DispatchCommand("/engram-summary", nil)
+	files, _ := filepath.Glob(filepath.Join(wd, ".magi", "exports", "*.md"))
+	if len(files) != 1 {
+		t.Fatal(out)
+	}
+	b, err := os.ReadFile(files[0])
+	if err != nil || strings.Contains(string(b), "obsolete") || !strings.Contains(string(b), "cache hit") {
+		t.Fatal(err, string(b))
+	}
+	rows, _ := store.SearchManagedExperience(ctx, "pineapple", "memory", 0, 1)
+	if len(rows) != 1 {
+		t.Fatal(rows)
+	}
+	if err := store.Forget(ctx, "managed:"+rows[0].ObjectID); err != nil {
+		t.Fatal(err)
+	}
+	h.DispatchCommand("/engram-migrate", nil)
+	if ms, _, err := store.Retrieve(ctx, "pineapple", nil); err != nil || len(ms) != 0 {
+		t.Fatal(ms, err)
+	}
+	for path, body := range originals {
+		if b, err := os.ReadFile(path); err != nil || string(b) != body {
+			t.Fatal(path, err)
+		}
+	}
+}
+
+type longDreamRecords struct{ testDreamStore }
+
+func (s longDreamRecords) SearchManagedExperience(_ context.Context, q, kind string, _ float64, limit int) ([]port.ManagedRecordSummary, error) {
+	var rows []port.ManagedRecordSummary
+	for i := 0; i < 13; i++ {
+		id := fmt.Sprintf("item%02d", i)
+		if q != "" && id < strings.TrimSpace(q)[:6] {
+			continue
+		}
+		m := &port.Memory{Text: id + strings.Repeat("한", 1500), Status: "conflicted"}
+		if i == 12 {
+			m.Text = strings.Repeat("x", 13000)
+		}
+		rows = append(rows, port.ManagedRecordSummary{ObjectID: id, Revision: "first", Memory: m, Kind: "memory", State: "active"})
+		if limit > 0 && len(rows) >= limit {
+			break
+		}
+	}
+	return rows, nil
+}
+
+func TestEngramDreamSplitsLongGroupsAndResumes(t *testing.T) {
+	wd, data := t.TempDir(), t.TempDir()
+	a := &journalAnalyzer{reply: `{"merges":[]}`}
+	for pass := 0; pass < 2; pass++ {
+		h := NewHostWithConfig(HostConfig{ToolSink: builtin.NewRegistry(), ContextReg: &fakeContextReg{}, Experience: longDreamRecords{expgit.New(t.TempDir())}, Analyzer: a, DataDir: data, Runtime: RuntimeInfo{Workdir: wd}})
+		if _, err := h.Load(context.Background(), filepath.Join("..", "..", "..", "..", "plugins", "engram")); err != nil {
+			t.Fatal(err)
+		}
+		_, out := h.DispatchCommand("/engram-dream", nil)
+		if strings.Contains(fmt.Sprint(out), "미완료") != (pass == 0) || !strings.Contains(fmt.Sprint(out), "병합 제외=1") {
+			t.Fatal(out)
+		}
+	}
+	if len(a.inputs) != 6 {
+		t.Fatal(len(a.inputs))
+	}
+	for _, input := range a.inputs {
+		if len(input) > 12000 {
+			t.Fatal(len(input))
+		}
+	}
+	for i := 0; i < 12; i++ {
+		if strings.Count(strings.Join(a.inputs, "\n"), fmt.Sprintf("id=item%02d ", i)) != 1 {
+			t.Fatalf("missing or repeated record %d", i)
+		}
+	}
+}
+
+func TestEngramCorrectionKeepsConcurrentRevision(t *testing.T) {
+	wd, data := t.TempDir(), t.TempDir()
+	s := expgit.New(filepath.Join(wd, "experience"))
+	c := port.ExperienceChange{ObjectID: "correction", OperationID: "initial", ObservationID: "obs", Owner: "plugin:engram", Source: "plugin:engram", Kind: "memory", State: "active", Memory: &port.Memory{Text: "compiler port original"}}
+	ctx := context.Background()
+	r, err := s.ApplyExperience(ctx, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := &journalAnalyzer{reply: `{"lesson":{"task":"compiler port","approach":"retry","outcome":"success","lesson":"compiler port update","replaces":1}}`}
+	a.during = func() {
+		c.OperationID, c.ObservationID, c.ExpectedRevision = "concurrent", "next", r.Revision
+		c.Memory.Text = "compiler port concurrent change"
+		if _, err := s.ApplyExperience(ctx, c); err != nil {
+			t.Error(err)
+		}
+	}
+	h := journalHost(t, wd, data, a)
+	h.FireEventWith("user_message", map[string]string{"session": "s", "text": "compiler port"})
+	h.FireEventWith("turn_finished", map[string]string{"session": "s", "text": "changed port", "outcome": "verified"})
+	h.DrainEvents(5 * time.Second)
+	rows, err := s.SearchManagedExperience(ctx, "", "memory", 0, 0)
+	if err != nil || len(rows) != 1 || rows[0].Memory.Text != "compiler port concurrent change" {
+		t.Fatal(rows, err)
+	}
+	if !strings.Contains(fmt.Sprint(readEngramStore(t, data)["engram_inbox_v1:"+wd]), "extracted") {
+		t.Fatal("conflict lost checkpoint")
+	}
+}
+
+func TestEngramUndoPreservesNewPackageResources(t *testing.T) {
+	wd := t.TempDir()
+	h := journalHost(t, wd, t.TempDir(), &journalAnalyzer{reply: `{"skill":{"name":"sample","description":"sample procedure","technique":"check workspace"}}`})
+	h.FireEventWith("user_message", map[string]string{"session": "s", "text": "check workspace"})
+	h.FireEventWith("turn_finished", map[string]string{"session": "s", "text": "workspace checked", "outcome": "verified"})
+	h.DrainEvents(5 * time.Second)
+	dir := filepath.Join(wd, ".magi", "skills", "learned", "sample")
+	resource := filepath.Join(dir, "notes.md")
+	if err := os.WriteFile(resource, []byte("independent"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	h.FireEventWith("user_message", map[string]string{"session": "s", "text": "N"})
+	h.DrainEvents(5 * time.Second)
+	if b, err := os.ReadFile(resource); err != nil || string(b) != "independent" {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "SKILL.md")); !os.IsNotExist(err) {
+		t.Fatal("generated skill still present")
 	}
 }

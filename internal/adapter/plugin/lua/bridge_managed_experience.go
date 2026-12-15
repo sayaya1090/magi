@@ -117,11 +117,13 @@ func (p *plugin) bridgeSearchExperience(L *lua.LState) int {
 	if !ok {
 		return fail(L, "managed experience search is unavailable")
 	}
+	snapshot := false
 	query, kind := "", ""
 	minSim := 0.0
 	limit := 0
 	if L.GetTop() >= 1 && L.Get(1) != lua.LNil {
 		t := L.CheckTable(1)
+		snapshot = t.RawGetString("snapshot") == lua.LTrue
 		if v := t.RawGetString("query"); v != lua.LNil {
 			query = v.String()
 		}
@@ -206,5 +208,33 @@ func (p *plugin) bridgeSearchExperience(L *lua.LState) int {
 		out.Append(row)
 	}
 	L.Push(out)
-	return 1
+	// Only return IDs already visible to this inventory, never Lua-supplied
+	// documents. The closure and its snapshot live for the caller's pass.
+	ranker, ok := insp.(interface {
+		RankManagedSnapshot(context.Context, []port.ManagedRecordSummary, string, float64, int) ([]port.ManagedRecordSummary, error)
+	})
+	if !snapshot || !ok || kind != "memory" || query != "" || limit != 0 {
+		return 1
+	}
+	L.Push(L.NewFunction(func(L *lua.LState) int {
+		t := L.CheckTable(1)
+		q := t.RawGetString("query").String()
+		floor := float64(lua.LVAsNumber(t.RawGetString("min_similarity")))
+		n := int(lua.LVAsNumber(t.RawGetString("limit")))
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		hits, err := ranker.RankManagedSnapshot(ctx, items, q, floor, n)
+		if err != nil {
+			return fail(L, err.Error())
+		}
+		result := L.NewTable()
+		for _, hit := range hits {
+			row := L.NewTable()
+			row.RawSetString("object_id", lua.LString(hit.ObjectID))
+			result.Append(row)
+		}
+		L.Push(result)
+		return 1
+	}))
+	return 2
 }

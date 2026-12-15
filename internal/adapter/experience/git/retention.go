@@ -170,7 +170,7 @@ func (s *Store) LocalExperienceRetention(ctx context.Context, id, revision, acti
 		return state, err
 	}
 	var r managedRecord
-	if json.Unmarshal(b, &r) != nil || r.Version != 1 || r.Change.ObjectID != id {
+	if json.Unmarshal(b, &r) != nil || !r.supported() || r.Change.ObjectID != id {
 		return state, fmt.Errorf("invalid managed record")
 	}
 	if r.Change.State != "active" || !retentionOwner(r.Change.Owner) {

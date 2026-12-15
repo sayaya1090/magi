@@ -51,7 +51,7 @@ func TestEngramManagedSkillUndoReachesExperienceStore(t *testing.T) {
 	if err != nil || len(skills) != 1 || !strings.Contains(skills[0].Body, "original") {
 		t.Fatalf("undo must restore shared projection too: %+v %v; %s", skills, err, log.String())
 	}
-	b, err := os.ReadFile(filepath.Join(wd, ".claude", "skills", "compiler_port", "SKILL.md"))
+	b, err := os.ReadFile(filepath.Join(wd, ".magi", "skills", "learned", "compiler_port", "SKILL.md"))
 	if err != nil || !strings.Contains(string(b), "original") {
 		t.Fatalf("local undo: %s %v", b, err)
 	}
@@ -69,7 +69,7 @@ func TestEngramManagedSkillUndoReachesExperienceStore(t *testing.T) {
 	if err != nil || len(skills) != 0 {
 		t.Fatalf("archived skill remains retrievable: %+v %v; %s", skills, err, log.String())
 	}
-	if _, err := os.Stat(filepath.Join(wd, ".claude", "skills", ".archive", "compiler_port", "SKILL.md")); err != nil {
+	if _, err := os.Stat(filepath.Join(wd, ".magi", "skills", "learned", ".archive", "compiler_port", "SKILL.md")); err != nil {
 		t.Fatalf("local archived skill missing: %v", err)
 	}
 }
@@ -187,7 +187,7 @@ func TestEngramUndoPreservesHumanEditsAndWithdrawsManagedProjection(t *testing.T
 	h.FireEventWith("user_message", map[string]string{"session": "s", "text": "compiler"})
 	h.FireEventWith("turn_finished", map[string]string{"session": "s", "text": "compiler", "outcome": "verified"})
 	h.DrainEvents(5 * time.Second)
-	path := filepath.Join(wd, ".claude", "skills", "compiler_human", "SKILL.md")
+	path := filepath.Join(wd, ".magi", "skills", "learned", "compiler_human", "SKILL.md")
 	if err := os.WriteFile(path, []byte("human-authored replacement"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -366,7 +366,7 @@ func TestEngramPublicationSnapshotsMatchSavedArtifacts(t *testing.T) {
 		t.Fatalf("published references: %+v %v", refs, err)
 	}
 	for rel, want := range map[string]string{"SKILL.md": refs[0].DocumentDigest, "scripts/verify.sh": refs[0].VerificationDigest} {
-		b, err := os.ReadFile(filepath.Join(wd, ".claude", "skills", "snapshot_contract", rel))
+		b, err := os.ReadFile(filepath.Join(wd, ".magi", "skills", "learned", "snapshot_contract", rel))
 		if err != nil {
 			t.Fatal(err)
 		}

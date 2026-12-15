@@ -30,6 +30,7 @@ import (
 // One atomic JSON file contains both current state and idempotency receipts, so
 // a crash cannot publish content without its operation marker.
 type managedRecord struct {
+	History         [][]byte                    `json:"history_gzip,omitempty"`
 	Version         int                         `json:"version"`
 	Change          port.ExperienceChange       `json:"change"`
 	Revision        string                      `json:"revision"`
@@ -85,7 +86,7 @@ func (s *Store) ApplyExperience(ctx context.Context, c port.ExperienceChange) (p
 	var old managedRecord
 	b, err := atomicfile.ReadFile(path)
 	if err == nil {
-		if err := json.Unmarshal(b, &old); err != nil || old.Version != 1 || old.Change.ObjectID != c.ObjectID {
+		if err := json.Unmarshal(b, &old); err != nil || !old.supported() || old.Change.ObjectID != c.ObjectID {
 			return empty, fmt.Errorf("invalid managed record; refusing overwrite")
 		}
 		// Owner comes from the host bridge, never a model-authored owner claim.
@@ -96,7 +97,11 @@ func (s *Store) ApplyExperience(ctx context.Context, c port.ExperienceChange) (p
 		return empty, err
 	}
 	opDigest := digestJSON(c)
-	if op, ok := old.Operations[c.OperationID]; ok {
+	op, ok, err := old.operation(c.OperationID)
+	if err != nil {
+		return empty, err
+	}
+	if ok {
 		if op.Digest != opDigest {
 			return empty, fmt.Errorf("operation ID reused with different content")
 		}
@@ -127,7 +132,13 @@ func (s *Store) ApplyExperience(ctx context.Context, c port.ExperienceChange) (p
 		old.Operations = map[string]managedOperation{}
 	}
 	old.Operations[c.OperationID] = managedOperation{Digest: opDigest, Receipt: receipt}
-	record := managedRecord{Version: 1, Change: c, Revision: revision, ContentRevision: contentRevision, Operations: old.Operations}
+	record := managedRecord{Version: 1, Change: c, Revision: revision, ContentRevision: contentRevision, Operations: old.Operations, History: old.History}
+	if old.Version == 2 {
+		record.Version = 2
+	}
+	if err := record.compactOperations(); err != nil {
+		return empty, err
+	}
 	b, err = json.MarshalIndent(record, "", "  ")
 	if err != nil {
 		return empty, err
@@ -160,7 +171,7 @@ func (s *Store) managedPool(ctx context.Context, query string) ([]Scored[port.Me
 			return nil, nil, err
 		}
 		var r managedRecord
-		if err := json.Unmarshal(b, &r); err != nil || r.Version != 1 || filepath.Base(path) != r.Change.ObjectID+".json" {
+		if err := json.Unmarshal(b, &r); err != nil || !r.supported() || filepath.Base(path) != r.Change.ObjectID+".json" {
 			return nil, nil, fmt.Errorf("invalid managed record: %s", filepath.Base(path))
 		}
 		if r.Change.State != "active" {
@@ -325,14 +336,23 @@ func embedForRank(ctx context.Context, emb Same, chunks []string, query string) 
 // SearchManagedExperience lists or searches active managed records, scoring by
 // both lexical overlap and best-chunk cosine similarity when an embedder is attached.
 func (s *Store) SearchManagedExperience(ctx context.Context, query, kind string, minSim float64, limit int) ([]port.ManagedRecordSummary, error) {
-	paths, err := filepath.Glob(filepath.Join(s.dir, "managed", "*.json"))
+	dir := filepath.Join(s.dir, "managed")
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
+	}
+	var paths []string
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".json") {
+			paths = append(paths, filepath.Join(dir, entry.Name()))
+		}
 	}
 	if len(paths) == 0 {
 		return nil, nil
 	}
-	sort.Strings(paths)
 	release, err := filelock.Acquire(ctx, filepath.Join(s.dir, ".managed-write.lock"))
 	if err != nil {
 		return nil, err
@@ -345,11 +365,13 @@ func (s *Store) SearchManagedExperience(ctx context.Context, query, kind string,
 	for _, path := range paths {
 		b, err := atomicfile.ReadFile(path)
 		if err != nil {
-			continue
+			release()
+			return nil, err
 		}
 		var r managedRecord
-		if json.Unmarshal(b, &r) != nil || r.Version != 1 || filepath.Base(path) != r.Change.ObjectID+".json" {
-			continue
+		if json.Unmarshal(b, &r) != nil || !r.supported() || filepath.Base(path) != r.Change.ObjectID+".json" {
+			release()
+			return nil, fmt.Errorf("invalid managed record: %s", filepath.Base(path))
 		}
 		if r.Change.State != "active" {
 			continue
@@ -358,7 +380,11 @@ func (s *Store) SearchManagedExperience(ctx context.Context, query, kind string,
 			continue
 		}
 		retention, err := s.retention(ctx, r, "")
-		if err != nil || retention.Archived {
+		if err != nil {
+			release()
+			return nil, err
+		}
+		if retention.Archived {
 			continue
 		}
 		contentRev := r.ContentRevision
@@ -415,6 +441,29 @@ func (s *Store) SearchManagedExperience(ctx context.Context, query, kind string,
 	}
 	release()
 
+	return s.rankManaged(ctx, items, query, minSim, limit)
+}
+
+// RankManagedSnapshot reuses the visible inventory for one dream pass.
+// Scoring and sorting mutate their input. Keep the original order and
+// scores intact for the next query, and exclude expired search targets.
+func (s *Store) RankManagedSnapshot(ctx context.Context, rows []port.ManagedRecordSummary, query string, minSim float64, limit int) ([]port.ManagedRecordSummary, error) {
+	now := time.Now()
+	if s.retentionNow != nil {
+		now = s.retentionNow()
+	}
+	items := make([]port.ManagedRecordSummary, 0, len(rows))
+	for _, r := range rows {
+		if r.Memory == nil || r.Memory.IsExpired(now) {
+			continue
+		}
+		r.Score, r.Similarity = 0, 0
+		items = append(items, r)
+	}
+	return s.rankManaged(ctx, items, query, minSim, limit)
+}
+
+func (s *Store) rankManaged(ctx context.Context, items []port.ManagedRecordSummary, query string, minSim float64, limit int) ([]port.ManagedRecordSummary, error) {
 	q := strings.TrimSpace(query)
 	if q != "" && len(items) > 0 {
 		// Unified BM25F field-weighted lexical scoring
@@ -589,7 +638,7 @@ func (s *Store) managedInventory(ctx context.Context) ([]SkillInfo, error) {
 			return nil, err
 		}
 		var r managedRecord
-		if err := json.Unmarshal(b, &r); err != nil || r.Version != 1 || filepath.Base(path) != r.Change.ObjectID+".json" {
+		if err := json.Unmarshal(b, &r); err != nil || !r.supported() || filepath.Base(path) != r.Change.ObjectID+".json" {
 			return nil, fmt.Errorf("invalid managed record")
 		}
 		if r.Change.State != "active" {
@@ -628,7 +677,7 @@ func (s *Store) forgetManaged(ctx context.Context, id string) error {
 		return err
 	}
 	var r managedRecord
-	if err := json.Unmarshal(b, &r); err != nil || r.Version != 1 || r.Change.ObjectID != id {
+	if err := json.Unmarshal(b, &r); err != nil || !r.supported() || r.Change.ObjectID != id {
 		return fmt.Errorf("invalid managed record")
 	}
 	c := r.Change

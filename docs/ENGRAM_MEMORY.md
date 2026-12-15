@@ -4,11 +4,15 @@
 
 Status: **target design for implementation handoff, 2026-09-11.** The requirements are to reduce repeated knowledge and share skills/memories between daemons. These contracts are targets, not completed behavior. Git is an optional export/audit mechanism.
 
-## 0. First implementation scope, 2026-10-15
+## 0. Current local implementation
 
 Automatic skill writes now require the host's `verified` outcome at the save boundary. Analyzer success or skill output cannot promote error/guard/unverified/ungated turns. Failed-turn lesson analysis remains enabled. This is a necessary gate, not proof that every proposed procedure in a successful turn was executed. Procedure-level evidence validation remains future work.
 
-New Engram learnings create project-local managed projections at `managed/<object_id>.json`. Existing memories, skills, ledger files and human-authored material are not automatically imported. Linked ledger corrections update the same object revision. Skill undo, restoration and unused-skill archiving update its withdrawn/active/archived state. This grants no authority to delete independent team copies.
+By default Engram writes new lessons to `.magi/experience/managed/<object_id>.json`. It numbers up to ten recent lessons for the analyzer and checkpoints the IDs and revisions it showed alongside the extraction. A restart preserves correction targets. A concurrent edit defers the correction. New skills live at `.magi/skills/learned/<slug>/SKILL.md` with an optional `scripts/verify.sh` alongside the document. Existing `.claude/skills/` packages remain readable in place.
+
+- `/engram-migrate` imports active lesson rows from `SESSION_SUMMARY.md` and files under `.magi/experience/memories/*.md`. It leaves originals, archived rows and human notes untouched. Identical content reuses the same operation ID. Flat readers skip imported files while the corresponding managed object exists. Missing ledger links can prevent detection of an earlier correction by another session.
+- `/engram-summary` exports active managed memories to a new `.magi/exports/engram-<id>.md` file. To keep writing the root ledger, set `legacy_ledger = true` under `[plugins.engram]`.
+- When a record exceeds 64 operation receipts, Engram keeps the current receipt and stores older receipts in gzip batches of up to 64 inside the same JSON file. Upgrade every daemon sharing the store before writing version 2 files. Preserving old retry receipts means total file size can still grow.
 
 `port.ManagedExperienceStore` and Lua `magi.apply_experience` define the boundary. The host assigns owner/source from plugin identity. Non-project scope is rejected; an absent project store never widens scope. Random object/operation IDs and expected revisions identify writes. One atomic JSON file contains content, state and operation receipts. Replaying an operation after a lost acknowledgment creates neither a duplicate object nor another revision.
 
@@ -18,7 +22,7 @@ Kernel file locks serialize plugin-state and managed-record writes and release o
 
 Saved skill-body and verification-script snapshots protect later human edits from automatic overwrite, undo and archiving. Conflicting undo preserves the human file and withdraws the automatic projection. Inventory lists managed records as `managed:<id>`; forgetting writes a tombstone. Stale plugin writes conflict after external withdrawal instead of reviving the object.
 
-The first stage does not implement committed-only reads, legacy `git add .` cleanup, fleet replication, authorization freshness, passage receipts or final Lua/D13 deduplication. Operation-history retention also remains open. Old independent D13 copies are not automatically corrected or withdrawn. Section 1 preserves the pre-change review; sections 2 onward remain target contracts.
+The first stage does not implement committed-only reads, legacy `git add .` cleanup, fleet replication, authorization freshness, passage receipts or final Lua/D13 deduplication. Old independent D13 copies are not automatically corrected or withdrawn. Section 1 preserves the pre-change review; sections 2 onward remain target contracts.
 
 ### 0.1. Korean retrieval without embeddings
 
@@ -489,7 +493,7 @@ MAGI ranks project, team and global candidates together with BM25. Combining the
 - **Ranking**: a document scores as its best chunk's cosine. Below the floor is dropped, adjustable with `embed_min_similarity`. The default floor for bge-m3 is 0.5 (§11.6). The existing RRF fusion with the lexical ranking (k=60, `Fuse` in `internal/core/embed/embed.go`) stays, so an exact token such as a file name or error code cannot lose to something that only looks related.
 - The list includes descriptions and matching semantic passages for up to three memories, capped at 1,800 bytes total. Descriptions get up to 360 bytes each and passages up to 720. Use `recall_memory` for full text.
 - Steps in one turn reuse the assembled context. Matching passages from the previous delivery are skipped once. They can return because volatile context disappears from the transcript. Corrections and compaction allow immediate redisplay.
-- MAGI keeps `SESSION_SUMMARY.md` for review. For legacy injection set `inject_ledger = true` under `[plugins.engram]`. With no embeddings, only rows sharing two or more terms qualify, up to three rows and 1,500 bytes.
+- MAGI leaves the old `SESSION_SUMMARY.md` untouched by default. For legacy injection set `inject_ledger = true` under `[plugins.engram]`. With no embeddings, only rows sharing two or more terms qualify, up to three rows and 1,500 bytes.
 - **Tone**: excerpts are injected as plain statements of fact. Excerpts in the second person, with an imperative ending or with a secret-like pattern are left out (the same judgement as the other project's `recall/gate.ts`).
 - **Pinned core tier**: the core tier keeps the revision chosen at session start; changes during the session appear as a one-line notice. Per-turn excerpts go into `volatileContext` as now (`internal/app/prompt.go`).
 
@@ -525,7 +529,7 @@ The engram manifest does not declare the `spawn` capability today. In this repos
 
 The queue at `engram_inbox_v1:<workdir>` holds up to 64 observations. A full queue logs and rejects new observations. A worker claims its batch for 11 minutes. It saves the extracted result before writing, so a failed write can resume without another model call. Retries back off from one minute to one hour. Use `/engram-reflect` to retry sooner. Skill bodies are off by default (`include_skills=false`).
 
-Reflection sends up to four related memories per observation within 4,096 bytes. A partial passage cannot authorize an update. Dream saves the merged record before archiving sources. Incomplete idle runs leave the 12-hour clock unchanged. Analysis failures delay the next idle attempt by at least five minutes.
+Reflection sends up to four related memories per observation within 4,096 bytes. A partial passage cannot authorize an update. Dream saves the merged record before archiving sources. Incomplete idle runs leave the 12-hour clock unchanged. Analysis failures delay the next idle attempt by at least five minutes. Dream reuses a snapshot of all active memories for related searches. Search or write failures leave work pending. It checks a 60-second discovery budget and a 120-second overall budget between operations, with at most four model calls per pass. It groups whole records into prompts of at most 12,000 bytes. Records exceeding that limit alone still receive expiry and promotion checks and appear in the skipped merge count.
 
 `/engram-evidence stats` reports workspace passage counts, lookups and lookups with results. It groups turns, verified outcomes and tokens by successful lookup (`hit`), excerpt only (`excerpt`) and other turns (`other`). These counts cannot establish how much a memory contributed to a successful outcome.
 

@@ -17,7 +17,7 @@ func loadEngram(t *testing.T, wd string, fa *fakeAnalyzer, log *syncLog) *Host {
 	if _, err := os.Stat(filepath.Join(src, "init.lua")); err != nil {
 		t.Skip("bundled engram plugin not present")
 	}
-	h := NewHostWithConfig(HostConfig{
+	h := NewHostWithConfig(HostConfig{PluginConfigs: map[string]map[string]any{"engram": {"legacy_ledger": true}},
 		ToolSink:   builtin.NewRegistry(),
 		ContextReg: &fakeContextReg{},
 		Analyzer:   fa,
@@ -97,7 +97,7 @@ func TestProbeEngramUndoRestoresTheOverwrittenSkill(t *testing.T) {
 		`{"lesson":null,"skill":{"name":"port_probe","trigger":"포트 점검","technique":"V2: port_owner PORT","description":"포트 점유를 port_owner로 확인한다"}}`,
 	}}
 	h := loadEngram(t, wd, fa, log)
-	skillPath := filepath.Join(wd, ".claude", "skills", "port_probe", "SKILL.md")
+	skillPath := filepath.Join(wd, ".magi", "skills", "learned", "port_probe", "SKILL.md")
 
 	// Turn A creates the skill; the following ordinary message closes the undo window.
 	h.FireEventWith("user_message", map[string]string{"session": "s1", "text": "포트 점검 방법 알려줘"})
@@ -170,8 +170,8 @@ func TestProbeEngramUndoWindowsAreIndependent(t *testing.T) {
 		`{"lesson":null,"skill":{"name":"skill_b","trigger":"b","technique":"B의 기법","description":"빌드 캐시를 정리해 컴파일 오류를 해소"}}`,
 	}}
 	h := loadEngram(t, wd, fa, log)
-	pathA := filepath.Join(wd, ".claude", "skills", "skill_a", "SKILL.md")
-	pathB := filepath.Join(wd, ".claude", "skills", "skill_b", "SKILL.md")
+	pathA := filepath.Join(wd, ".magi", "skills", "learned", "skill_a", "SKILL.md")
+	pathB := filepath.Join(wd, ".magi", "skills", "learned", "skill_b", "SKILL.md")
 
 	h.FireEventWith("user_message", map[string]string{"session": "sA", "text": "a 해줘"})
 	h.FireEventWith("turn_finished", map[string]string{"session": "sA", "text": "a 됐다", "outcome": "verified"})

@@ -27,7 +27,7 @@ func TestProbeEngramPluginEndToEnd(t *testing.T) {
 	var notesMu sync.Mutex
 	var notes []string
 	h := NewHostWithConfig(HostConfig{
-		PluginConfigs: map[string]map[string]any{"engram": {"inject_ledger": true}},
+		PluginConfigs: map[string]map[string]any{"engram": {"legacy_ledger": true, "inject_ledger": true}},
 		ToolSink:      builtin.NewRegistry(),
 		ContextReg:    reg,
 		Analyzer:      fa,
@@ -89,7 +89,7 @@ func TestProbeEngramPluginEndToEnd(t *testing.T) {
 	// wait in one file, and the flaky one is the shorter spelling.
 	var skill []byte
 	for deadline = time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
-		b, rerr := os.ReadFile(filepath.Join(wd, ".claude/skills/port_conflict_lsof/SKILL.md"))
+		b, rerr := os.ReadFile(filepath.Join(wd, ".magi/skills/learned/port_conflict_lsof/SKILL.md"))
 		if rerr == nil && strings.Contains(string(b), "name: port_conflict_lsof") {
 			skill = b
 			break
@@ -131,12 +131,12 @@ func TestProbeEngramPluginEndToEnd(t *testing.T) {
 	h.FireEventWith("user_message", map[string]string{"session": "s1", "text": "N"})
 	deadline = time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		if _, err := os.Stat(filepath.Join(wd, ".claude/skills/port_conflict_lsof")); os.IsNotExist(err) {
+		if _, err := os.Stat(filepath.Join(wd, ".magi/skills/learned/port_conflict_lsof")); os.IsNotExist(err) {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if _, err := os.Stat(filepath.Join(wd, ".claude/skills/port_conflict_lsof")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(wd, ".magi/skills/learned/port_conflict_lsof")); !os.IsNotExist(err) {
 		t.Fatalf("denial did not remove the auto-saved skill; log:\n%s", log.String())
 	}
 	notesMu.Lock()

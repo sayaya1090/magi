@@ -19,7 +19,7 @@ func TestEngramSkillPromotionRequiresHostVerified(t *testing.T) {
 			h.FireEventWith("user_message", map[string]string{"session": "s", "text": "run check"})
 			h.FireEventWith("turn_finished", map[string]string{"session": "s", "text": "analyzer claims success", "outcome": outcome})
 			h.DrainEvents(5 * time.Second)
-			b, err := os.ReadFile(filepath.Join(wd, ".claude", "skills", "outcome_gate", "SKILL.md"))
+			b, err := os.ReadFile(filepath.Join(wd, ".magi", "skills", "learned", "outcome_gate", "SKILL.md"))
 			if outcome == "verified" {
 				if err != nil || !strings.Contains(string(b), "false success") {
 					t.Fatalf("verified skill missing: %v; %s", err, log.String())

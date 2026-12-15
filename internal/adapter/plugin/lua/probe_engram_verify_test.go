@@ -30,7 +30,7 @@ func TestEngramProseVerifyIsNotAScript(t *testing.T) {
 		wd := t.TempDir()
 		fa := &fakeAnalyzer{reply: `{"lesson":{"task":"덱 제작","approach":"x","outcome":"success","lesson":"y","category":"구현"},` +
 			`"skill":{"name":"` + name + `","trigger":"t","technique":"add_slides 로 뼈대","description":"d","verify":` + jsonString(verify) + `}}`}
-		h := NewHostWithConfig(HostConfig{ToolSink: builtin.NewRegistry(), ContextReg: &fakeContextReg{}, Analyzer: fa,
+		h := NewHostWithConfig(HostConfig{PluginConfigs: map[string]map[string]any{"engram": {"legacy_ledger": true}}, ToolSink: builtin.NewRegistry(), ContextReg: &fakeContextReg{}, Analyzer: fa,
 			DataDir: t.TempDir(), Runtime: RuntimeInfo{Workdir: wd}, Notify: func(string, string) {}, Logf: func(string) {}})
 		if _, err := h.Load(context.Background(), src); err != nil {
 			t.Fatalf("load engram: %v", err)
@@ -38,7 +38,7 @@ func TestEngramProseVerifyIsNotAScript(t *testing.T) {
 		t.Cleanup(func() { h.DrainEvents(5 * time.Second) })
 		h.FireEventWith("user_message", map[string]string{"session": "s1", "text": "덱 만들어"})
 		h.FireEventWith("turn_finished", map[string]string{"session": "s1", "text": "만들었습니다", "outcome": "verified"})
-		path := filepath.Join(wd, ".claude/skills", name, "SKILL.md")
+		path := filepath.Join(wd, ".magi/skills/learned", name, "SKILL.md")
 		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
 			if b, err := os.ReadFile(path); err == nil && strings.Contains(string(b), "## 검증") {
 				skill = string(b)
@@ -49,7 +49,7 @@ func TestEngramProseVerifyIsNotAScript(t *testing.T) {
 		if skill == "" {
 			t.Fatalf("skill %s never written", name)
 		}
-		script, err := os.ReadFile(filepath.Join(wd, ".claude/skills", name, "scripts", "verify.sh"))
+		script, err := os.ReadFile(filepath.Join(wd, ".magi/skills/learned", name, "scripts", "verify.sh"))
 		return skill, script, err == nil
 	}
 	t.Run("prose", func(t *testing.T) {
@@ -88,7 +88,7 @@ func TestEngramAuthorSkillsOff(t *testing.T) {
 		`"skill":{"name":"deck_off","trigger":"t","technique":"add_slides 로 뼈대","description":"d"}}`}
 	h := NewHostWithConfig(HostConfig{ToolSink: builtin.NewRegistry(), ContextReg: &fakeContextReg{}, Analyzer: fa,
 		DataDir: t.TempDir(), Runtime: RuntimeInfo{Workdir: wd}, Notify: func(string, string) {}, Logf: func(string) {},
-		PluginConfigs: map[string]map[string]any{"engram": {"author_skills": false}}})
+		PluginConfigs: map[string]map[string]any{"engram": {"legacy_ledger": true, "author_skills": false}}})
 	if _, err := h.Load(context.Background(), src); err != nil {
 		t.Fatalf("load engram: %v", err)
 	}
@@ -98,7 +98,7 @@ func TestEngramAuthorSkillsOff(t *testing.T) {
 	if b, err := os.ReadFile(filepath.Join(wd, "SESSION_SUMMARY.md")); err != nil || !strings.Contains(string(b), "덱 제작") {
 		t.Fatalf("the lesson must still be recorded: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(wd, ".claude/skills/deck_off/SKILL.md")); err == nil {
+	if _, err := os.Stat(filepath.Join(wd, ".magi/skills/learned/deck_off/SKILL.md")); err == nil {
 		t.Error("with author_skills=false no skill may be written")
 	}
 }
@@ -114,7 +114,7 @@ func TestEngramLessonsOff(t *testing.T) {
 	fa := &fakeAnalyzer{reply: `{"lesson":{"task":"덱 제작","approach":"x","outcome":"success","lesson":"y","category":"구현"},"skill":null}`}
 	h := NewHostWithConfig(HostConfig{ToolSink: builtin.NewRegistry(), ContextReg: &fakeContextReg{}, Analyzer: fa,
 		DataDir: t.TempDir(), Runtime: RuntimeInfo{Workdir: wd}, Notify: func(string, string) {}, Logf: func(string) {},
-		PluginConfigs: map[string]map[string]any{"engram": {"lessons": false}}})
+		PluginConfigs: map[string]map[string]any{"engram": {"legacy_ledger": true, "lessons": false}}})
 	if _, err := h.Load(context.Background(), src); err != nil {
 		t.Fatalf("load engram: %v", err)
 	}

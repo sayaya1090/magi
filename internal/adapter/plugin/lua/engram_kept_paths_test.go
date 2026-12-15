@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	expgit "github.com/sayaya1090/magi/internal/adapter/experience/git"
 	"github.com/sayaya1090/magi/internal/adapter/tool/builtin"
 	"github.com/sayaya1090/magi/internal/core/session"
 	"github.com/sayaya1090/magi/internal/port"
@@ -21,7 +22,7 @@ func loadEngramAdvised(t *testing.T, fa *fakeAnalyzer) (*Host, *fakeAdvisorReg) 
 	}
 	reg := &fakeAdvisorReg{}
 	log := &syncLog{}
-	h := NewHostWithConfig(HostConfig{ToolSink: builtin.NewRegistry(), ContextReg: reg, Analyzer: fa,
+	h := NewHostWithConfig(HostConfig{Experience: expgit.New(t.TempDir()), ToolSink: builtin.NewRegistry(), ContextReg: reg, Analyzer: fa,
 		DataDir: t.TempDir(), Runtime: RuntimeInfo{Workdir: t.TempDir()}, Logf: log.logf})
 	if _, err := h.Load(context.Background(), src); err != nil {
 		t.Fatalf("load engram: %v", err)

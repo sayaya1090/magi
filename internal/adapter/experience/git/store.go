@@ -6,6 +6,7 @@ package git
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"hash/fnv"
 	"os"
@@ -150,7 +151,7 @@ func (s *Store) Candidates(ctx context.Context, query string, agentGroups []stri
 	var mems []Scored[port.Memory]
 	for _, f := range readDir(filepath.Join(s.dir, "memories")) {
 		text := readFile(f)
-		if text == "" {
+		if text == "" || s.importedMemory(text) {
 			continue
 		}
 		mems = append(mems, Scored[port.Memory]{
@@ -573,7 +574,7 @@ func (s *Store) Inventory(ctx context.Context) ([]SkillInfo, error) {
 	// store would have a person governing the half that happens to be legible.
 	for _, f := range readDir(filepath.Join(s.dir, "memories")) {
 		text := readFile(f)
-		if text == "" {
+		if text == "" || s.importedMemory(text) {
 			continue
 		}
 		tags, body := parseMemory(text)
@@ -636,4 +637,12 @@ func (s *Store) Forget(ctx context.Context, name string) error {
 		}
 	}
 	return fmt.Errorf("experience: nothing named %q in %s", name, s.dir)
+}
+
+// The original remains on disk. A correction or withdrawal of the imported
+// object must not expose that old text again through the flat reader.
+func (s *Store) importedMemory(text string) bool {
+	id := fmt.Sprintf("legacy_%x.json", sha256.Sum256([]byte(text)))
+	_, err := os.Stat(filepath.Join(s.dir, "managed", id))
+	return err == nil
 }

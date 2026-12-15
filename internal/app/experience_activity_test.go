@@ -201,3 +201,21 @@ func TestRecallMemoryProtectionDoesNotRenewItsLifetime(t *testing.T) {
 	}
 	_ = s
 }
+
+func TestLearnedPackageSupportsVerifiedApplication(t *testing.T) {
+	a, s, g, st, doc, _ := activityFixture(t, "exit 0\n")
+	old := filepath.Dir(doc)
+	wd := filepath.Dir(filepath.Dir(filepath.Dir(old)))
+	dir := filepath.Join(wd, ".magi", "skills", "learned", "sample")
+	if err := os.MkdirAll(filepath.Dir(dir), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(old, dir); err != nil {
+		t.Fatal(err)
+	}
+	activityTool(t, a, s, g, "load", "skill", map[string]any{"name": "sample"})
+	activityTool(t, a, s, g, "verify", "bash", map[string]any{"command": "bash -- " + shellQuoted(filepath.Join(dir, "scripts", "verify.sh"))})
+	if r := activityStatus(t, st); r.ApplicationCount != 1 {
+		t.Fatal(r)
+	}
+}

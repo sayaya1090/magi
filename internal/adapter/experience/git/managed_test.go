@@ -2,6 +2,10 @@ package git
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 
@@ -175,5 +179,86 @@ func TestManagedNewObservationDoesNotChangeContentIdentity(t *testing.T) {
 	}
 	if first.Revision == second.Revision || first.ContentRevision != second.ContentRevision || len(before) != 1 || len(after) != 1 || before[0].ID != after[0].ID {
 		t.Fatalf("observation changed content identity: %+v %+v %+v %+v", first, second, before, after)
+	}
+}
+
+func TestManagedHistoryKeepsRetryAndVisibility(t *testing.T) {
+	ctx := context.Background()
+	s := New(t.TempDir())
+	first := managedChange()
+	receipt, err := s.ApplyExperience(ctx, first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev := receipt
+	for i := 0; i < hotReceiptLimit+2; i++ {
+		c := first
+		c.OperationID = fmt.Sprintf("update%d", i)
+		c.ExpectedRevision = prev.Revision
+		prev, err = s.ApplyExperience(ctx, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	b, err := os.ReadFile(filepath.Join(s.dir, "managed", first.ObjectID+".json"))
+	var record managedRecord
+	if err != nil || json.Unmarshal(b, &record) != nil || record.Version != 2 || len(record.Operations) > hotReceiptLimit {
+		t.Fatal(err, record.Version)
+	}
+	if got, err := s.ApplyExperience(ctx, first); err != nil || got != receipt {
+		t.Fatal(got, err)
+	}
+	first.HostOutcome = "changed"
+	if _, err := s.ApplyExperience(ctx, first); err == nil {
+		t.Fatal("accepted changed retry")
+	}
+	if got, err := s.SearchManagedExperience(ctx, "", "memory", 0, 0); err != nil || len(got) != 1 || got[0].Revision != prev.Revision {
+		t.Fatal(got, err)
+	}
+}
+
+func TestManagedSnapshotMatchesLiveRankingWithoutMutatingInventory(t *testing.T) {
+	t.Setenv("MAGI_CONFIG_DIR", t.TempDir())
+	s := New(t.TempDir())
+	ctx := context.Background()
+	for i, text := range []string{"compiler checks", "archive database", "compiler expired"} {
+		c := managedChange()
+		c.ObjectID = fmt.Sprintf("record%d", i)
+		c.Memory.Text = text
+		if i == 2 {
+			c.Memory.ValidUntil = "2001-02-03"
+		}
+		if _, err := s.ApplyExperience(ctx, c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows, err := s.SearchManagedExperience(ctx, "", "memory", 0, 0)
+	if err != nil || len(rows) != 3 {
+		t.Fatal(rows, err)
+	}
+	before := digestJSON(rows)
+	for _, q := range []string{"compiler", "database", "compiler"} {
+		want, err := s.SearchManagedExperience(ctx, q, "memory", 0, 6)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := s.RankManagedSnapshot(ctx, rows, q, 0, 6)
+		if err != nil || len(got) != 1 || digestJSON(got) != digestJSON(want) || digestJSON(rows) != before {
+			t.Fatalf("%s: %v %v %v", q, got, want, err)
+		}
+	}
+}
+
+func TestManagedInventoryReportsIncompleteRead(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "managed")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "broken.json"), []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New(root).SearchManagedExperience(context.Background(), "", "memory", 0, 0); err == nil {
+		t.Fatal("corrupt inventory reported as empty")
 	}
 }

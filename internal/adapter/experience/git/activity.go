@@ -28,7 +28,7 @@ func (s *Store) ExperienceReferences(ctx context.Context, name string) ([]port.E
 			return nil, err
 		}
 		var r managedRecord
-		if json.Unmarshal(b, &r) != nil || r.Version != 1 || filepath.Base(path) != r.Change.ObjectID+".json" {
+		if json.Unmarshal(b, &r) != nil || !r.supported() || filepath.Base(path) != r.Change.ObjectID+".json" {
 			return nil, fmt.Errorf("invalid managed record")
 		}
 		if !retentionOwner(r.Change.Owner) || r.Change.State != "active" || r.Change.Skill == nil || r.Change.Skill.Name != name {
@@ -57,7 +57,7 @@ func (s *Store) updateActivity(ctx context.Context, ref port.ExperienceReference
 		return err
 	}
 	var r managedRecord
-	if json.Unmarshal(b, &r) != nil || r.Version != 1 || r.Change.ObjectID != ref.ObjectID {
+	if json.Unmarshal(b, &r) != nil || !r.supported() || r.Change.ObjectID != ref.ObjectID {
 		return fmt.Errorf("invalid managed record")
 	}
 	revision := r.ContentRevision
@@ -148,7 +148,7 @@ func (s *Store) ManagedMemoryReferences(ctx context.Context, ids []string) ([]po
 			return nil, err
 		}
 		var r managedRecord
-		if json.Unmarshal(b, &r) != nil || r.Version != 1 || r.Change.ObjectID != object {
+		if json.Unmarshal(b, &r) != nil || !r.supported() || r.Change.ObjectID != object {
 			return nil, fmt.Errorf("invalid managed record")
 		}
 		current := r.ContentRevision

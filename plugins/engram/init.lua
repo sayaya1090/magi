@@ -1,6 +1,6 @@
 -- engram — 자기개선 관찰자 플러그인 (관찰 이벤트 기반 교훈/스킬 학습).
 -- 캡처: user_message에 결과 신호가 보이면 magi.analyze 사이드카(도구 없음)로
--- 교훈/검증된 스킬을 추출해 SESSION_SUMMARY.md / .claude/skills 에 기록.
+-- 교훈/검증된 스킬을 추출해 프로젝트 관리 기억 / .magi/skills/learned 에 기록.
 -- 관리 기억은 호스트에서 검색한다. 원장 주입은 명시적으로 켤 때만 사용한다.
 -- (관찰 이벤트는 호스트가 턴 경로 밖의 워커에서 돌리므로 사이드카가 턴을 막지 않는다.
 -- 사이드카가 도는 동안 이 플러그인의 컨텍스트 프로바이더는 그 스텝을 스킵할 수 있다 —
@@ -8,7 +8,14 @@
 -- 워커가 직렬화하므로 별도 파일락이 필요 없다.)
 
 local SUMMARY = "SESSION_SUMMARY.md"
-local SKILLS_DIR = ".claude/skills"
+local SKILLS_DIR = ".magi/skills/learned"
+local OLD_SKILLS = ".claude/skills"
+
+-- Existing packages keep their relative resources and undo snapshots.
+local function skill_root(slug)
+  if magi.read_file(OLD_SKILLS .. "/" .. slug .. "/SKILL.md") then return OLD_SKILLS end
+  return SKILLS_DIR
+end
 
 -- [plugins.engram] author_skills — 기본 true. "false"/"off"/"0" 이면 스킬을 짓지 않는다(교훈은 남긴다).
 local function flag(key, default)
@@ -281,11 +288,13 @@ end
 -- 불완전한 목록이 낫다.
 local function skill_slugs()
   local seen, out = {}, {}
-  for _, name in ipairs(magi.list_files(SKILLS_DIR) or {}) do
-    local slug = string.match(name, "^(.+)/$") -- 디렉토리만: 스킬 하나 = 폴더 하나
-    if slug and slug ~= ".archive" and not seen[slug] then
-      seen[slug] = true
-      out[#out + 1] = slug
+  for _, root in ipairs({OLD_SKILLS, SKILLS_DIR}) do
+    for _, name in ipairs(magi.list_files(root) or {}) do
+      local slug = string.match(name, "^([^./][^/]*)/$")
+      if slug and not seen[slug] then
+        seen[slug] = true
+        out[#out + 1] = slug
+      end
     end
   end
   return out, seen
@@ -318,7 +327,7 @@ local function skills_digest(used_now, context_text)
   local bodies = {}
   local descs = {}
   for _, name in ipairs(slugs) do
-    local body = magi.read_file(SKILLS_DIR .. "/" .. name .. "/SKILL.md") or ""
+    local body = magi.read_file(skill_root(name) .. "/" .. name .. "/SKILL.md") or ""
     bodies[name] = body
     descs[name] = extract_skill_desc(body, desc_of[name])
   end
@@ -718,7 +727,7 @@ local function enqueue_managed(key, payload, old_key)
   state.links[key] = id
   local object = state.objects[id] or {}
   state.objects[id] = object
-  object.payload = payload
+  object.payload = payload.kind == "skill" and payload or nil
   local request = {}
   for k, v in pairs(payload) do request[k] = v end
   request.object_id = id
@@ -738,11 +747,11 @@ local function enqueue_managed_object(id, expected_revision, payload)
   end
   local object = state.objects[id] or {}
   state.objects[id] = object
-  local effective_rev = (object.revision and object.revision ~= "") and object.revision or expected_revision
+  local effective_rev = expected_revision or object.revision
   if effective_rev and effective_rev ~= "" then
     object.revision = effective_rev
   end
-  object.payload = payload
+  object.payload = payload.kind == "skill" and payload or nil
   local request = {}
   for k, v in pairs(payload) do request[k] = v end
   request.object_id = id
@@ -754,7 +763,9 @@ local function enqueue_managed_object(id, expected_revision, payload)
   state.queue[#state.queue + 1] = request
   if not persist_managed(state) then return false, "" end
   local ok = flush_managed()
-  return ok, (object and object.revision) or effective_rev or ""
+  local saved = ok and managed_state()
+  local current = saved and saved.objects[id]
+  return ok and current ~= nil, (current and current.revision) or ""
 end
 
 -- append_lesson lands one lesson row. replaces(행 번호)가 유효하면 그 행을 **제자리 교체**한다:
@@ -928,10 +939,18 @@ end
 
 local function save_skill(skill)
   local slug = slugify(skill.name)
-  local existing = magi.read_file(SKILLS_DIR .. "/" .. slug .. "/SKILL.md") or ""
+  if magi.read_file(SKILLS_DIR .. "/" .. slug .. ".md") or magi.read_file(".magi/skills/" .. slug .. ".md") then
+    magi.log("engram: existing flat skill preserved: " .. slug)
+    return nil
+  end
+  local existing = magi.read_file(skill_root(slug) .. "/" .. slug .. "/SKILL.md") or ""
   local snapshot = magi.store_get("managed_skill_snapshot:" .. magi.workdir() .. ":" .. slug)
   local verify_snapshot = magi.store_get("managed_verify_snapshot:" .. magi.workdir() .. ":" .. slug)
-  local current_verify = magi.read_file(SKILLS_DIR .. "/" .. slug .. "/scripts/verify.sh") or ""
+  local current_verify = magi.read_file(skill_root(slug) .. "/" .. slug .. "/scripts/verify.sh") or ""
+  if existing == "" and current_verify ~= "" then
+    magi.log("engram: standalone verification script preserved: " .. slug)
+    return nil
+  end
   if existing ~= "" and ((snapshot and snapshot ~= "" and existing ~= snapshot)
     or (verify_snapshot and current_verify ~= verify_snapshot)
     or not snapshot or snapshot == "") then
@@ -976,7 +995,7 @@ local function save_skill(skill)
     if asScript then
       -- 긴 검증 스크립트는 부속 파일로 분리 — magi가 번들 리소스 매니페스트로
       -- 스킬 디렉토리 파일 목록을 본문에 노출하므로 상대 참조가 해석된다.
-      local written, err = magi.write_file(SKILLS_DIR .. "/" .. slug .. "/scripts/verify.sh", verify)
+      local written, err = magi.write_file(skill_root(slug) .. "/" .. slug .. "/scripts/verify.sh", verify)
       if not written then magi.log("engram: verification script not written: " .. tostring(err)); return false end
       body[#body + 1] = "scripts/verify.sh 를 실행해 확인한다(셸 스크립트)."
     else
@@ -988,7 +1007,7 @@ local function save_skill(skill)
     -- 머지 저장이 부속 스크립트에서 인라인(또는 무검증)으로 돌아오면, 이전 판의 verify.sh는
     -- 본문이 더는 가리키지 않는 고아다 — 지운다. 취소 스냅샷은 저장 전에 떠 있으므로
     -- undo가 되살린다.
-    local vpath = SKILLS_DIR .. "/" .. slug .. "/scripts/verify.sh"
+    local vpath = skill_root(slug) .. "/" .. slug .. "/scripts/verify.sh"
     if magi.read_file(vpath) then magi.remove_file(vpath) end
   end
   local avoid = tostring(skill.avoid or "")
@@ -998,10 +1017,10 @@ local function save_skill(skill)
     body[#body + 1] = ""
   end
   body[#body + 1] = "<!-- engram: 작업 이력에서 자동 추출된 스킬 -->"
-  local written, err = magi.write_file(SKILLS_DIR .. "/" .. slug .. "/SKILL.md", table.concat(body, "\n"))
+  local written, err = magi.write_file(skill_root(slug) .. "/" .. slug .. "/SKILL.md", table.concat(body, "\n"))
   if not written then magi.log("engram: skill not written: " .. tostring(err)); return false end
   magi.store_set("managed_skill_snapshot:" .. magi.workdir() .. ":" .. slug, table.concat(body, "\n"))
-  magi.store_set("managed_verify_snapshot:" .. magi.workdir() .. ":" .. slug, magi.read_file(SKILLS_DIR .. "/" .. slug .. "/scripts/verify.sh") or "")
+  magi.store_set("managed_verify_snapshot:" .. magi.workdir() .. ":" .. slug, magi.read_file(skill_root(slug) .. "/" .. slug .. "/scripts/verify.sh") or "")
   index_skill(slug, desc)
   -- 생성 시각이 망각 시계의 시작점이다. last-used가 로드 시에만 찍히던 시절, 정리의 표적인
   -- "한 번도 안 쓰인 스킬"이 바로 그 이유로 날짜가 없어 영원히 스킵됐다 — 망각 기전이
@@ -1025,9 +1044,10 @@ local function append_evidence_to_existing(sid, host_outcome, lesson_text)
     limit = 3,
     min_similarity = 0.78,
   }
-  if type(hits) ~= "table" or #hits == 0 then return false end
+  if type(hits) ~= "table" then return nil end
+  if #hits == 0 then return false end
   local hit = hits[1]
-  if type(hit) ~= "table" or not hit.object_id or hit.object_id == "" then return false end
+  if type(hit) ~= "table" or hit.owner ~= "plugin:engram" or not hit.object_id or hit.object_id == "" then return false end
   local ev_list = {}
   local sessions = {}
   if type(hit.evidence) == "table" then
@@ -1049,7 +1069,8 @@ local function append_evidence_to_existing(sid, host_outcome, lesson_text)
       break
     end
   end
-  if not already and sid_str ~= "" then
+  if already then return true end
+  if sid_str ~= "" then
     ev_list[#ev_list + 1] = { session = sid_str, outcome = out_str }
     sessions[sid_str] = true
   end
@@ -1172,7 +1193,40 @@ local function push_reflection_observation(sid, host_outcome, text, object_id)
 
 end
 
-local function record_extracted_lesson(sid, lesson, user, host_outcome)
+-- Freeze the exact correction targets shown to the analyzer. A later write
+-- cannot shift an ordinal to another object, including after a restart.
+local function managed_digest()
+  local hits = magi.search_experience{query="", kind="memory", limit=0}
+  if type(hits) ~= "table" then return nil end
+  table.sort(hits, function(a,b)
+    if a.updated_epoch == b.updated_epoch then return a.object_id < b.object_id end
+    return a.updated_epoch > b.updated_epoch
+  end)
+  local lines, refs = {}, {}
+  for _, h in ipairs(hits) do
+    if h.owner == "plugin:engram" and h.text and h.text ~= "" and
+        (not h.valid_until or h.valid_until == "" or h.valid_until >= magi.time():sub(1,10)) then
+      local preview = utf8_safe_head(h.text, 320)
+      refs[#refs+1] = {id=h.object_id, revision=h.revision, preview=preview}
+      lines[#lines+1] = "- (" .. #refs .. ") " .. preview
+      if #refs == 10 then break end
+    end
+  end
+  if #refs == 0 then return "", refs end
+  return "[기존 교훈] 정정할 때만 replaces에 번호를 넣습니다.\n" .. table.concat(lines, "\n"), refs
+end
+
+local function correction_target(refs, index, text)
+  local ref = index and refs and refs[index]
+  if not ref then return nil end
+  local terms, shared = tokenize(text), 0
+  for word in pairs(tokenize(ref.preview)) do
+    if terms[word] then shared = shared + 1 end
+  end
+  if shared >= 2 then return ref end
+end
+
+local function record_extracted_lesson(sid, lesson, user, host_outcome, refs, operation)
   if type(lesson) ~= "table" or not lesson.task or not lesson.lesson then return end
   -- This analyzer sees conversation excerpts, not controlled comparisons.
   -- Preserve its claims separately and never label a successful turn as
@@ -1198,14 +1252,14 @@ local function record_extracted_lesson(sid, lesson, user, host_outcome)
   local key = lesson_key(lesson.task, lesson.approach)
   local seen = recorded[sid]
   if not seen then seen = {} recorded[sid] = seen end
-  if seen[key] then return end
+  if seen[key] and not lesson.replaces then return end
   seen[key] = true
   -- 정정(replaces)은 옛 행과 겹치는 것이 정상이라 유사-중복 백스톱을 타지 않는다 —
   -- 백스톱이 정정을 막으면 낡은 주장이 원장의 현재로 영영 남는다. 단 검증은 한다:
   -- 범위 밖이거나 정수가 아닌 번호는 정정이 아니라 오지정이고, 그대로 믿으면 두 중복
   -- 가드를 다 우회한 채 엉뚱한 행을 아카이브할 수 있다 → 일반 append 경로로 강등.
   local replaces = tonumber(lesson.replaces)
-  if replaces then
+  if not operation and replaces then
     replaces = math.floor(replaces)
     if replaces < 1 or replaces > #ledger_rows() or replaces ~= tonumber(lesson.replaces) then
       replaces = nil
@@ -1213,17 +1267,37 @@ local function record_extracted_lesson(sid, lesson, user, host_outcome)
   end
   local full_text = "[" .. tostring(lesson.category or "기타") .. "] " .. tostring(lesson.task)
     .. " — " .. tostring(lesson.approach or "") .. " → " .. outcome .. ": " .. tostring(lesson.lesson)
+  local target = correction_target(refs, replaces, tostring(lesson.task) .. " " .. tostring(lesson.lesson))
+  if operation then replaces = target ~= nil end
   if not replaces then
-    local reinforced = append_evidence_to_existing(sid, host_outcome, full_text)
+    local reinforced = false
+    if operation then reinforced = append_evidence_to_existing(sid, host_outcome, full_text) end
     if reinforced == nil then seen[key] = nil return false end
     if reinforced then
       magi.store_set("dream_dirty_v1:" .. magi.workdir(), "1")
       return
     end
-    if lesson_is_duplicate(lesson.lesson) then
+    if not operation and lesson_is_duplicate(lesson.lesson) then
       magi.log("engram: 유사 교훈 이미 기록됨 — 스킵: " .. tostring(lesson.task))
       return
     end
+  end
+  if operation then
+    -- The durable facts checkpoint is the retry journal. No parallel copy
+    -- of the lesson in the ledger, identity map or publication queue.
+    local request = build_memory_payload(lesson, host_outcome, full_text)
+    request.object_id = target and target.id or operation
+    request.expected_revision = target and target.revision or ""
+    request.operation_id, request.observation_id = operation, operation
+    local receipt, err = magi.apply_experience(request)
+    if not receipt then
+      seen[key] = nil
+      magi.log("engram: 교훈 저장 보류: " .. tostring(err))
+      return false
+    end
+    note_kept(sid, "lesson: " .. tostring(lesson.task) .. " — " .. tostring(lesson.lesson))
+    push_reflection_observation(sid, host_outcome, full_text, not target and receipt.object_id or nil)
+    return true
   end
   local ok, new_row, previous_row = append_lesson({
     timestamp = magi.time(),
@@ -1247,7 +1321,13 @@ end
 -- 이 핸들러는 호스트의 관찰 워커에서 돌므로 느린 사이드카가 턴을 막지 않는다.
 local function analyze_and_record(sid, user, used_csv, host_outcome, input, result, bodies_sent, checkpoint)
   if not result then
-    local ld = lessons_digest()
+    local ld, refs
+    if flag("legacy_ledger", false) then
+      ld = lessons_digest()
+    else
+      ld, refs = managed_digest()
+      if not ld then return false end
+    end
     if ld ~= "" then input = input .. "\n\n" .. ld end
     -- Skills loaded THIS turn → mark them in the digest so the sidecar won't clone a skill the
     -- success actually came from using (the duplicate-skill loop).
@@ -1274,6 +1354,15 @@ local function analyze_and_record(sid, user, used_csv, host_outcome, input, resu
       magi.log("engram: 사이드카 응답 파싱 실패(재시도)")
       return
     end
+    -- Never accept object identities or receipt keys supplied by a model.
+    result._targets = refs
+    result._operation = refs and magi.nonce() or nil
+    if not checkpoint(result, bodies_sent) then return false end
+  end
+  -- An older extraction checkpoint has no managed IDs. Its old row
+  -- numbers cannot safely target the current inventory.
+  if not result._operation and not flag("legacy_ledger", false) then
+    result._operation, result._targets = magi.nonce(), {}
     if not checkpoint(result, bodies_sent) then return false end
   end
   if not result.lesson and type(result.lessons) ~= "table" and not result.skill then
@@ -1281,12 +1370,10 @@ local function analyze_and_record(sid, user, used_csv, host_outcome, input, resu
     return true
   end
 
-  if type(result.lessons) == "table" then
-    for _, item in ipairs(result.lessons) do
-      if record_extracted_lesson(sid, item, user, host_outcome) == false then return false end
-    end
-  elseif result.lesson then
-    if record_extracted_lesson(sid, result.lesson, user, host_outcome) == false then return false end
+  local lessons = type(result.lessons) == "table" and result.lessons or {result.lesson}
+  for index, item in ipairs(lessons) do
+    local op = result._operation and (result._operation .. "_" .. index)
+    if record_extracted_lesson(sid, item, user, host_outcome, result._targets, op) == false then return false end
   end
 
   -- 검증된 성공의 스킬만 저장 (사이드카 프롬프트의 결정 규칙이 1차 게이트)
@@ -1306,7 +1393,7 @@ local function analyze_and_record(sid, user, used_csv, host_outcome, input, resu
   end
   if skill and skill.name and skill.technique then
     local pslug = slugify(skill.name)
-    local prev_body = magi.read_file(SKILLS_DIR .. "/" .. pslug .. "/SKILL.md") or ""
+    local prev_body = magi.read_file(skill_root(pslug) .. "/" .. pslug .. "/SKILL.md") or ""
     -- 스킬 다이제스트가 활성화된 경우, 본문이 제공되지 않은 기존 스킬의 갱신 차단 (사람의 편집 내용 유실 방지)
     if includeSkillsInFacts() and prev_body ~= "" and (not bodies_sent or not bodies_sent[pslug]) then
       magi.log("engram: skill update rejected (body not provided to analyzer): " .. pslug)
@@ -1318,8 +1405,8 @@ local function analyze_and_record(sid, user, used_csv, host_outcome, input, resu
     -- "삭제"가 아니라 "이전 판 복원"이어야 한다 — 삭제는 이번 턴이 만든 것이 아니라
     -- 이전에 승인받고 사람이 다듬었을 수도 있는 스킬 전체를 지운다(4라운드 검수, 실측).
     local pslug = slugify(skill.name)
-    local prev_body = magi.read_file(SKILLS_DIR .. "/" .. pslug .. "/SKILL.md") or ""
-    local prev_verify = magi.read_file(SKILLS_DIR .. "/" .. pslug .. "/scripts/verify.sh") or ""
+    local prev_body = magi.read_file(skill_root(pslug) .. "/" .. pslug .. "/SKILL.md") or ""
+    local prev_verify = magi.read_file(skill_root(pslug) .. "/" .. pslug .. "/scripts/verify.sh") or ""
     local prev_managed = managed_payload("skill:" .. pslug)
     local slug = save_skill(skill)
     -- nil = 유사-스킬 백스톱이 생성을 막았다. 여기서 그대로 이어가면 nil 연결(concat)이
@@ -1335,8 +1422,8 @@ local function analyze_and_record(sid, user, used_csv, host_outcome, input, resu
     magi.store_set("last_skill:" .. sid, sid .. "\t" .. slug)
     magi.store_set("last_skill_prev:" .. sid, prev_body)
     magi.store_set("last_skill_prev_verify:" .. sid, prev_verify)
-    magi.store_set("last_skill_saved:" .. sid, magi.read_file(SKILLS_DIR .. "/" .. slug .. "/SKILL.md") or "")
-    magi.store_set("last_skill_saved_verify:" .. sid, magi.read_file(SKILLS_DIR .. "/" .. slug .. "/scripts/verify.sh") or "")
+    magi.store_set("last_skill_saved:" .. sid, magi.read_file(skill_root(slug) .. "/" .. slug .. "/SKILL.md") or "")
+    magi.store_set("last_skill_saved_verify:" .. sid, magi.read_file(skill_root(slug) .. "/" .. slug .. "/scripts/verify.sh") or "")
     magi.store_set("last_skill_prev_managed:" .. sid, prev_managed and magi.json_encode(prev_managed) or "")
     magi.notify(sid, "engram: 검증된 성공에서 스킬 '" .. slug
       .. "' 을(를) 자동 저장했습니다. 잘못 저장됐으면 'N' 또는 '스킬 취소'라고 입력하면 되돌립니다.")
@@ -1345,8 +1432,8 @@ local function analyze_and_record(sid, user, used_csv, host_outcome, input, resu
         name = slug,
         description = tostring(skill.description or ""),
         body = tostring(skill.technique or ""),
-        document_snapshot = magi.read_file(SKILLS_DIR .. "/" .. slug .. "/SKILL.md") or "",
-        verification_snapshot = magi.read_file(SKILLS_DIR .. "/" .. slug .. "/scripts/verify.sh") or "",
+        document_snapshot = magi.read_file(skill_root(slug) .. "/" .. slug .. "/SKILL.md") or "",
+        verification_snapshot = magi.read_file(skill_root(slug) .. "/" .. slug .. "/scripts/verify.sh") or "",
     })
     if not synced then magi.notify(sid, "engram: 스킬은 로컬에 저장했지만 경험 저장소 반영은 대기 중입니다.") end
   end
@@ -1383,11 +1470,11 @@ local function undo_last_skill(sid)
   local rec = magi.store_get("last_skill:" .. sid)
   if not rec or rec == "" then return false end
   local owner, slug = string.match(rec, "^([^\t]*)\t(.*)$")
-  if not slug or slug == "" or owner ~= sid then return false end
+  if not slug or not slug:match("^[a-z0-9_%-]+$") or owner ~= sid then return false end
   local saved = magi.store_get("last_skill_saved:" .. sid)
-  local current = magi.read_file(SKILLS_DIR .. "/" .. slug .. "/SKILL.md") or ""
-  local current_verify = magi.read_file(SKILLS_DIR .. "/" .. slug .. "/scripts/verify.sh") or ""
-  if saved and saved ~= "" and (current ~= saved or current_verify ~= (magi.store_get("last_skill_saved_verify:" .. sid) or "")) then
+  local current = magi.read_file(skill_root(slug) .. "/" .. slug .. "/SKILL.md") or ""
+  local current_verify = magi.read_file(skill_root(slug) .. "/" .. slug .. "/scripts/verify.sh") or ""
+  if not saved or saved == "" or current ~= saved or current_verify ~= (magi.store_get("last_skill_saved_verify:" .. sid) or "") then
     enqueue_managed("skill:" .. slug, {kind = "skill", state = "withdrawn"})
     magi.notify(sid, "engram: 저장 후 스킬이 변경되어 자동으로 되돌리지 않았습니다. 변경 내용을 확인해 주세요.")
     clear_undo_window(sid)
@@ -1399,9 +1486,9 @@ local function undo_last_skill(sid)
   if not synced then magi.notify(sid, "engram: 경험 저장소의 스킬 되돌림은 대기 중입니다.") end
   local prev = magi.store_get("last_skill_prev:" .. sid) or ""
   if prev ~= "" then
-    magi.write_file(SKILLS_DIR .. "/" .. slug .. "/SKILL.md", prev)
+    magi.write_file(skill_root(slug) .. "/" .. slug .. "/SKILL.md", prev)
     magi.store_set("managed_skill_snapshot:" .. magi.workdir() .. ":" .. slug, prev)
-    local vpath = SKILLS_DIR .. "/" .. slug .. "/scripts/verify.sh"
+    local vpath = skill_root(slug) .. "/" .. slug .. "/scripts/verify.sh"
     local pv = magi.store_get("last_skill_prev_verify:" .. sid) or ""
     if pv ~= "" then
       magi.write_file(vpath, pv)
@@ -1420,7 +1507,17 @@ local function undo_last_skill(sid)
     magi.log("engram: 스킬 되돌림(이전 판 복원) — " .. slug)
     return true
   end
-  magi.remove_file(SKILLS_DIR .. "/" .. slug)
+  local dir = skill_root(slug) .. "/" .. slug
+  if not magi.remove_file(dir .. "/SKILL.md", true) then
+    magi.notify(sid, "engram: 스킬 파일 삭제 실패 — " .. slug)
+    return false
+  end
+  if current_verify ~= "" then
+    magi.remove_file(dir .. "/scripts/verify.sh", true)
+    magi.remove_file(dir .. "/scripts", true)
+  end
+  -- Remove only empty directories. Preserve resources added after publication.
+  magi.remove_file(dir, true)
   magi.store_set("managed_skill_snapshot:" .. magi.workdir() .. ":" .. slug, "")
   magi.store_set("managed_verify_snapshot:" .. magi.workdir() .. ":" .. slug, "")
   -- 인덱스·사용실적·망각시계에서도 제거 — 시계를 남기면 같은 이름으로 재생성된 스킬이
@@ -1522,7 +1619,7 @@ local function prune_stale()
   for line in string.gmatch(idx, "[^\n]+") do
     local slug = string.match(line, "^([^\t]*)\t")
     if slug then
-      local path = SKILLS_DIR .. "/" .. slug .. "/SKILL.md"
+      local path = skill_root(slug) .. "/" .. slug .. "/SKILL.md"
       local body = magi.read_file(path)
       if body and string.find(body, ENGRAM_MARKER, 1, true) then -- engram-owned only
         local ld = to_days(lastused[slug])
@@ -1535,17 +1632,17 @@ local function prune_stale()
         elseif (today - ld) >= cutoff then
           local snapshot = magi.store_get("managed_skill_snapshot:" .. magi.workdir() .. ":" .. slug)
           local verify_snapshot = magi.store_get("managed_verify_snapshot:" .. magi.workdir() .. ":" .. slug)
-          local current_verify = magi.read_file(SKILLS_DIR .. "/" .. slug .. "/scripts/verify.sh") or ""
+          local current_verify = magi.read_file(skill_root(slug) .. "/" .. slug .. "/scripts/verify.sh") or ""
           if (snapshot and snapshot ~= "" and snapshot ~= body)
             or (verify_snapshot and current_verify ~= verify_snapshot) then
             magi.log("engram: edited skill preserved instead of archiving: " .. slug)
           else
-          magi.write_file(SKILLS_DIR .. "/.archive/" .. slug .. "/SKILL.md", body)
+          magi.write_file(skill_root(slug) .. "/.archive/" .. slug .. "/SKILL.md", body)
           -- 부속 스크립트도 함께 — 본문만 옮기면 verify.sh가 고아로 남는다.
-          local verify = magi.read_file(SKILLS_DIR .. "/" .. slug .. "/scripts/verify.sh")
+          local verify = magi.read_file(skill_root(slug) .. "/" .. slug .. "/scripts/verify.sh")
           if verify and verify ~= "" then
-            magi.write_file(SKILLS_DIR .. "/.archive/" .. slug .. "/scripts/verify.sh", verify)
-            magi.remove_file(SKILLS_DIR .. "/" .. slug .. "/scripts/verify.sh")
+            magi.write_file(skill_root(slug) .. "/.archive/" .. slug .. "/scripts/verify.sh", verify)
+            magi.remove_file(skill_root(slug) .. "/" .. slug .. "/scripts/verify.sh")
           end
           magi.remove_file(path)
           if managed_payload("skill:" .. slug) then
@@ -1993,7 +2090,8 @@ local function run_reflection(trigger_reason, explicit, compaction_summary)
           query = it.text, kind = "memory", state = "active",
           limit = 4, min_similarity = 0.20,
         }
-        if type(hits) == "table" then
+        if type(hits) ~= "table" then return "engram: reflection 미완료 — 기억 조회 실패" end
+        do
           skip = already_recorded(it, hits)
           for _, h in ipairs(hits) do
             if type(h) == "table" and h.object_id and remaining > 256 then
@@ -2148,26 +2246,33 @@ local function run_dream(origin, reason)
   origin = origin or "manual"
   reason = reason or "manual"
   prune_stale()
+  local function incomplete(reason)
+    magi.store_set("dream_dirty_v1:" .. magi.workdir(), "1")
+    magi.store_set("dream_failed_epoch_v1:" .. magi.workdir(), tostring(epoch_of(magi.time()) or 0))
+    return "engram: dream 분석 미완료 — " .. reason
+  end
   if type(magi.search_experience) ~= "function" then
-    return "engram: dream 완료 (경험 검색 브리지 비활성)"
+    return incomplete("경험 검색 브리지 비활성")
   end
 
   -- 트리거별 실행 범위 분리: backlog_overflow인 경우 인박스 배치 소화 우선
   if origin == "pressure" and reason == "backlog_overflow" then
     run_reflection("pressure_backlog", false)
+    if reflection_backlog_count() > 0 then return incomplete("회고 대기 항목 남음") end
   end
 
-  local all = magi.search_experience{
+  local all, related = magi.search_experience{
+    snapshot = true,
     query = "",
     kind = "memory",
     state = "active",
-    limit = 200,
+    limit = 0, -- enumerate all active records before checkpointing
     min_similarity = 0,
   }
-  if type(all) ~= "table" or #all == 0 then
-    if type(all) == "table" then
-      magi.store_set("dream_dirty_v1:" .. magi.workdir(), "0")
-    end
+  if type(all) ~= "table" then return incomplete("기억 목록 조회 실패") end
+  related = related or magi.search_experience
+  if #all == 0 then
+    magi.store_set("dream_dirty_v1:" .. magi.workdir(), "0")
     return "engram: dream 완료 (활성 기억 0건, LLM 0회 호출)"
   end
 
@@ -2197,10 +2302,9 @@ local function run_dream(origin, reason)
           links = rec.links,
         }
         local ok, new_rev = enqueue_managed_object(rec.object_id, rec.revision, payload)
-        if ok then
-          expired_n = expired_n + 1
-          if new_rev and new_rev ~= "" then rec.revision = new_rev end
-        end
+        if not ok then return incomplete("기억 저장 실패") end
+        expired_n = expired_n + 1
+        if new_rev and new_rev ~= "" then rec.revision = new_rev end
       else
         local sessions = {}
         if type(rec.evidence) == "table" then
@@ -2230,10 +2334,9 @@ local function run_dream(origin, reason)
             links = rec.links,
           }
           local ok, new_rev = enqueue_managed_object(rec.object_id, rec.revision, payload)
-          if ok then
-            promoted_n = promoted_n + 1
-            if new_rev and new_rev ~= "" then rec.revision = new_rev end
-          end
+          if not ok then return incomplete("기억 저장 실패") end
+          promoted_n = promoted_n + 1
+          if new_rev and new_rev ~= "" then rec.revision = new_rev end
         end
         active_records[#active_records + 1] = rec
       end
@@ -2301,11 +2404,10 @@ local function run_dream(origin, reason)
         links = rec.links,
       }
       local ok, new_rev = enqueue_managed_object(rec.object_id, rec.revision, payload)
-      if ok then
-        core_chars = core_chars - (rec._core_cost or 0)
-        demoted_n = demoted_n + 1
-        if new_rev and new_rev ~= "" then rec.revision = new_rev end
-      end
+      if not ok then return incomplete("기억 저장 실패") end
+      core_chars = core_chars - (rec._core_cost or 0)
+      demoted_n = demoted_n + 1
+      if new_rev and new_rev ~= "" then rec.revision = new_rev end
     end
   end
 
@@ -2340,83 +2442,75 @@ local function run_dream(origin, reason)
     return false
   end
 
-  if origin == "pressure" and core_chars > CORE_DREAM_TARGET then
-    -- Pressure 모드: 남은 코어 항목들을 유사도 기준 또는 인접 클러스터로 묶어 고밀도 축약
-    for _, rec in ipairs(active_records) do
-      if tostring(rec.tier or "") == "core" and not visited[rec.object_id] then
-        local q = tostring(rec.description or "") .. " " .. tostring(rec.text or "")
-        local sim_hits = magi.search_experience{
-          query = q,
-          kind = "memory",
-          state = "active",
-          limit = 4,
-          min_similarity = 0.65,
-        }
-        local group = { rec }
+  -- Bound the discovery pass as well as the model calls. A singleton
+  -- has finished its search even when no model work was needed.
+  local pressure = origin == "pressure" and core_chars > CORE_DREAM_TARGET
+  local function dream_line(m)
+    return "- id=" .. tostring(m.object_id)
+      .. " status=" .. tostring(m.status or "observed")
+      .. " tier=" .. tostring(m.tier or "reference")
+      .. " desc=" .. tostring(m.description or "")
+      .. " :: " .. tostring(m.text or "")
+  end
+  local prompt_limit = 12000
+  local oversized = 0
+  local scanned, pending = 0, 0
+  local deadline = now_epoch + 120
+  for _, rec in ipairs(active_records) do
+    if not visited[rec.object_id] and (not pressure or rec.tier == "core") then
+      -- Reserve the cluster header. Never authorize edits from an excerpt.
+      local size = #dream_line(rec) + 32
+      -- Lifetime checks have already run. Keep an oversized record intact
+      -- and searchable. Retrying the same immutable size cannot help.
+      if size > prompt_limit then
+        oversized = oversized + 1
         visited[rec.object_id] = true
-        if type(sim_hits) == "table" then
-          for _, h in ipairs(sim_hits) do
-            if type(h) == "table" and h.object_id and h.object_id ~= rec.object_id and not visited[h.object_id] and by_id[h.object_id] then
-              if tostring(by_id[h.object_id].tier or "") == "core" and have_compatible_areas(rec, by_id[h.object_id]) then
-                visited[h.object_id] = true
-                group[#group + 1] = by_id[h.object_id]
-              end
-            end
+      elseif #clusters >= 4 or (scanned > 0 and (epoch_of(magi.time()) or 0) >= deadline - 60) then
+        pending = pending + 1
+      else
+        local sim_hits = related{
+          query = tostring(rec.description or "") .. " " .. tostring(rec.text or ""),
+          kind = "memory", state = "active", limit = pressure and 4 or 6,
+          min_similarity = pressure and 0.65 or 0.82,
+        }
+        if type(sim_hits) ~= "table" then return incomplete("관련 기억 조회 실패") end
+        local group = {rec}
+        visited[rec.object_id] = true
+        for _, h in ipairs(sim_hits) do
+          local other = by_id[h.object_id]
+          if other and not visited[h.object_id] and (not pressure or other.tier == "core")
+              and have_compatible_areas(rec, other) and size + 1 + #dream_line(other) <= prompt_limit then
+            size = size + 1 + #dream_line(other)
+            visited[h.object_id] = true
+            group[#group+1] = other
           end
         end
-        if #group >= 2 then
-          clusters[#clusters + 1] = group
+        if #group >= 2 or (not pressure and rec.status == "conflicted") then
+          clusters[#clusters+1] = group
+        else
+          completed_records[rec.object_id] = tostring(rec.revision or "")
         end
-      end
-    end
-  else
-    for _, rec in ipairs(active_records) do
-      if not visited[rec.object_id] then
-        local q = tostring(rec.description or "") .. " " .. tostring(rec.text or "")
-        local sim_hits = magi.search_experience{
-          query = q,
-          kind = "memory",
-          state = "active",
-          limit = 6,
-          min_similarity = 0.82,
-        }
-        local group = { rec }
-        visited[rec.object_id] = true
-        if type(sim_hits) == "table" then
-          for _, h in ipairs(sim_hits) do
-            if type(h) == "table" and h.object_id and h.object_id ~= rec.object_id and not visited[h.object_id] and by_id[h.object_id] then
-              if have_compatible_areas(rec, by_id[h.object_id]) then
-                visited[h.object_id] = true
-                group[#group + 1] = by_id[h.object_id]
-              end
-            end
-          end
-        end
-        if #group >= 2 or tostring(rec.status or "") == "conflicted" then
-          clusters[#clusters + 1] = group
+        scanned = scanned + 1
+        if scanned % 16 == 0 and not magi.store_set(progress_key, completed_records) then
+          return incomplete("검색 진행 상황 저장 실패")
         end
       end
     end
   end
-
-  local model_calls, deferred, analysis_failed = 0, 0, false
-  local deadline = now_epoch + 120
+  if not magi.store_set(progress_key, completed_records) then return incomplete("검색 진행 상황 저장 실패") end
+  local model_calls, deferred, analysis_failed = 0, pending, false
   for ci, grp in ipairs(clusters) do
     if model_calls >= 4 or (model_calls > 0 and (epoch_of(magi.time()) or 0) >= deadline) then
-      deferred = #clusters - ci + 1
+      deferred = pending + #clusters - ci + 1
       break
     end
     local lines, allowed = { "[클러스터 " .. ci .. "]" }, {}
     for _, m in ipairs(grp) do
       allowed[m.object_id] = ci
-      lines[#lines + 1] = "- id=" .. tostring(m.object_id)
-        .. " status=" .. tostring(m.status or "observed")
-        .. " tier=" .. tostring(m.tier or "reference")
-        .. " desc=" .. tostring(m.description or "")
-        .. " :: " .. tostring(m.text or "")
+      lines[#lines + 1] = dream_line(m)
     end
     local prompt = table.concat(lines, "\n")
-    if #prompt <= 12000 then
+    if #prompt <= prompt_limit then
       model_calls = model_calls + 1
       local system = origin == "pressure" and DREAM_PRESSURE_PROMPT or DREAM_PROMPT
       local raw, err = magi.analyze{ system = system, text = prompt, model = magi.store_get("sidecar_model"), label = "dream" }
@@ -2500,10 +2594,12 @@ local function run_dream(origin, reason)
         analysis_failed, deferred = true, #clusters - ci + 1
         break
       end
-      magi.store_set("dream_failed_epoch_v1:" .. magi.workdir(), "0")
+    else
+      deferred = deferred + 1
+      magi.log("engram: 분석 크기 초과 — 원문 보존")
     end
   end
-  if not analysis_failed and deferred == 0 then magi.store_set(progress_key, {}) end
+
 
   -- 최종 수축 계약 검증 (Contract Guarantee: 1,920자 이하 필수 보장)
   if origin == "pressure" and core_chars > CORE_DREAM_TARGET then
@@ -2526,22 +2622,26 @@ local function run_dream(origin, reason)
           links = rec.links,
         }
         local ok, new_rev = enqueue_managed_object(rec.object_id, rec.revision, payload)
-        if ok then
-          core_chars = core_chars - (rec._core_cost or 0)
-          demoted_n = demoted_n + 1
-          if new_rev and new_rev ~= "" then rec.revision = new_rev end
-        end
+        if not ok then return incomplete("기억 저장 실패") end
+        core_chars = core_chars - (rec._core_cost or 0)
+        demoted_n = demoted_n + 1
+        if new_rev and new_rev ~= "" then rec.revision = new_rev end
       end
     end
   end
 
+  if analysis_failed then return incomplete("분석 또는 저장 실패") end
+  if deferred == 0 then
+    if not magi.store_set(progress_key, {}) then return incomplete("진행 상황 초기화 실패") end
+    magi.store_set("dream_failed_epoch_v1:" .. magi.workdir(), "0")
+  end
   local summary = string.format(
-    "engram: dream %s (오리진=%s, 사유=%s, 만료=%d, 승격=%d, 코어강등=%d, 클러스터병합=%d, LLM호출=%d, 보류=%d, 최종코어=%d자)",
-    analysis_failed and "분석 미완료" or "완료", tostring(origin), tostring(reason),
-    expired_n, promoted_n, demoted_n, merged_n, model_calls, deferred, core_chars
+    "engram: dream %s (오리진=%s, 사유=%s, 만료=%d, 승격=%d, 코어강등=%d, 클러스터병합=%d, LLM호출=%d, 보류=%d, 크기 초과로 병합 제외=%d, 최종코어=%d자)",
+    deferred > 0 and "분석 미완료" or "완료", tostring(origin), tostring(reason),
+    expired_n, promoted_n, demoted_n, merged_n, model_calls, deferred, oversized, core_chars
   )
-  if not analysis_failed and deferred == 0 then magi.store_set("dream_last_date_v1:" .. magi.workdir(), string.sub(magi.time(), 1, 10)) end
-  magi.store_set("dream_dirty_v1:" .. magi.workdir(), (analysis_failed or deferred > 0) and "1" or "0")
+  if deferred == 0 then magi.store_set("dream_last_date_v1:" .. magi.workdir(), string.sub(magi.time(), 1, 10)) end
+  magi.store_set("dream_dirty_v1:" .. magi.workdir(), deferred > 0 and "1" or "0")
   magi.store_set("pressure_last_chars_v1:" .. magi.workdir(), tostring(core_chars))
   magi.log(summary)
   notify_knowledge_change()
@@ -2607,7 +2707,7 @@ local function check_memory_pressure()
       query = "",
       kind = "memory",
       state = "active",
-      limit = 200,
+      limit = 0, -- enumerate all active records before checkpointing
       min_similarity = 0,
     }
     if type(cores) == "table" then
@@ -2754,6 +2854,82 @@ magi.on("idle", function()
   end
   maybe_idle_dream()
 end)
+
+-- Explicit, additive import. A stable operation key makes replay after a
+-- crash a receipt lookup even if the imported memory was later withdrawn.
+local function migrate_memories()
+  local state = managed_state()
+  local hits = magi.search_experience{query="", kind="memory", limit=0}
+  if not state or type(hits) ~= "table" then return "engram: 이관 미완료 — 기억 목록 조회 실패" end
+  local seen, linked = {}, {}
+  for _, hit in ipairs(hits) do seen[hit.text] = hit.object_id end
+  for key in pairs(state.links) do
+    if key:sub(1,7) == "lesson:" then linked[key:sub(8)] = true end
+  end
+  local imported, skipped, failed = 0, 0, 0
+  local function import(text, flat)
+    if not text then failed = failed + 1 return end
+    text = text:gsub("^%s+", ""):gsub("%s+$", "")
+    local id = "legacy_" .. magi.sha256(text)
+    if text == "" or seen[text] == id or (not flat and seen[text]) then skipped = skipped + 1 return end
+    local receipt = magi.apply_experience{
+      object_id=id, operation_id=id, observation_id=id, kind="memory", state="active",
+      text=text, status="observed", host_outcome="unverified",
+    }
+    if receipt then
+      seen[text] = id
+      imported = imported + 1
+      magi.store_set("dream_dirty_v1:" .. magi.workdir(), "1")
+    else
+      failed = failed + 1
+    end
+  end
+  local active = split_ledger(magi.read_file(SUMMARY))
+  local outcomes = {["✅ 성공"]="success", ["❌ 실패"]="fail", ["⚠️ 부분"]="partial"}
+  for line in active:gmatch("[^\n]+") do
+    local c = ledger_cells(line)
+    if c then
+      if linked[line] or not outcomes[c[6]] then
+        skipped = skipped + 1
+      else
+        local text = "[" .. c[3] .. "] " .. c[4] .. " — " .. c[5] .. " → " .. outcomes[c[6]] .. ": " .. c[7]
+        import((text:gsub("\\|","|")), false)
+      end
+    end
+  end
+  local dir = ".magi/experience/memories"
+  for _, name in ipairs(magi.list_files(dir) or {}) do
+    if name:match("%.md$") then import(magi.read_file(dir .. "/" .. name), true) end
+  end
+  if imported > 0 then notify_knowledge_change() end
+  return string.format("engram: 이관 %s — 확인 %d건, 제외 %d건, 실패 %d건", failed == 0 and "완료" or "미완료", imported, skipped, failed)
+end
+
+magi.register_command{
+  name="engram-migrate",
+  description="기존 교훈 원장의 활성 행과 프로젝트 기억 파일을 원본 보존 후 관리 기억으로 가져옵니다.",
+  execute=migrate_memories,
+}
+
+magi.register_command{
+  name="engram-summary",
+  description="활성 관리 기억을 새 Markdown 파일로 내보냅니다.",
+  execute=function()
+    local hits = magi.search_experience{query="", kind="memory", limit=0}
+    if type(hits) ~= "table" then return "engram: 기억 목록 조회 실패" end
+    local lines = {"# 프로젝트 기억", ""}
+    for _, hit in ipairs(hits) do
+      lines[#lines+1] = "## " .. hit.object_id .. " (" .. hit.status .. ")"
+      lines[#lines+1] = ""
+      lines[#lines+1] = (hit.text:gsub("\n", "\n    "):gsub("^", "    "))
+      lines[#lines+1] = ""
+    end
+    local path = ".magi/exports/engram-" .. magi.nonce() .. ".md"
+    local ok, err = magi.write_file(path, table.concat(lines, "\n"), true)
+    if not ok then return "engram: 내보내기 실패 — " .. tostring(err) end
+    return "engram: 기억 " .. #hits .. "건 — " .. path
+  end,
+}
 
 magi.register_command{
   name = "engram-reflect",

@@ -92,39 +92,38 @@ func (a *App) loadSkills(workdir string) []port.Skill {
 			skills = append(skills, port.Skill{Name: name, Description: desc, Body: text, Priority: skillPriority(text), Observations: frontmatterObserved(text)})
 		}
 	}
-	// skill-creator layout: .claude/skills/<slug>/SKILL.md, description in frontmatter.
-	if entries, err := os.ReadDir(claudeDir); err == nil {
-		for _, e := range entries {
-			if !e.IsDir() || seen[e.Name()] {
-				continue
+	// Both authored and learned packages may bundle scripts and references.
+	for _, packageDir := range []string{claudeDir, learnedDir} {
+		if entries, err := os.ReadDir(packageDir); err == nil {
+			for _, e := range entries {
+				if !e.IsDir() || seen[e.Name()] {
+					continue
+				}
+				if strings.HasPrefix(e.Name(), ".") {
+					continue // dot-dirs are not skills (e.g. .archive/ holds pruned skills)
+				}
+				data, err := os.ReadFile(filepath.Join(packageDir, e.Name(), "SKILL.md"))
+				if err != nil {
+					continue
+				}
+				text := strings.TrimSpace(string(data))
+				if text == "" {
+					continue
+				}
+				skill := port.Skill{Name: e.Name(), Body: text, Description: frontmatterDescription(text), Priority: skillPriority(text), Observations: frontmatterObserved(text)}
+				if packageDir == learnedDir {
+					learned, ok := discoveredExperienceSkill(e.Name(), text)
+					if !ok {
+						continue
+					}
+					skill = learned
+				}
+				seen[e.Name()] = true
+				if manifest := skillResources(filepath.Join(packageDir, e.Name())); manifest != "" {
+					skill.Body += "\n\n" + manifest
+				}
+				skills = append(skills, skill)
 			}
-			if strings.HasPrefix(e.Name(), ".") {
-				continue // dot-dirs are not skills (e.g. .archive/ holds pruned skills)
-			}
-			data, err := os.ReadFile(filepath.Join(claudeDir, e.Name(), "SKILL.md"))
-			if err != nil {
-				continue
-			}
-			text := strings.TrimSpace(string(data))
-			if text == "" {
-				continue
-			}
-			seen[e.Name()] = true
-			// A skill-creator skill may bundle auxiliary files (scripts/,
-			// references/, assets/) that SKILL.md references by relative path.
-			// The body alone strands those references — the model has no idea
-			// where the skill lives — so append a resource manifest with the
-			// absolute skill dir and its file list.
-			if manifest := skillResources(filepath.Join(claudeDir, e.Name())); manifest != "" {
-				text += "\n\n" + manifest
-			}
-			skills = append(skills, port.Skill{
-				Name:         e.Name(),
-				Description:  frontmatterDescription(text),
-				Body:         text,
-				Priority:     skillPriority(text),
-				Observations: frontmatterObserved(text),
-			})
 		}
 	}
 	for _, learned := range []string{learnedDir, experienceDir} {

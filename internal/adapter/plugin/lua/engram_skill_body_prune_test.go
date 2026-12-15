@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	expgit "github.com/sayaya1090/magi/internal/adapter/experience/git"
 	"github.com/sayaya1090/magi/internal/adapter/tool/builtin"
 )
 
@@ -19,7 +20,7 @@ func TestEngramFactsOmitsSkillsByDefault(t *testing.T) {
 	fa := &fakeAnalyzer{
 		reply: `{"lesson":null,"skill":null}`,
 	}
-	h := NewHostWithConfig(HostConfig{
+	h := NewHostWithConfig(HostConfig{Experience: expgit.New(t.TempDir()),
 		ToolSink:   builtin.NewRegistry(),
 		ContextReg: &fakeContextReg{},
 		Analyzer:   fa,
@@ -80,7 +81,7 @@ func TestEngramSkillsDigestSeparatesListAndSelectedBodies(t *testing.T) {
 	fa := &fakeAnalyzer{
 		reply: `{"lesson":null,"skill":null}`,
 	}
-	h := NewHostWithConfig(HostConfig{
+	h := NewHostWithConfig(HostConfig{Experience: expgit.New(t.TempDir()),
 		ToolSink:   builtin.NewRegistry(),
 		ContextReg: &fakeContextReg{},
 		Analyzer:   fa,
@@ -182,7 +183,7 @@ func TestEngramSkillUpdateRejectedWithoutBody(t *testing.T) {
 	fa := &fakeAnalyzer{
 		reply: `{"lesson":{"task":"t","approach":"a","outcome":"success","lesson":"l"},"skill":{"name":"legacy_skill","description":"overwritten desc","technique":"OVERWRITTEN_TECHNIQUE"}}`,
 	}
-	h := NewHostWithConfig(HostConfig{
+	h := NewHostWithConfig(HostConfig{Experience: expgit.New(t.TempDir()),
 		ToolSink:   builtin.NewRegistry(),
 		ContextReg: &fakeContextReg{},
 		Analyzer:   fa,
@@ -244,7 +245,7 @@ func TestEngramNewSkillAllowedEvenWithoutPriorBody(t *testing.T) {
 	fa := &fakeAnalyzer{
 		reply: `{"lesson":{"task":"t","approach":"a","outcome":"success","lesson":"l"},"skill":{"name":"brand_new_skill","description":"new skill desc","technique":"NEW_SKILL_TECHNIQUE"}}`,
 	}
-	h := NewHostWithConfig(HostConfig{
+	h := NewHostWithConfig(HostConfig{Experience: expgit.New(t.TempDir()),
 		ToolSink:   builtin.NewRegistry(),
 		ContextReg: &fakeContextReg{},
 		Analyzer:   fa,
@@ -268,7 +269,7 @@ func TestEngramNewSkillAllowedEvenWithoutPriorBody(t *testing.T) {
 	})
 	h.DrainEvents(5 * time.Second)
 
-	skillFile := filepath.Join(wd, ".claude", "skills", "brand_new_skill", "SKILL.md")
+	skillFile := filepath.Join(wd, ".magi", "skills", "learned", "brand_new_skill", "SKILL.md")
 	b, err := os.ReadFile(skillFile)
 	if err != nil {
 		t.Fatalf("brand_new_skill was not created: %v; logs:\n%s", err, log.String())

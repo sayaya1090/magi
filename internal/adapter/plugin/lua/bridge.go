@@ -1721,8 +1721,8 @@ func (p *plugin) bridgeFinish(L *lua.LState) int {
 	return 1
 }
 
-// magi.remove_file(rel) → true (or nil, err). Deletes a file or directory
-// (recursively) inside the workdir — the undo half of a plugin that writes
+// magi.remove_file(rel, nonRecursive?) → true (or nil, err). Pass true to
+// preserve non-empty directories when undoing generated files and related
 // artifacts (e.g. engram retracting a just-saved skill). Same fs:write grant
 // and workdir confinement as write_file.
 func (p *plugin) bridgeRemoveFile(L *lua.LState) int {
@@ -1734,7 +1734,11 @@ func (p *plugin) bridgeRemoveFile(L *lua.LState) int {
 	if !p.perms.allowFSWrite(rel) {
 		return fail(L, "permission denied: fs:write "+rel)
 	}
-	if err := os.RemoveAll(abs); err != nil {
+	remove := os.RemoveAll
+	if L.OptBool(2, false) {
+		remove = os.Remove
+	}
+	if err := remove(abs); err != nil {
 		return fail(L, err.Error())
 	}
 	L.Push(lua.LTrue)

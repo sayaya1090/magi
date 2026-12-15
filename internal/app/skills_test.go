@@ -158,12 +158,14 @@ func TestExperienceSkillsShareTheWorkspaceCatalog(t *testing.T) {
 	r.put(t, ".magi/experience/skills/shared.md", []byte("Learned duplicate\n\nDo something else."))
 	r.put(t, ".magi/skills/learned/learned.md", []byte("---\ndescription: Learn from recovery\nobserved: 2\n---\nUse the recovery trace."))
 	r.put(t, ".magi/experience/skills/learned.md", []byte("Older copy\n\nDo something else."))
+	r.put(t, ".magi/skills/learned/restricted_package/SKILL.md", []byte("---\ndescription: For ops\nagent-groups: [ops]\n---\nPrivate procedure."))
+	r.put(t, ".magi/skills/learned/package/SKILL.md", []byte("---\ndescription: Learned package\n---\nBundle procedure."))
 	r.put(t, ".magi/experience/skills/restricted.md", []byte("---\ndescription: Restricted\nagent-groups: [ops]\n---\nGroup procedure."))
 	r.put(t, ".claude/skills/older/SKILL.md", []byte("---\ndescription: Authored older skill\n---\nUse the bundle."))
 	r.put(t, ".magi/experience/skills/older.md", []byte("Learned duplicate\n\nDo something else."))
 
 	catalog := renderSkillBlock(r.a.Skills(r.s.Workdir))
-	if strings.Count(catalog, "learned:") != 1 || !strings.Contains(catalog, "learned: [workspace experience, observations: 2] Learn from recovery") ||
+	if !strings.Contains(catalog, "package: [workspace experience] Learned package") || strings.Count(catalog, "learned:") != 1 || !strings.Contains(catalog, "learned: [workspace experience, observations: 2] Learn from recovery") ||
 		!strings.Contains(catalog, "shared: Authored") || !strings.Contains(catalog, "older: Authored older skill") ||
 		strings.Contains(catalog, "restricted") || strings.Contains(catalog, "Learned duplicate") {
 		t.Fatalf("unexpected unified skill catalog: %s", catalog)

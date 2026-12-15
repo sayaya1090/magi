@@ -32,7 +32,7 @@ func TestProbeEngramCorrectsALessonInPlace(t *testing.T) {
 
 	log := &syncLog{}
 	fa := &fakeAnalyzer{reply: `{"lesson":{"task":"포트 해제","approach":"pkill -f server","outcome":"fail","lesson":"pkill -f는 자기 자신까지 죽인다 — port_owner로 pid를 집어 kill해야 한다","category":"디버깅","replaces":1},"skill":null}`}
-	h := NewHostWithConfig(HostConfig{
+	h := NewHostWithConfig(HostConfig{PluginConfigs: map[string]map[string]any{"engram": {"legacy_ledger": true}},
 		ToolSink:   builtin.NewRegistry(),
 		ContextReg: &fakeContextReg{},
 		Analyzer:   fa,

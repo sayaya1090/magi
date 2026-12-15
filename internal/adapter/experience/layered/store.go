@@ -444,7 +444,7 @@ func (s *Store) ImportLegacySkill(ctx context.Context, skill port.Skill) error {
 
 func (s *Store) SearchManagedExperience(ctx context.Context, query, kind string, minSim float64, limit int) ([]port.ManagedRecordSummary, error) {
 	if s.project == nil {
-		return nil, nil
+		return nil, fmt.Errorf("project experience store is not configured")
 	}
 	return s.project.SearchManagedExperience(ctx, query, kind, minSim, limit)
 }
@@ -508,4 +508,11 @@ func embedForRank(ctx context.Context, emb Embedder, chunks []string, query stri
 		return nil, fmt.Errorf("asked for 1 query embedding and got %d", len(q))
 	}
 	return append(docs, q[0]), nil
+}
+
+func (s *Store) RankManagedSnapshot(ctx context.Context, rows []port.ManagedRecordSummary, query string, minSim float64, limit int) ([]port.ManagedRecordSummary, error) {
+	if s.project == nil {
+		return nil, fmt.Errorf("project experience store is not configured")
+	}
+	return s.project.RankManagedSnapshot(ctx, rows, query, minSim, limit)
 }
