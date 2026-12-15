@@ -1227,9 +1227,10 @@ func TestHandedOverWorkWaitsBehindThePerson(t *testing.T) {
 	// than a block.
 	ar.work.setPersonWaiting(false)
 	ar.taking.startNext(context.Background())
-	if n := sent(); n != 1 {
-		t.Errorf("with the person's queue empty, the piece did not start (%d started)", n)
-	}
+	// Either this call or the drain goroutine (handover.run) may take the piece: both are woken
+	// by the same change, and the drain can win and still be on its way to Submit when we look.
+	// The order is what is being tested, not which of the two started it, so wait for it.
+	until(t, "the piece to start once the person's queue is empty", func() bool { return sent() == 1 })
 }
 
 func TestTwoReadOnlyQuestionsDoNotShareAnAnswer(t *testing.T) {
