@@ -187,7 +187,8 @@ const panelCloseAsk = "── ACROSS THE WALKS ──\n" +
 	"round — that is the churn the rules forbid;\n" +
 	"- a BLOCKED item is re-checked here, not taken on trust: it stands only if a tool result in the record " +
 	"shows the absence, the search covered the whole workspace and the obvious variants and alternatives, " +
-	"the thing missing is one the task presupposed rather than one it asked for, the report says plainly it " +
+	"the agent has no means left to produce or obtain the thing missing (a tool result shows the means " +
+	"refused, or the run waits on another person), whatever the task asked for, the report says plainly it " +
 	"was not done, and nothing was invented or overwritten to fill the gap. If any lens marked the same item " +
 	"UNSATISFIED and named an avenue still untried, or you can name one yourself from what the tools " +
 	"returned, the item is open → continue, and name that avenue;\n" +
@@ -198,13 +199,15 @@ const panelCloseAsk = "── ACROSS THE WALKS ──\n" +
 	"costs a turn, a wrong done costs the task.\n" +
 	"Reply with ONLY this JSON object, no prose, no code fence:\n" +
 	`{"rationale":"what decides it: the walk item and whose lens, or the contradiction/gap/implausible value",` +
-	`"decision":"done|continue","feedback":"what must happen next (only if continue)"}`
+	`"decision":"done|continue","feedback":"what must happen next (only if continue)",` +
+	`"needs_person":"only if continue AND what is missing is something only the person can supply; otherwise empty"}`
 
 // panelClose is the round's own conclusion, separate from its three verdicts.
 type panelClose struct {
-	Decision  council.Decision
-	Rationale string
-	Feedback  string
+	Decision    council.Decision
+	Rationale   string
+	Feedback    string
+	NeedsPerson string
 }
 
 // closeReply is the second call's answer. `rationale` leads and `decision` follows it, for the
@@ -213,6 +216,8 @@ type closeReply struct {
 	Rationale jsonx.Text `json:"rationale"`
 	Decision  jsonx.Text `json:"decision"`
 	Feedback  jsonx.Text `json:"feedback"`
+	// NeedsPerson: see memberReply. The close follows the same rule as the members.
+	NeedsPerson jsonx.Text `json:"needs_person"`
 }
 
 // closeOf reads the round's conclusion. An absent or unreadable one is NOT a done: it is nothing at
@@ -232,9 +237,10 @@ func closeOf(text string) panelClose {
 		dec, known := decisionWord(strings.TrimSpace(string(r.Decision)))
 		if known {
 			return panelClose{
-				Decision:  dec,
-				Rationale: strings.TrimSpace(string(r.Rationale)),
-				Feedback:  strings.TrimSpace(string(r.Feedback)),
+				Decision:    dec,
+				Rationale:   strings.TrimSpace(string(r.Rationale)),
+				Feedback:    strings.TrimSpace(string(r.Feedback)),
+				NeedsPerson: needsPersonOf(dec, string(r.NeedsPerson)),
 			}
 		}
 	}

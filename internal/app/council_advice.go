@@ -603,8 +603,14 @@ func (a *App) noteUnjudged(sid session.SessionID, d council.Deliberation) string
 		"verdict. Do not change the work on this account; declare completion again.", silent)
 }
 
-// onlyThePersonCan returns what the council says only the person can supply, when a majority of the
-// members who voted says so AND a person can be asked in this run. Empty otherwise.
+// onlyThePersonCan returns what the council says only the person can supply, when no voice asking
+// to continue names work the agent can still do AND a person can be asked in this run. Empty
+// otherwise.
+//
+// The voices are the members that voted continue and the closing call when it said continue. A
+// majority was the wrong measure: two done and one continue that names only the person left
+// nothing for the agent, yet the turn was turned back as if there were (#253). One continue that
+// names agent work, from anyone, keeps the ordinary rejection.
 //
 // A rejection is a message to the agent, and when the gap is a file the workspace does not have or a
 // decision that belongs to somebody else, the agent cannot act on it: measured live (2026-09-27),
@@ -619,18 +625,8 @@ func (a *App) onlyThePersonCan(d council.Deliberation) string {
 	if _, ok := a.tools.Get("ask_user"); !ok {
 		return ""
 	}
-	voters := 0
-	var needs []string
-	for _, v := range d.Verdicts {
-		if v.Silent || v.Decision == council.Abstain {
-			continue
-		}
-		voters++
-		if n := strings.TrimSpace(v.NeedsPerson); n != "" {
-			needs = append(needs, n)
-		}
-	}
-	if voters == 0 || len(needs)*2 <= voters {
+	needs := personOnlyNeeds(d)
+	if len(needs) == 0 {
 		return ""
 	}
 	var questions []string
@@ -642,6 +638,36 @@ func (a *App) onlyThePersonCan(d council.Deliberation) string {
 		}
 	}
 	return strings.Join(questions, "\n")
+}
+
+// personOnlyNeeds is the rule behind onlyThePersonCan, apart from whether anyone can be asked: the
+// needs_person of every continue voice, or nil when there is no continue voice or any of them
+// leaves needs_person empty (it is pointing at work the agent can still do).
+func personOnlyNeeds(d council.Deliberation) []string {
+	var needs []string
+	continues := 0
+	agentWork := false
+	note := func(need string) {
+		continues++
+		if n := strings.TrimSpace(need); n != "" {
+			needs = append(needs, n)
+		} else {
+			agentWork = true
+		}
+	}
+	for _, v := range d.Verdicts {
+		if v.Silent || v.Decision != council.Continue {
+			continue
+		}
+		note(v.NeedsPerson)
+	}
+	if d.CloseDecision == council.Continue {
+		note(d.CloseNeedsPerson)
+	}
+	if continues == 0 || agentWork {
+		return nil
+	}
+	return needs
 }
 
 // The rejection cap: how many times one turn's completion declarations may be turned away before

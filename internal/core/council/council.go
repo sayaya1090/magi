@@ -147,6 +147,10 @@ type Deliberation struct {
 	// the clock.
 	Close         string   `json:"close,omitempty"`
 	CloseDecision Decision `json:"closeDecision,omitempty"`
+	// CloseNeedsPerson is the closing call naming, on a continue, what only the person can supply.
+	// It joins the members needs_person under the same rule (onlyThePersonCan), so the one reader
+	// that saw all three walks can hand the turn to the person too (#253).
+	CloseNeedsPerson string `json:"closeNeedsPerson,omitempty"`
 	// Debate records a disagreement-triggered rebuttal round: nil when it did not run
 	// (unanimous vote, or debate disabled), non-nil with the before→after decisions
 	// when it did — so the otherwise-internal rebuttal is observable in the transcript.
