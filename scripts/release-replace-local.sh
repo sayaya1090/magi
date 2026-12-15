@@ -8,12 +8,14 @@
 #
 # Usage: scripts/release-replace-local.sh [--dry-run]
 #
-#   --dry-run   report what would be replaced and restarted; change nothing but the log and receipt.
+#   --dry-run   report what would be replaced and restarted; change nothing but the log and a receipt
+#               at $RELEASE_REPLACE_STATE_DIR/receipt.dry-run.json (never NERV_RECEIPT_PATH).
 #
 # Environment:
 #   NERV_VERSION              required. The released version, with or without a leading "v".
 #   NERV_CANDIDATE_SHA        recorded in the receipt.
-#   NERV_RECEIPT_PATH         receipt path (default: $RELEASE_REPLACE_STATE_DIR/receipt.json).
+#   NERV_RECEIPT_PATH         receipt path (default: $RELEASE_REPLACE_STATE_DIR/receipt.json). Its status
+#                             is "passed" or "failed": NERV counts anything but "passed" as failed.
 #   NERV_RELEASE_ID, NERV_MILESTONE_ID  recorded in the receipt.
 #   RELEASE_REPLACE_BIN                  the installed binary (default: `command -v magi`, else ~/.local/bin/magi).
 #   RELEASE_REPLACE_STATE_DIR    lock, run logs and the backup (default: ~/.local/state/magi/release-replace).
@@ -61,7 +63,13 @@ fi
 WANT="${NERV_VERSION#v}"
 SHA="${NERV_CANDIDATE_SHA:-}"
 STATE_DIR="${RELEASE_REPLACE_STATE_DIR:-$HOME/.local/state/magi/release-replace}"
-RECEIPT="${NERV_RECEIPT_PATH:-$STATE_DIR/receipt.json}"
+# NERV settles the milestone from whatever lands at NERV_RECEIPT_PATH and counts anything but
+# "passed" as failed, so a dry run never writes there.
+if ((DRY_RUN)); then
+  RECEIPT="$STATE_DIR/receipt.dry-run.json"
+else
+  RECEIPT="${NERV_RECEIPT_PATH:-$STATE_DIR/receipt.json}"
+fi
 NERV_ROOT="${RELEASE_REPLACE_NERV_ROOT:-$HOME/.nerv}"
 TIMEOUT="${RELEASE_REPLACE_TIMEOUT:-120}"
 if [[ -z "${RELEASE_REPLACE_BIN:-}" ]]; then
@@ -105,7 +113,7 @@ except OSError:
     tail = []
 with open(out, "w", encoding="utf-8") as f:
     json.dump({"release_id": rid, "milestone_id": mid, "version": ver, "sha": sha,
-               "status": status, "summary": summary, "rolled_back": rolled_back == "true",
+               "candidate_sha": sha, "status": status, "summary": summary, "rolled_back": rolled_back == "true",
                "error": err, "started_at": started, "finished_at": finished,
                "log_tail": "\n".join(tail)}, f, indent=2)
     f.write("\n")
@@ -373,4 +381,4 @@ fi
 if [[ -n "$FAILED" ]]; then
   finish 2 failed "$BINARY_NOTE; $DAEMON_NOTE" "$FAILED"
 fi
-finish 0 succeeded "$BINARY_NOTE; $DAEMON_NOTE"
+finish 0 passed "$BINARY_NOTE; $DAEMON_NOTE"
