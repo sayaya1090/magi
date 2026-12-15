@@ -67,6 +67,13 @@ func (a *App) applyInterjectRoute(ctx context.Context, sid session.SessionID, ro
 	}
 	a.consumeInterjectByID(ctx, sid, msgID)
 	if route == "redirect" {
+		// The goal changed, so whatever was folded into the old one goes with it. A message folded
+		// in at the turn start shared that task; claiming it answered at the finish would say the
+		// turn did work the person just set aside, and keeping it in the transcript as a live steer
+		// left the agent and the council judging against both (#254). It is not re-queued: it was
+		// set aside together with the task it had joined.
+		a.takeFolded(sid)
+		a.injectRedirectNotice(ctx, sid, interject)
 		reground()
 	} else {
 		a.injectSteerConstraint(ctx, sid, interject)
@@ -102,7 +109,9 @@ func (a *App) noteInterjection(sid session.SessionID, turnTask, msgID, interject
 			clipSpec(turnTask, 800) + "\n\n" +
 			"Keep working on the current task; do not switch away from it. If — and only if — you are confident the new " +
 			"request should change your direction NOW, or be folded into the current task, call route_interjection " +
-			"(action \"redirect\" or \"append\") with a one-line reason. When unsure, do nothing and it stays queued.\n\n" +
+			"(action \"redirect\" or \"append\") with a one-line reason. When unsure, do nothing and it stays queued. " +
+			"A request that sets aside or cancels the current work (\"drop that, just do X\") is a redirect, never an " +
+			"append: an append keeps the set-aside work in what this turn is judged against.\n\n" +
 			"If you simply ANSWER it in your reply — a question you can settle in a sentence, without changing what " +
 			"you are doing — say so with route_interjection action \"answered\". Otherwise it stays queued and gets " +
 			"handled a second time after this task, and the user keeps seeing it marked as waiting while you have " +
@@ -228,6 +237,8 @@ const startTriageSystem = "A user message has been waiting since before the task
 	"into that task and carried out with it.\n" +
 	"- If it is SEPARATE work, call route_interjection with action \"queue\". It stays waiting and runs as its own " +
 	"turn after this one.\n" +
+	"- If the task about to start sets aside, cancels or replaces earlier work (\"drop that, just do X\"), a message " +
+	"waiting from before it does NOT belong with it: never append it, choose queue.\n" +
 	"Do NOT do the work here. When unsure between append and queue, choose queue: a task the user did not ask for " +
 	"is worse than one that waits a little longer."
 
