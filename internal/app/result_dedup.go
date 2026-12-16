@@ -42,9 +42,9 @@ func (a *App) dedupToolResults(msgs []session.Message) dedupStats {
 }
 
 type dedupStats struct {
-	Candidates  int
+	Candidates   int
 	Deduplicated int
-	SavedBytes  int
+	SavedBytes   int
 }
 
 func dedupToolResultsWith(msgs []session.Message, readOnly func(string) bool) dedupStats {

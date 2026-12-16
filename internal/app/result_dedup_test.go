@@ -77,6 +77,7 @@ func (p *dedupProbeTool) CallCount() int {
 
 func dedupToolCallStep(callID, name, args string) []port.ProviderEvent {
 	return []port.ProviderEvent{
+		{Type: port.ProviderText, Text: "step " + callID},
 		{Type: port.ProviderToolCall, ToolCall: &session.ToolCall{CallID: callID, Name: name, Args: json.RawMessage(args)}},
 		{Type: port.ProviderFinish},
 	}
@@ -166,10 +167,7 @@ func TestDedupAABSequenceAndCanonicalLog(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := a.store.GetSession(ctx, sID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	s := a.sessionInfo(ctx, sID)
 	if err := a.Submit(ctx, command.SubmitPrompt{SessionID: s.ID, Parts: []session.Part{{Kind: session.PartText, Text: "poll status until done"}}, Actor: event.Actor{Kind: event.ActorUser, ID: "u"}}); err != nil {
 		t.Fatal(err)
 	}
@@ -281,10 +279,7 @@ func TestDedupSamePrefixDifferentTailAfterCap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := a.store.GetSession(ctx, sID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	s := a.sessionInfo(ctx, sID)
 	if err := a.Submit(ctx, command.SubmitPrompt{SessionID: s.ID, Parts: []session.Part{{Kind: session.PartText, Text: "run big probes"}}, Actor: event.Actor{Kind: event.ActorUser, ID: "u"}}); err != nil {
 		t.Fatal(err)
 	}
@@ -408,6 +403,25 @@ func TestDedupStatusWarningAndSemanticArgs(t *testing.T) {
 		mkRes("tiny1", shortBody, false, false),
 		mkCall("tiny2", "read", `{"path":"tiny.txt"}`),
 		mkRes("tiny2", shortBody, false, false),
+		// 11. Nested/child execution scope (Parent != "") -> isolated from top-level scope
+		{
+			Role: session.RoleAssistant,
+			Parts: []session.Part{{
+				Kind:     session.PartToolCall,
+				ToolCall: &session.ToolCall{CallID: "child1", Parent: "parent_dp", Name: "read", Args: json.RawMessage(`{"path":"a.go","offset":10,"limit":50}`)},
+			}},
+		},
+		mkRes("child1", bigBody, false, false),
+		{
+			Role: session.RoleAssistant,
+			Parts: []session.Part{{
+				Kind:     session.PartToolCall,
+				ToolCall: &session.ToolCall{CallID: "child2", Parent: "parent_dp", Name: "read", Args: json.RawMessage(`{"path":"child-only.go"}`)},
+			}},
+		},
+		mkRes("child2", bigBody, false, false),
+		mkCall("topAfterChild", "read", `{"path":"child-only.go"}`),
+		mkRes("topAfterChild", bigBody, false, false),
 	}
 
 	stats := dedupToolResultsWith(msgs, func(name string) bool {
@@ -448,6 +462,9 @@ func TestDedupStatusWarningAndSemanticArgs(t *testing.T) {
 	checkRef("noarg3", "noarg1")
 	checkFull("tiny1")
 	checkFull("tiny2")
+	checkFull("child1")
+	checkFull("child2")
+	checkFull("topAfterChild")
 	if stats.Deduplicated != 5 || stats.SavedBytes <= 0 {
 		t.Fatalf("unexpected stats: %+v", stats)
 	}
@@ -460,10 +477,7 @@ func TestDedupReferenceExpiryCompactionElisionAndCheckpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := a.store.GetSession(ctx, sID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	s := a.sessionInfo(ctx, sID)
 	actor := event.Actor{Kind: event.ActorAgent, ID: "main"}
 	payload := strings.Repeat("watch-status-line=healthy\n", 120) // ~3 KB
 	payloadJSON, _ := json.Marshal(payload)
@@ -529,10 +543,7 @@ func TestDedupReferenceExpiryCompactionElisionAndCheckpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s2, err := a.store.GetSession(ctx, s2ID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	s2 := a.sessionInfo(ctx, s2ID)
 	appendFor := func(sid session.SessionID, prefix, callID string) int64 {
 		a.appendPart(ctx, sid, actor, prefix+"_a", session.RoleAssistant, session.Part{
 			Kind:     session.PartToolCall,
@@ -572,10 +583,7 @@ func TestDedupReferenceExpiryCompactionElisionAndCheckpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s3, err := a.store.GetSession(ctx, s3ID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	s3 := a.sessionInfo(ctx, s3ID)
 	appendFor(s3.ID, "p1", "p1")
 	cpBody, _ := json.Marshal(event.CheckpointContextData{
 		Messages: []session.Message{{
@@ -651,10 +659,7 @@ func TestDedupSessionRestartPersistence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := a1.store.GetSession(ctx, sID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	s := a1.sessionInfo(ctx, sID)
 	if err := a1.Submit(ctx, command.SubmitPrompt{SessionID: s.ID, Parts: []session.Part{{Kind: session.PartText, Text: "run probes"}}, Actor: event.Actor{Kind: event.ActorUser, ID: "u"}}); err != nil {
 		t.Fatal(err)
 	}
@@ -668,10 +673,7 @@ func TestDedupSessionRestartPersistence(t *testing.T) {
 	// Simulate full process restart: brand-new store & App on the same storeDir.
 	probeAfterRestart := &dedupProbeTool{name: "restart_probe", readOnly: true}
 	a2, _ := newDedupTestApp(t, storeDir, &dedupCapturingLLM{}, probeAfterRestart)
-	reloaded, err := a2.store.GetSession(ctx, s.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	reloaded := a2.sessionInfo(ctx, s.ID)
 	evs, err := a2.store.Read(ctx, s.ID, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -717,10 +719,7 @@ func TestDedupCouncilReceivesCanonicalResults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := a.store.GetSession(ctx, sID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	s := a.sessionInfo(ctx, sID)
 	if err := a.Submit(ctx, command.SubmitPrompt{SessionID: s.ID, Parts: []session.Part{{Kind: session.PartText, Text: "check release gate"}}, Actor: event.Actor{Kind: event.ActorUser, ID: "u"}}); err != nil {
 		t.Fatal(err)
 	}
@@ -775,10 +774,7 @@ func TestDedupReplayBeforeAfterComparison(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := a.store.GetSession(ctx, sID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	s := a.sessionInfo(ctx, sID)
 	if err := a.Submit(ctx, command.SubmitPrompt{SessionID: s.ID, Parts: []session.Part{{Kind: session.PartText, Text: "watch release-42"}}, Actor: event.Actor{Kind: event.ActorUser, ID: "u"}}); err != nil {
 		t.Fatal(err)
 	}
