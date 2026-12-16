@@ -56,17 +56,12 @@ type dedupProbeTool struct {
 	fn       func(callIdx int, args json.RawMessage) (session.ToolResult, error)
 }
 
-func (p *dedupProbeTool) Spec() port.ToolSpec {
-	return port.ToolSpec{
-		Name:        p.name,
-		Description: "test probe tool",
-		Parameters:  json.RawMessage(`{"type":"object"}`),
-	}
-}
+func (p *dedupProbeTool) Name() string            { return p.name }
+func (p *dedupProbeTool) Description() string     { return "test probe tool" }
+func (p *dedupProbeTool) Schema() json.RawMessage { return json.RawMessage(`{"type":"object"}`) }
+func (p *dedupProbeTool) ReadOnly() bool          { return p.readOnly }
 
-func (p *dedupProbeTool) ReadOnly() bool { return p.readOnly }
-
-func (p *dedupProbeTool) Execute(_ context.Context, _ string, args json.RawMessage) (session.ToolResult, error) {
+func (p *dedupProbeTool) Execute(_ context.Context, args json.RawMessage, _ port.ToolEnv) (session.ToolResult, error) {
 	p.mu.Lock()
 	p.calls++
 	idx := p.calls
@@ -99,7 +94,7 @@ func toolResultsByCallID(msgs []session.Message) map[string]*session.ToolResult 
 	return out
 }
 
-func decodeResultText(t *testing.T, r *session.ToolResult) string {
+func dedupResultText(t *testing.T, r *session.ToolResult) string {
 	t.Helper()
 	if r == nil {
 		t.Fatal("nil tool result")
@@ -121,7 +116,7 @@ func newDedupTestApp(t *testing.T, storeDir string, llm port.LLMProvider, extra 
 	for _, tool := range extra {
 		reg.Register(tool)
 	}
-	a := New(store, llm, reg, bus.New(), nil, Config{ApprovalMode: ApprovalAllow})
+	a := New(store, llm, reg, bus.New(), nil, Config{Permission: "allow"})
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -167,11 +162,15 @@ func TestDedupAABSequenceAndCanonicalLog(t *testing.T) {
 	}
 	a, workdir := newDedupTestApp(t, t.TempDir(), llm, statusProbe, mutateProbe)
 	ctx := context.Background()
-	s, err := a.CreateSession(ctx, workdir, "status poll")
+	sID, err := a.CreateSession(ctx, command.CreateSession{Workdir: workdir})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := a.Submit(ctx, command.SubmitPrompt{SessionID: s.ID, Text: "poll status until done"}); err != nil {
+	s, err := a.store.GetSession(ctx, sID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Submit(ctx, command.SubmitPrompt{SessionID: s.ID, Parts: []session.Part{{Kind: session.PartText, Text: "poll status until done"}}, Actor: event.Actor{Kind: event.ActorUser, ID: "u"}}); err != nil {
 		t.Fatal(err)
 	}
 	waitForTerminal(t, a, s.ID)
@@ -188,31 +187,31 @@ func TestDedupAABSequenceAndCanonicalLog(t *testing.T) {
 
 	// After A -> A (request index 2): c1 keeps full A, c2 is shortened referencing c1.
 	reqAfterAA := toolResultsByCallID(llm.requests[2].Messages)
-	if got := decodeResultText(t, reqAfterAA["c1"]); got != payloadA {
+	if got := dedupResultText(t, reqAfterAA["c1"]); got != payloadA {
 		t.Fatalf("c1 must remain full A, got len=%d", len(got))
 	}
-	if got := decodeResultText(t, reqAfterAA["c2"]); !strings.HasPrefix(got, dedupRefPrefix) || !strings.Contains(got, "c1") {
+	if got := dedupResultText(t, reqAfterAA["c2"]); !strings.HasPrefix(got, dedupRefPrefix) || !strings.Contains(got, "c1") {
 		t.Fatalf("c2 must be deduplicated referencing c1, got %q", got)
 	}
 
 	// After A -> A -> B (request index 3): only c2 is shortened; c1 has A and c3 has B.
 	reqAfterAAB := toolResultsByCallID(llm.requests[3].Messages)
-	if got := decodeResultText(t, reqAfterAAB["c1"]); got != payloadA {
+	if got := dedupResultText(t, reqAfterAAB["c1"]); got != payloadA {
 		t.Fatalf("c1 lost full A on A->A->B")
 	}
-	if got := decodeResultText(t, reqAfterAAB["c2"]); !strings.HasPrefix(got, dedupRefPrefix) || !strings.Contains(got, "c1") {
+	if got := dedupResultText(t, reqAfterAAB["c2"]); !strings.HasPrefix(got, dedupRefPrefix) || !strings.Contains(got, "c1") {
 		t.Fatalf("c2 must stay deduplicated on A->A->B, got %q", got)
 	}
-	if got := decodeResultText(t, reqAfterAAB["c3"]); got != payloadB {
+	if got := dedupResultText(t, reqAfterAAB["c3"]); got != payloadB {
 		t.Fatalf("c3 must keep full B, got %q", got)
 	}
 
 	// Non-read-only tool results are never deduplicated.
 	finalReq := toolResultsByCallID(llm.requests[5].Messages)
-	if got := decodeResultText(t, finalReq["m1"]); got != payloadA {
+	if got := dedupResultText(t, finalReq["m1"]); got != payloadA {
 		t.Fatalf("m1 must keep full content")
 	}
-	if got := decodeResultText(t, finalReq["m2"]); got != payloadA {
+	if got := dedupResultText(t, finalReq["m2"]); got != payloadA {
 		t.Fatalf("non-read-only m2 must not be deduplicated, got %q", got)
 	}
 
@@ -222,9 +221,9 @@ func TestDedupAABSequenceAndCanonicalLog(t *testing.T) {
 		t.Fatal(err)
 	}
 	logResults := toolResultsByCallID(reconstruct(evs))
-	if decodeResultText(t, logResults["c1"]) != payloadA ||
-		decodeResultText(t, logResults["c2"]) != payloadA ||
-		decodeResultText(t, logResults["c3"]) != payloadB {
+	if dedupResultText(t, logResults["c1"]) != payloadA ||
+		dedupResultText(t, logResults["c2"]) != payloadA ||
+		dedupResultText(t, logResults["c3"]) != payloadB {
 		t.Fatal("event log must preserve canonical results for c1, c2, and c3")
 	}
 }
@@ -278,11 +277,15 @@ func TestDedupSamePrefixDifferentTailAfterCap(t *testing.T) {
 	}
 	a, workdir := newDedupTestApp(t, t.TempDir(), llm, bigProbe, bigErrProbe)
 	ctx := context.Background()
-	s, err := a.CreateSession(ctx, workdir, "cap dedup")
+	sID, err := a.CreateSession(ctx, command.CreateSession{Workdir: workdir})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := a.Submit(ctx, command.SubmitPrompt{SessionID: s.ID, Text: "run big probes"}); err != nil {
+	s, err := a.store.GetSession(ctx, sID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Submit(ctx, command.SubmitPrompt{SessionID: s.ID, Parts: []session.Part{{Kind: session.PartText, Text: "run big probes"}}, Actor: event.Actor{Kind: event.ActorUser, ID: "u"}}); err != nil {
 		t.Fatal(err)
 	}
 	waitForTerminal(t, a, s.ID)
@@ -308,21 +311,21 @@ func TestDedupSamePrefixDifferentTailAfterCap(t *testing.T) {
 
 	// Model request must NOT deduplicate b2 (same prefix, different tail), MUST deduplicate b3 -> b1.
 	finalReq := toolResultsByCallID(llm.requests[len(llm.requests)-1].Messages)
-	if strings.HasPrefix(decodeResultText(t, finalReq["b1"]), dedupRefPrefix) {
+	if strings.HasPrefix(dedupResultText(t, finalReq["b1"]), dedupRefPrefix) {
 		t.Fatal("b1 must keep full capped content")
 	}
-	if strings.HasPrefix(decodeResultText(t, finalReq["b2"]), dedupRefPrefix) {
+	if strings.HasPrefix(dedupResultText(t, finalReq["b2"]), dedupRefPrefix) {
 		t.Fatal("b2 has different tail and must NOT be deduplicated from truncated prefix")
 	}
-	if got := decodeResultText(t, finalReq["b3"]); !strings.HasPrefix(got, dedupRefPrefix) || !strings.Contains(got, "b1") {
+	if got := dedupResultText(t, finalReq["b3"]); !strings.HasPrefix(got, dedupRefPrefix) || !strings.Contains(got, "b1") {
 		t.Fatalf("b3 has identical full output and must reference b1, got %.120q", got)
 	}
 
 	// Same guarantee for oversized Go errors.
-	if strings.HasPrefix(decodeResultText(t, finalReq["e2"]), dedupRefPrefix) {
+	if strings.HasPrefix(dedupResultText(t, finalReq["e2"]), dedupRefPrefix) {
 		t.Fatal("e2 error has different tail and must NOT be deduplicated")
 	}
-	if got := decodeResultText(t, finalReq["e3"]); !strings.HasPrefix(got, dedupRefPrefix) || !strings.Contains(got, "e1") {
+	if got := dedupResultText(t, finalReq["e3"]); !strings.HasPrefix(got, dedupRefPrefix) || !strings.Contains(got, "e1") {
 		t.Fatalf("e3 identical oversized error must reference e1, got %.120q", got)
 	}
 
@@ -414,13 +417,13 @@ func TestDedupStatusWarningAndSemanticArgs(t *testing.T) {
 
 	checkFull := func(id string) {
 		t.Helper()
-		if strings.HasPrefix(decodeResultText(t, byID[id]), dedupRefPrefix) {
-			t.Errorf("%s should stay full, got %q", id, decodeResultText(t, byID[id]))
+		if strings.HasPrefix(dedupResultText(t, byID[id]), dedupRefPrefix) {
+			t.Errorf("%s should stay full, got %q", id, dedupResultText(t, byID[id]))
 		}
 	}
 	checkRef := func(id, target string) {
 		t.Helper()
-		got := decodeResultText(t, byID[id])
+		got := dedupResultText(t, byID[id])
 		if !strings.HasPrefix(got, dedupRefPrefix) || !strings.Contains(got, "call "+target+" (") {
 			t.Errorf("%s should reference %s, got %q", id, target, got)
 		}
@@ -453,7 +456,11 @@ func TestDedupStatusWarningAndSemanticArgs(t *testing.T) {
 func TestDedupReferenceExpiryCompactionElisionAndCheckpoint(t *testing.T) {
 	a, workdir := newDedupTestApp(t, t.TempDir(), &dedupCapturingLLM{})
 	ctx := context.Background()
-	s, err := a.CreateSession(ctx, workdir, "expiry")
+	sID, err := a.CreateSession(ctx, command.CreateSession{Workdir: workdir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := a.store.GetSession(ctx, sID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -484,11 +491,11 @@ func TestDedupReferenceExpiryCompactionElisionAndCheckpoint(t *testing.T) {
 	evs, _ := a.store.Read(ctx, s.ID, 0)
 	req, _ := a.buildStepRequest(ctx, tc, evs, 1, 0)
 	byID := toolResultsByCallID(req.Messages)
-	if decodeResultText(t, byID["c1"]) != payload {
+	if dedupResultText(t, byID["c1"]) != payload {
 		t.Fatal("baseline c1 must be full")
 	}
-	if !strings.Contains(decodeResultText(t, byID["c2"]), "call c1 (") ||
-		!strings.Contains(decodeResultText(t, byID["c3"]), "call c1 (") {
+	if !strings.Contains(dedupResultText(t, byID["c2"]), "call c1 (") ||
+		!strings.Contains(dedupResultText(t, byID["c3"]), "call c1 (") {
 		t.Fatal("baseline c2 and c3 must reference c1")
 	}
 
@@ -507,18 +514,22 @@ func TestDedupReferenceExpiryCompactionElisionAndCheckpoint(t *testing.T) {
 	evs, _ = a.store.Read(ctx, s.ID, 0)
 	req, _ = a.buildStepRequest(ctx, tc, evs, 2, 0)
 	byID = toolResultsByCallID(req.Messages)
-	if !strings.HasPrefix(decodeResultText(t, byID["c1"]), elideStubPrefix) {
-		t.Fatalf("c1 should be elided, got %q", decodeResultText(t, byID["c1"]))
+	if !strings.HasPrefix(dedupResultText(t, byID["c1"]), elideStubPrefix) {
+		t.Fatalf("c1 should be elided, got %q", dedupResultText(t, byID["c1"]))
 	}
-	if decodeResultText(t, byID["c2"]) != payload {
-		t.Fatalf("c2 must recover full payload when c1 is elided, got %q", decodeResultText(t, byID["c2"]))
+	if dedupResultText(t, byID["c2"]) != payload {
+		t.Fatalf("c2 must recover full payload when c1 is elided, got %q", dedupResultText(t, byID["c2"]))
 	}
-	if !strings.Contains(decodeResultText(t, byID["c3"]), "call c2 (") {
-		t.Fatalf("c3 must now reference c2, got %q", decodeResultText(t, byID["c3"]))
+	if !strings.Contains(dedupResultText(t, byID["c3"]), "call c2 (") {
+		t.Fatalf("c3 must now reference c2, got %q", dedupResultText(t, byID["c3"]))
 	}
 
 	// 2. Compaction drops c1 (fresh session without elision).
-	s2, err := a.CreateSession(ctx, workdir, "compaction expiry")
+	s2ID, err := a.CreateSession(ctx, command.CreateSession{Workdir: workdir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, err := a.store.GetSession(ctx, s2ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -549,15 +560,19 @@ func TestDedupReferenceExpiryCompactionElisionAndCheckpoint(t *testing.T) {
 	if byID["k1"] != nil {
 		t.Fatal("k1 should be compacted out of model request")
 	}
-	if decodeResultText(t, byID["k2"]) != payload {
-		t.Fatalf("k2 must recover full payload after compaction drops k1, got %q", decodeResultText(t, byID["k2"]))
+	if dedupResultText(t, byID["k2"]) != payload {
+		t.Fatalf("k2 must recover full payload after compaction drops k1, got %q", dedupResultText(t, byID["k2"]))
 	}
-	if !strings.Contains(decodeResultText(t, byID["k3"]), "call k2 (") {
-		t.Fatalf("k3 must reference k2 after k1 is compacted away, got %q", decodeResultText(t, byID["k3"]))
+	if !strings.Contains(dedupResultText(t, byID["k3"]), "call k2 (") {
+		t.Fatalf("k3 must reference k2 after k1 is compacted away, got %q", dedupResultText(t, byID["k3"]))
 	}
 
 	// 3. Checkpoint replacement drops earlier call -> next call keeps full content.
-	s3, err := a.CreateSession(ctx, workdir, "checkpoint expiry")
+	s3ID, err := a.CreateSession(ctx, command.CreateSession{Workdir: workdir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s3, err := a.store.GetSession(ctx, s3ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -583,8 +598,8 @@ func TestDedupReferenceExpiryCompactionElisionAndCheckpoint(t *testing.T) {
 	if byID["p1"] != nil {
 		t.Fatal("p1 should be replaced by checkpoint context")
 	}
-	if decodeResultText(t, byID["p2"]) != payload {
-		t.Fatalf("p2 must keep full payload after checkpoint replacement drops p1, got %q", decodeResultText(t, byID["p2"]))
+	if dedupResultText(t, byID["p2"]) != payload {
+		t.Fatalf("p2 must keep full payload after checkpoint replacement drops p1, got %q", dedupResultText(t, byID["p2"]))
 	}
 }
 
@@ -630,13 +645,17 @@ func TestDedupSessionRestartPersistence(t *testing.T) {
 	}
 	reg1 := builtin.Default()
 	reg1.Register(probe)
-	a1 := New(store1, llm1, reg1, bus.New(), nil, Config{ApprovalMode: ApprovalAllow})
+	a1 := New(store1, llm1, reg1, bus.New(), nil, Config{Permission: "allow"})
 	ctx := context.Background()
-	s, err := a1.CreateSession(ctx, workdir, "restart test")
+	sID, err := a1.CreateSession(ctx, command.CreateSession{Workdir: workdir})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := a1.Submit(ctx, command.SubmitPrompt{SessionID: s.ID, Text: "run probes"}); err != nil {
+	s, err := a1.store.GetSession(ctx, sID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a1.Submit(ctx, command.SubmitPrompt{SessionID: s.ID, Parts: []session.Part{{Kind: session.PartText, Text: "run probes"}}, Actor: event.Actor{Kind: event.ActorUser, ID: "u"}}); err != nil {
 		t.Fatal(err)
 	}
 	waitForTerminal(t, a1, s.ID)
@@ -661,17 +680,17 @@ func TestDedupSessionRestartPersistence(t *testing.T) {
 	req, _ := a2.buildStepRequest(ctx, tc, evs, 1, 0)
 	byID := toolResultsByCallID(req.Messages)
 
-	if decodeResultText(t, byID["r1"]) != payload {
+	if dedupResultText(t, byID["r1"]) != payload {
 		t.Fatal("after restart r1 must remain full")
 	}
-	if !strings.Contains(decodeResultText(t, byID["r2"]), "call r1 (") {
-		t.Fatalf("after restart r2 must still reference r1, got %q", decodeResultText(t, byID["r2"]))
+	if !strings.Contains(dedupResultText(t, byID["r2"]), "call r1 (") {
+		t.Fatalf("after restart r2 must still reference r1, got %q", dedupResultText(t, byID["r2"]))
 	}
-	if strings.HasPrefix(decodeResultText(t, byID["b2"]), dedupRefPrefix) {
+	if strings.HasPrefix(dedupResultText(t, byID["b2"]), dedupRefPrefix) {
 		t.Fatal("after restart b2 (different tail) must NOT be deduplicated")
 	}
-	if !strings.Contains(decodeResultText(t, byID["b3"]), "call b1 (") {
-		t.Fatalf("after restart b3 (identical full output) must reference b1, got %.120q", decodeResultText(t, byID["b3"]))
+	if !strings.Contains(dedupResultText(t, byID["b3"]), "call b1 (") {
+		t.Fatalf("after restart b3 (identical full output) must reference b1, got %.120q", dedupResultText(t, byID["b3"]))
 	}
 }
 
@@ -694,19 +713,23 @@ func TestDedupCouncilReceivesCanonicalResults(t *testing.T) {
 	}
 	a, workdir := newDedupTestApp(t, t.TempDir(), llm, probe)
 	ctx := context.Background()
-	s, err := a.CreateSession(ctx, workdir, "council test")
+	sID, err := a.CreateSession(ctx, command.CreateSession{Workdir: workdir})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := a.Submit(ctx, command.SubmitPrompt{SessionID: s.ID, Text: "check release gate"}); err != nil {
+	s, err := a.store.GetSession(ctx, sID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Submit(ctx, command.SubmitPrompt{SessionID: s.ID, Parts: []session.Part{{Kind: session.PartText, Text: "check release gate"}}, Actor: event.Actor{Kind: event.ActorUser, ID: "u"}}); err != nil {
 		t.Fatal(err)
 	}
 	waitForTerminal(t, a, s.ID)
 
 	// Model request deduplicated g2.
 	reqRes := toolResultsByCallID(llm.requests[len(llm.requests)-1].Messages)
-	if !strings.HasPrefix(decodeResultText(t, reqRes["g2"]), dedupRefPrefix) {
-		t.Fatalf("expected g2 to be deduplicated in model request, got %q", decodeResultText(t, reqRes["g2"]))
+	if !strings.HasPrefix(dedupResultText(t, reqRes["g2"]), dedupRefPrefix) {
+		t.Fatalf("expected g2 to be deduplicated in model request, got %q", dedupResultText(t, reqRes["g2"]))
 	}
 
 	// Council evidence reads canonical events directly and sees both full results.
@@ -748,11 +771,15 @@ func TestDedupReplayBeforeAfterComparison(t *testing.T) {
 	llm := &dedupCapturingLLM{steps: steps}
 	a, workdir := newDedupTestApp(t, t.TempDir(), llm, probe)
 	ctx := context.Background()
-	s, err := a.CreateSession(ctx, workdir, "replay comparison")
+	sID, err := a.CreateSession(ctx, command.CreateSession{Workdir: workdir})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := a.Submit(ctx, command.SubmitPrompt{SessionID: s.ID, Text: "watch release-42"}); err != nil {
+	s, err := a.store.GetSession(ctx, sID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Submit(ctx, command.SubmitPrompt{SessionID: s.ID, Parts: []session.Part{{Kind: session.PartText, Text: "watch release-42"}}, Actor: event.Actor{Kind: event.ActorUser, ID: "u"}}); err != nil {
 		t.Fatal(err)
 	}
 	waitForTerminal(t, a, s.ID)
