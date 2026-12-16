@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -911,7 +912,12 @@ func (a *App) executeToolLive(ctx context.Context, s session.Session, agent Agen
 	// the model's context window past what compaction can recover (compaction can't summarize
 	// a result that's still in the recent, un-compacted window). Truncate the raw output here,
 	// before diagnostics are appended, so the agent is told to narrow its read/command.
+	rawContent := res.Content
 	res.Content = capToolResult(res.Content)
+	if !bytes.Equal(rawContent, res.Content) {
+		sum := sha256.Sum256(rawContent)
+		res.ContentSHA256 = fmt.Sprintf("%x", sum)
+	}
 	// Ran under a name the model does not use. Silence here would be a side effect it cannot see:
 	// the call worked, so nothing in the result would say the name was wrong, and the next call
 	// spells it wrong again. Naming it is the whole reason this is an alias and not a rename.
