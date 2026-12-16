@@ -118,10 +118,45 @@ func dedupToolResultsWith(msgs []session.Message, readOnly func(string) bool) de
 }
 
 func dedupCanonicalArgs(raw json.RawMessage) string {
-	if len(bytes.TrimSpace(raw)) == 0 {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return "{}"
 	}
-	return canonicalArgs(raw)
+	return canonicalArgs(trimmed)
+}
+
+// dedupReferencedCalls returns the set of earlier call IDs currently referenced
+// by deduplicated tool results in msgs. Elision skips these anchor calls so
+// removing an anchor cannot immediately re-expand a later duplicate for zero
+// net savings.
+func dedupReferencedCalls(msgs []session.Message) map[string]bool {
+	var refs map[string]bool
+	for _, m := range msgs {
+		for _, p := range m.Parts {
+			r := p.ToolResult
+			if r == nil || len(r.Content) == 0 {
+				continue
+			}
+			var text string
+			if json.Unmarshal(r.Content, &text) != nil || !strings.HasPrefix(text, dedupRefPrefix) {
+				continue
+			}
+			rest := strings.TrimPrefix(text, dedupRefPrefix)
+			_, afterCall, ok := strings.Cut(rest, " call ")
+			if !ok {
+				continue
+			}
+			callID, _, ok := strings.Cut(afterCall, " (")
+			if !ok || callID == "" {
+				continue
+			}
+			if refs == nil {
+				refs = map[string]bool{}
+			}
+			refs[callID] = true
+		}
+	}
+	return refs
 }
 
 func dedupReference(toolName, firstCallID string, origBytes int) json.RawMessage {

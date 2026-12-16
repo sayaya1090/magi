@@ -875,7 +875,24 @@ func (a *App) executeToolLive(ctx context.Context, s session.Session, agent Agen
 	}
 	if err != nil {
 		resultEmitted = true
-		a.appendToolResult(ctx, sid, actor, toolMsgID, tc.CallID, string(capToolResult([]byte(err.Error()))), true)
+		rawErr := []byte(err.Error())
+		cappedErr := capToolResult(rawErr)
+		var digest string
+		if !bytes.Equal(rawErr, cappedErr) {
+			sum := sha256.Sum256(rawErr)
+			digest = fmt.Sprintf("%x", sum)
+		}
+		c, _ := json.Marshal(string(cappedErr))
+		a.appendPart(ctx, sid, actor, toolMsgID, session.RoleTool, session.Part{
+			ID:   "p_" + newID(),
+			Kind: session.PartToolResult,
+			ToolResult: &session.ToolResult{
+				CallID:        tc.CallID,
+				Content:       c,
+				ContentSHA256: digest,
+				IsError:       true,
+			},
+		})
 		return
 	}
 	res.CallID = tc.CallID
