@@ -82,6 +82,15 @@ func (a *App) maybeCompact(ctx context.Context, s session.Session, agent AgentSp
 		specs := a.sessionToolSpecs(s.ID, agent)
 		if canPreview(specs, contextToolNames(specs)) {
 			previews = make(resultPreviews)
+			projected := make([]session.Message, len(msgs))
+			for i, m := range msgs {
+				parts := make([]session.Part, len(m.Parts))
+				copy(parts, m.Parts)
+				m.Parts = parts
+				projected[i] = m
+			}
+			previews.apply(projected)
+			msgs = projected
 		}
 	}
 	return a.maybeCompactWithPreviews(ctx, s, agent, actor, evs, msgs, sys, previews)
