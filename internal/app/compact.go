@@ -77,6 +77,17 @@ func kvCacheLikelyHot(evs []event.Event, now time.Time) bool {
 // msgs is reconstruct(evs), built once per step by the caller and shared (reconstruct is
 // O(events); this sizing check runs every step).
 func (a *App) maybeCompact(ctx context.Context, s session.Session, agent AgentSpec, actor event.Actor, evs []event.Event, msgs []session.Message, sys string) bool {
+	var previews resultPreviews
+	if !agent.preserveContext {
+		specs := a.sessionToolSpecs(s.ID, agent)
+		if canPreview(specs, contextToolNames(specs)) {
+			previews = make(resultPreviews)
+		}
+	}
+	return a.maybeCompactWithPreviews(ctx, s, agent, actor, evs, msgs, sys, previews)
+}
+
+func (a *App) maybeCompactWithPreviews(ctx context.Context, s session.Session, agent AgentSpec, actor event.Actor, evs []event.Event, msgs []session.Message, sys string, previews resultPreviews) bool {
 	if agent.preserveContext {
 		return false
 	}
@@ -95,7 +106,8 @@ func (a *App) maybeCompact(ctx context.Context, s session.Session, agent AgentSp
 	// fired late. Cheap to add: summing lengths, no marshalling.
 	fixed := estimateTokens(sys, nil) + toolSpecTokens(a.sessionToolSpecs(s.ID, agent))
 	scale := a.estimateScaleOf(s.ID)
-	if est := scaleEstimate(fixed+estimateTokens("", msgs), scale); est > tokens {
+	msgTokens := estimateTokens("", msgs)
+	if est := scaleEstimate(fixed+msgTokens, scale); est > tokens {
 		tokens = est
 	}
 	if tokens <= budget {
@@ -106,11 +118,12 @@ func (a *App) maybeCompact(ctx context.Context, s session.Session, agent AgentSp
 	// size was already over it. If fixed content alone consumes the budget,
 	// retain the old guard: shrink oversized history, but do not repeatedly
 	// summarize a small conversation to try to reclaim immutable instructions.
-	messageBudget := budget - fixed
+	scaledFixed := scaleEstimate(fixed, scale)
+	messageBudget := budget - scaledFixed
 	if messageBudget <= 0 {
 		messageBudget = budget
 	}
-	if scaleEstimate(estimateTokens("", msgs), scale) <= messageBudget {
+	if scaleEstimate(msgTokens, scale) <= messageBudget {
 		return false
 	}
 	// Over budget: a compaction starts here, so take the lock now, before the cheap cut too. If one
@@ -127,18 +140,30 @@ func (a *App) maybeCompact(ctx context.Context, s session.Session, agent AgentSp
 	// a result meant, eliding it deletes knowledge that exists nowhere else, and that is exactly
 	// what the fold's summary is for. When eliding reclaims enough, the fold does not run at all;
 	// when it cannot, the fold runs over what remains.
-	over := estimateTokens("", msgs) - scaleKeep(messageBudget, scale)
+	over := msgTokens - scaleKeep(messageBudget, scale)
 	// Leave generous room for later tool results so a single elision pass avoids repeatedly
 	// tripping the threshold every few steps and re-writing the KV cache tail. The lower target
 	// is best effort: reaching the original budget still suffices to avoid a summarizer call.
 	headroom := scaleKeep(min(budget/3, messageBudget/2), scale)
 	elided := false
-	if n, covered := a.elideResultsToTarget(ctx, s, actor, evs, msgs, over, over+headroom); n > 0 {
+	if n, _ := a.elideResultsToTarget(ctx, s, actor, evs, msgs, over, over+headroom); n > 0 {
 		elided = true
-		if covered {
+		// The prior provider prompt_tokens measured the pre-elision request; clear it so the
+		// post-elision decision and live context meter reflect the reduced projection instead
+		// of being masked by stale usage.
+		a.setPromptTokens(s.ID, 0)
+		if fresh, err := a.store.Read(ctx, s.ID, 0); err == nil {
+			evs = fresh
+		}
+		postMsgs := reconstruct(a.liveEvents(s.ID, evs))
+		if previews != nil {
+			previews.apply(postMsgs)
+		}
+		postMsgTokens := estimateTokens("", postMsgs)
+		tokens = scaleEstimate(fixed+postMsgTokens, scale)
+		if tokens <= budget || (scaledFixed >= budget && scaleEstimate(postMsgTokens, scale) <= messageBudget) {
 			return true
 		}
-		evs, _ = a.store.Read(ctx, s.ID, 0)
 	}
 	// A full fold rewrites the head and invalidates the entire KV prefix cache. When only the
 	// soft CompactMaxTokens cap tripped (below hardCompactBudget) while the KV cache is still
@@ -148,7 +173,7 @@ func (a *App) maybeCompact(ctx context.Context, s session.Session, agent AgentSp
 	if hardBudget > budget && tokens <= hardBudget && kvCacheLikelyHot(evs, time.Now()) {
 		return elided
 	}
-	return a.compactNowHeld(ctx, s, agent, actor, evs)
+	return a.compactNowHeld(ctx, s, agent, actor, evs) || elided
 }
 
 // elideMinBytes: below this a result is not worth a stub — the stub itself is ~150 bytes, and a
@@ -247,11 +272,15 @@ func (a *App) elideResultsToTarget(ctx context.Context, s session.Session, actor
 			}
 		}
 	}
-	saved, n := 0, 0
+	savedBytes, n := 0, 0
 	for i := len(results) - 1; i >= 0; i-- {
 		c := results[i]
 		if c.callID == lastResult || c.callID == "" || already[c.callID] ||
 			!digested[c.callID] || activeResults[c.callID] < elideMinBytes {
+			continue
+		}
+		netBytes := elideNetSavedBytes(activeResults[c.callID], c.bytes)
+		if netBytes <= 0 {
 			continue
 		}
 		d, _ := json.Marshal(event.ResultElidedData{CallID: c.callID, Bytes: c.bytes})
@@ -259,15 +288,15 @@ func (a *App) elideResultsToTarget(ctx context.Context, s session.Session, actor
 			break
 		}
 		already[c.callID] = true
-		saved += activeResults[c.callID] / 4
+		savedBytes += netBytes
 		n++
-		if saved >= target {
+		if savedBytes/4 >= target {
 			break
 		}
 	}
 	// Second tier: old read-only looks, oldest first, the newest keepFreshLooks spared.
 	looks := 0
-	if saved < target {
+	if savedBytes/4 < target {
 		var reads []cand
 		for _, c := range results {
 			if c.callID == lastResult || c.callID == "" || already[c.callID] ||
@@ -276,17 +305,21 @@ func (a *App) elideResultsToTarget(ctx context.Context, s session.Session, actor
 			}
 			reads = append(reads, c)
 		}
-		for i := 0; i < len(reads)-keepFreshLooks && saved < target; i++ {
+		for i := 0; i < len(reads)-keepFreshLooks && savedBytes/4 < target; i++ {
 			c := reads[i]
 			if already[c.callID] {
 				continue // taken by the first tier in this same pass
+			}
+			netBytes := elideNetSavedBytes(activeResults[c.callID], c.bytes)
+			if netBytes <= 0 {
+				continue
 			}
 			d, _ := json.Marshal(event.ResultElidedData{CallID: c.callID, Bytes: c.bytes})
 			if a.appendFact(ctx, s.ID, event.TypeResultElided, actor, d) != nil {
 				break
 			}
 			already[c.callID] = true
-			saved += activeResults[c.callID] / 4
+			savedBytes += netBytes
 			n++
 			looks++
 		}
@@ -299,7 +332,17 @@ func (a *App) elideResultsToTarget(ctx context.Context, s session.Session, actor
 		a.emitToolProgress(s.ID, actor, compactDoingCall, "compact",
 			fmt.Sprintf("freed the window by eliding %d bulky tool result(s) — %s", n, what))
 	}
-	return n, saved >= overTokens
+	return n, savedBytes/4 >= overTokens
+}
+
+// elideNetSavedBytes returns the net bytes reclaimed when a tool result currently
+// occupying visibleBytes in the model request is replaced by elideStub(origBytes).
+func elideNetSavedBytes(visibleBytes, origBytes int) int {
+	net := visibleBytes - len(elideStub(origBytes))
+	if net < 0 {
+		return 0
+	}
+	return net
 }
 
 // compactNow folds older context into a summary down to the last keepRecentEvents facts,
