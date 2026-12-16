@@ -52,9 +52,11 @@ func TestTheCouncilHandsThePersonOnlyWhatNoVoiceLeftToTheAgent(t *testing.T) {
 				CloseDecision: council.Done}, 1},
 	}
 	for _, c := range cases {
-		if got := personOnlyNeeds(c.d); len(got) != c.want {
-			t.Errorf("%s: personOnlyNeeds = %q, want %d needs", c.name, got, c.want)
-		}
+		t.Run(c.name, func(t *testing.T) {
+			if got := personOnlyNeeds(c.d); len(got) != c.want {
+				t.Errorf("personOnlyNeeds = %q, want %d needs", got, c.want)
+			}
+		})
 	}
 }
 
@@ -96,25 +98,27 @@ func TestASilentCouncilLandsWhenNoRetryCanHelpOrTheSameFailureReturns(t *testing
 			[]council.Deliberation{unjudgedRound(), unjudgedRound(), unjudgedRound()}, councilUnjudgedCap, ""},
 	}
 	for _, c := range cases {
-		a, wd := newApp(t, workingLLM(textStep("x")), Config{})
-		sid, err := a.CreateSession(context.Background(), command.CreateSession{Workdir: wd})
-		if err != nil {
-			t.Fatal(err)
-		}
-		landed, msg := 0, ""
-		for i, r := range c.rounds {
-			if msg = a.noteUnjudged(sid, r); strings.Contains(msg, "magi is landing") {
-				landed = i + 1
-				break
+		t.Run(c.name, func(t *testing.T) {
+			a, wd := newApp(t, workingLLM(textStep("x")), Config{})
+			sid, err := a.CreateSession(context.Background(), command.CreateSession{Workdir: wd})
+			if err != nil {
+				t.Fatal(err)
 			}
-		}
-		if landed != c.landAt {
-			t.Errorf("%s: landed at declaration %d, want %d\n%s", c.name, landed, c.landAt, msg)
-			continue
-		}
-		if !strings.Contains(msg, c.said) {
-			t.Errorf("%s: the landing does not carry what the backends said (%q):\n%s", c.name, c.said, msg)
-		}
+			landed, msg := 0, ""
+			for i, r := range c.rounds {
+				if msg = a.noteUnjudged(sid, r); strings.Contains(msg, "magi is landing") {
+					landed = i + 1
+					break
+				}
+			}
+			if landed != c.landAt {
+				t.Errorf("%s: landed at declaration %d, want %d\n%s", c.name, landed, c.landAt, msg)
+				return
+			}
+			if !strings.Contains(msg, c.said) {
+				t.Errorf("%s: the landing does not carry what the backends said (%q):\n%s", c.name, c.said, msg)
+			}
+		})
 	}
 }
 
