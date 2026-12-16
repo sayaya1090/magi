@@ -189,10 +189,13 @@ func (a *App) toolReadOnly(name string) bool {
 // estimated savings covered the overage.
 //
 // Newest-first is the cache arithmetic: replacing a result re-bills only what follows it, so the
-// later the cut, the cheaper. The single newest result is exempt — it is what the model is about
-// to act on. "Digested" means an assistant TEXT part follows the result somewhere before the next
-// tool result: the model wrote down what it learned, so the raw bytes are redundant as well as
-// re-derivable. An undigested result is left for the fold, whose summary supplies the digestion.
+// later the cut, the cheaper. The newest result batch is exempt — it is what the model is about
+// to act on. Candidates separate committed delivery (the model saw the result and produced a
+// non-cut, non-cancelled response) from preserved evidence (non-blank follow-up text that retains
+// the result's anchors, not merely whitespace or a silent next tool call). Unresolved error and
+// uncertain (MayHaveRun) results stay protected in both tiers until a later matching success or
+// resolution clears them; unevidenced results stay out of tier 1 (and remain eligible for tier 2
+// only when delivered and produced by a re-derivable read-only tool).
 func (a *App) elideRecentResults(ctx context.Context, s session.Session, actor event.Actor, evs []event.Event, overTokens int) (int, bool) {
 	return a.elideResultsToTarget(ctx, s, actor, evs, reconstruct(evs), overTokens, overTokens)
 }
@@ -201,7 +204,6 @@ func (a *App) elideResultsToTarget(ctx context.Context, s session.Session, actor
 	if overTokens <= 0 {
 		return 0, true
 	}
-	already := map[string]bool{}
 	// A previous fold already hid old raw results. Do not count those bytes as
 	// reclaimed from the current model context or mark them elided for no gain.
 	// A stored result may only occupy a short preview in the model request.
@@ -213,45 +215,15 @@ func (a *App) elideResultsToTarget(ctx context.Context, s session.Session, actor
 			}
 		}
 	}
-	type cand struct {
-		callID string
-		bytes  int
-	}
-	var results []cand // every tool result, in order
-	digested := map[string]bool{}
-	toolOf := map[string]string{} // callID → tool name, for the read-only tier
-	lastResult := ""              // callID of the newest result — exempt
-	for _, ev := range evs {
-		switch ev.Type {
-		case event.TypeResultElided:
-			var d event.ResultElidedData
-			if json.Unmarshal(ev.Data, &d) == nil {
-				already[d.CallID] = true
-			}
-		case event.TypePartAppended:
-			var d event.PartAppendedData
-			if json.Unmarshal(ev.Data, &d) != nil {
-				continue
-			}
-			for _, p := range []session.Part{d.Part} {
-				if p.ToolCall != nil {
-					toolOf[p.ToolCall.CallID] = p.ToolCall.Name
-				}
-				if p.ToolResult != nil && activeResults[p.ToolResult.CallID] > 0 {
-					results = append(results, cand{p.ToolResult.CallID, len(p.ToolResult.Content)})
-					lastResult = p.ToolResult.CallID
-				}
-				if p.Kind == session.PartText && d.Role == session.RoleAssistant && len(results) > 0 {
-					digested[results[len(results)-1].callID] = true
-				}
-			}
-		}
-	}
+	analysis := analyzeElisionCandidates(evs, activeResults)
+	already := analysis.already
+	results := analysis.results
+	lastBatchID := analysis.lastBatchID
+
 	saved, n := 0, 0
 	for i := len(results) - 1; i >= 0; i-- {
 		c := results[i]
-		if c.callID == lastResult || c.callID == "" || already[c.callID] ||
-			!digested[c.callID] || activeResults[c.callID] < elideMinBytes {
+		if c.protected(already, lastBatchID) || !c.evidenced || activeResults[c.callID] < elideMinBytes {
 			continue
 		}
 		d, _ := json.Marshal(event.ResultElidedData{CallID: c.callID, Bytes: c.bytes})
@@ -265,13 +237,14 @@ func (a *App) elideResultsToTarget(ctx context.Context, s session.Session, actor
 			break
 		}
 	}
-	// Second tier: old read-only looks, oldest first, the newest keepFreshLooks spared.
+	// Second tier: old read-only looks that have already been delivered to a committed
+	// response, oldest first, with unresolved errors and the newest keepFreshLooks spared.
 	looks := 0
 	if saved < target {
-		var reads []cand
+		var reads []elisionCandidate
 		for _, c := range results {
-			if c.callID == lastResult || c.callID == "" || already[c.callID] ||
-				activeResults[c.callID] < elideLookMinBytes || !a.toolReadOnly(toolOf[c.callID]) {
+			if c.protected(already, lastBatchID) ||
+				activeResults[c.callID] < elideLookMinBytes || !a.toolReadOnly(c.toolName) {
 				continue
 			}
 			reads = append(reads, c)
