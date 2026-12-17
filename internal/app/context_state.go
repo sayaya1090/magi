@@ -52,11 +52,12 @@ type ContextState struct {
 	Cached        int  `json:"cached,omitempty"`
 	CacheReported bool `json:"cacheReported,omitempty"`
 
-	Compactions int       `json:"compactions"`
-	Shed        int       `json:"shed"` // tokens the compactions freed, summed
-	LastAt      time.Time `json:"lastAt,omitzero"`
-	LastBefore  int       `json:"lastBefore,omitempty"`
-	LastAfter   int       `json:"lastAfter,omitempty"`
+	Compactions   int                        `json:"compactions"`
+	Shed          int                        `json:"shed"` // tokens the compactions freed, summed
+	LastAt        time.Time                  `json:"lastAt,omitzero"`
+	LastBefore    int                        `json:"lastBefore,omitempty"`
+	LastAfter     int                        `json:"lastAfter,omitempty"`
+	LastBreakdown *event.CompactionBreakdown `json:"lastBreakdown,omitempty"`
 	// Topics are the last compaction's shards: the file-shaped subjects whose full detail is off
 	// in the log and can be pulled back with recall_context. They are what "the detail is not
 	// lost" means concretely, and naming them is the difference between that claim and a promise.
@@ -195,6 +196,12 @@ func (a *App) ContextStateOf(ctx context.Context, sid session.SessionID) (Contex
 				out.Shed += shed
 			}
 			out.LastAt, out.LastBefore, out.LastAfter = e.TS, d.TokensBefore, d.TokensAfter
+			if d.Breakdown != nil {
+				bd := *d.Breakdown
+				out.LastBreakdown = &bd
+			} else {
+				out.LastBreakdown = nil
+			}
 			// A real prompt count measured before the fold describes a context that no longer
 			// exists, and it is the LARGER number — carrying it across would report a companion
 			// as nearly full at the exact moment it was emptied.
