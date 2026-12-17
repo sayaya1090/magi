@@ -1128,9 +1128,12 @@ func (a *App) buildStepRequest(ctx context.Context, tc turnCtx, evs []event.Even
 	// window budget, summarize older turns and re-read. Measure against sys+vol so the
 	// trigger still accounts for the volatile block (it's only used for sizing here).
 	var previews resultPreviews
-	if !agent.preserveContext && canPreview(specs, available) {
+	recallOK := !agent.preserveContext && a.recallAllowed(specs, available)
+	allowText := recallOK && available["dummy_plug"]
+	allowMCP := recallOK
+	if allowText || allowMCP {
 		previews = make(resultPreviews)
-		previews.apply(raw)
+		previews.applyAllowed(raw, allowText, allowMCP)
 	}
 	if a.maybeCompact(ctx, s, agent, agentActor, evs, raw, sys+"\n\n"+vol) {
 		// What a recall re-hydrated may have just been shed again, so "already recalled this topic
@@ -1143,7 +1146,7 @@ func (a *App) buildStepRequest(ctx context.Context, tc turnCtx, evs []event.Even
 
 	msgs := reconstruct(a.liveEvents(sid, evs))
 	if previews != nil {
-		previews.apply(msgs)
+		previews.applyAllowed(msgs, allowText, allowMCP)
 	}
 	if a.cfg.Council != nil {
 		if a.councilFor(sid) != nil {

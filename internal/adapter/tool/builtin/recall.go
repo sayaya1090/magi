@@ -19,7 +19,7 @@ type recallArgs struct {
 
 func (RecallContext) Name() string { return "recall_context" }
 func (RecallContext) Description() string {
-	return "Restore a stored output by its output-… topic or verbatim messages of a compacted topic in this session by {topic} (topic name, file path, or keywords; miss lists available topics)."
+	return "Restore a stored output by its output-… topic (optionally with #/json/pointer, #Lstart-end, or #find=literal) or verbatim messages of a compacted topic in this session by {topic} (topic name, file path, or keywords; miss lists available topics)."
 }
 func (RecallContext) Schema() json.RawMessage {
 	return json.RawMessage(`{"type":"object","properties":{"topic":{"type":"string"}},"required":["topic"]}`)

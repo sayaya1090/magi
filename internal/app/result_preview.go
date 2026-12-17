@@ -22,10 +22,11 @@ var outputTopicPattern = regexp.MustCompile("^" + resultTopic + "[0-9a-f]{24}$")
 
 var diagnosticLine = regexp.MustCompile(`(?i)(^|[^a-z])(errors?|fail(ed|ure|ures)?|fatal|panic|exception|traceback|assertion|warnings?)([^a-z]|$)`)
 
-func canPreview(specs []port.ToolSpec, available map[string]bool) bool {
-	if !available["dummy_plug"] {
-		return false
-	}
+func isMCPTool(name string) bool {
+	return strings.HasPrefix(name, "mcp__")
+}
+
+func canRecall(specs []port.ToolSpec, available map[string]bool) bool {
 	if available["recall_context"] {
 		return true
 	}
@@ -40,6 +41,35 @@ func canPreview(specs []port.ToolSpec, available map[string]bool) bool {
 		}
 	}
 	return false
+}
+
+func canPreviewText(specs []port.ToolSpec, available map[string]bool) bool {
+	return available["dummy_plug"] && canRecall(specs, available)
+}
+
+func canPreviewMCP(specs []port.ToolSpec, available map[string]bool) bool {
+	return canRecall(specs, available)
+}
+
+func canPreview(specs []port.ToolSpec, available map[string]bool) bool {
+	return canPreviewText(specs, available) || canPreviewMCP(specs, available)
+}
+
+func (a *App) recallAllowed(specs []port.ToolSpec, available map[string]bool) bool {
+	if !canRecall(specs, available) {
+		return false
+	}
+	if a.policy != nil {
+		if v, _ := a.policy.Decide("recall_context", json.RawMessage(`{"topic":"output-000000000000000000000000"}`)); v == "deny" {
+			return false
+		}
+		if !available["recall_context"] {
+			if v, _ := a.policy.Decide("load_tool", json.RawMessage(`{"names":["recall_context"]}`)); v == "deny" {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // The reference is deterministic across request rebuilds, including after a
@@ -110,7 +140,8 @@ func previewText(text, topic string) string {
 	return b.String()
 }
 
-// Only top-level calls with a recoverable text result qualify.
+// Only top-level calls with a recoverable result qualify. Pre-storage truncated
+// results (capToolResult) are excluded so we never emit an unrecoverable link.
 func previewCandidates(msgs []session.Message) iter.Seq2[*session.Part, string] {
 	return func(yield func(*session.Part, string) bool) {
 		names := map[string]string{}
@@ -120,11 +151,12 @@ func previewCandidates(msgs []session.Message) iter.Seq2[*session.Part, string] 
 					names[c.CallID] = c.Name
 				}
 				r := p.ToolResult
-				if r == nil || m.Role != session.RoleTool || r.Background || len(r.Content) <= previewThreshold {
+				if r == nil || m.Role != session.RoleTool || r.Background || len(r.Content) <= previewThreshold || isCappedToolResult(r.Content) {
 					continue
 				}
-				switch name := names[r.CallID]; name {
-				case "bash", "dummy_plug", "run_routine":
+				name := names[r.CallID]
+				switch {
+				case name == "bash" || name == "dummy_plug" || name == "run_routine" || isMCPTool(name):
 					if !yield(&m.Parts[j], name) {
 						return
 					}
@@ -135,6 +167,9 @@ func previewCandidates(msgs []session.Message) iter.Seq2[*session.Part, string] 
 }
 
 func previewBody(name string, r *session.ToolResult) string {
+	if isCappedToolResult(r.Content) || isMCPTool(name) {
+		return ""
+	}
 	var body string
 	if json.Unmarshal(r.Content, &body) != nil || len(body) <= previewThreshold {
 		return ""
@@ -150,20 +185,54 @@ func previewBody(name string, r *session.ToolResult) string {
 	return body
 }
 
+func renderPreview(name string, r *session.ToolResult, topic string) json.RawMessage {
+	if isMCPTool(name) {
+		doc, ok := extractMCPJSON(r.Content)
+		if !ok {
+			return nil
+		}
+		rendered := previewJSON(doc, topic)
+		if rendered == "" {
+			return nil
+		}
+		out, err := json.Marshal(rendered)
+		if err != nil || len(out) >= len(r.Content) {
+			return nil
+		}
+		return out
+	}
+	if body := previewBody(name, r); body != "" {
+		out, err := json.Marshal(previewText(body, topic))
+		if err == nil {
+			return out
+		}
+	}
+	return nil
+}
+
 // Share rendered previews between compaction sizing and the live request.
 // The cache lives for one request and never mutates stored tool data.
 type resultPreviews map[string]json.RawMessage
 
 func (cache resultPreviews) apply(msgs []session.Message) {
+	cache.applyAllowed(msgs, true, true)
+}
+
+func (cache resultPreviews) applyAllowed(msgs []session.Message, allowText, allowMCP bool) {
 	for part, name := range previewCandidates(msgs) {
+		if isMCPTool(name) {
+			if !allowMCP {
+				continue
+			}
+		} else if !allowText {
+			continue
+		}
 		r := part.ToolResult
 		topic := outputTopic(r)
 		key := name + topic
 		content, ok := cache[key]
 		if !ok {
-			if body := previewBody(name, r); body != "" {
-				content, _ = json.Marshal(previewText(body, topic))
-			}
+			content = renderPreview(name, r, topic)
 			cache[key] = content
 		}
 		if content != nil {
@@ -180,6 +249,28 @@ func recallOutput(evs []event.Event, query string, guard *runGuard) (string, err
 		r := part.ToolResult
 		if outputTopic(r) != topic {
 			continue
+		}
+		if isMCPTool(name) {
+			doc, ok := extractMCPJSON(r.Content)
+			if !ok {
+				continue
+			}
+			var text string
+			if partial && selector != "" {
+				var err error
+				text, err = selectJSONOutput(doc, selector)
+				if err != nil {
+					return "", err
+				}
+			} else {
+				text = resultText(r.Content)
+			}
+			if guard != nil {
+				if ok, why := guard.allowRecall(query); !ok {
+					return why, nil
+				}
+			}
+			return text, nil
 		}
 		if text := previewBody(name, r); text != "" {
 			if partial {
