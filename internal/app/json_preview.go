@@ -87,7 +87,10 @@ func appendEncodedJSONString(buf *bytes.Buffer, s string) {
 	var tmp bytes.Buffer
 	enc := json.NewEncoder(&tmp)
 	enc.SetEscapeHTML(false)
-	_ = enc.Encode(s)
+	if err := enc.Encode(s); err != nil {
+		buf.WriteString(strconv.Quote(s))
+		return
+	}
 	b := tmp.Bytes()
 	if len(b) > 0 && b[len(b)-1] == '\n' {
 		b = b[:len(b)-1]
@@ -280,7 +283,7 @@ func displayPointer(ptr string) string {
 }
 
 type omittedEntry struct {
-	ptr    string
+	ptr     string
 	summary string
 }
 

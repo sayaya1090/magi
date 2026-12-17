@@ -387,7 +387,7 @@ func TestMCPJSONPreviewWhenRecallDisallowedOrDeferred(t *testing.T) {
 	// 2. Agent with recall_context allowed WITHOUT dummy_plug: MCP JSON IS previewed.
 	t.Run("recall_without_dummy_plug", func(t *testing.T) {
 		r, evs, tc := setup(t, nil)
-		tc.agent = AgentSpec{Name: "mcp-only", Tools: []string{"recall_context(*)"}}
+		tc.agent = AgentSpec{Name: "mcp-only", Tools: []string{"recall_context"}}
 		req, _ := r.a.buildStepRequest(context.Background(), tc, evs, 1, 0)
 		got, _ := findToolResultContent(req.Messages, "m1")
 		if !strings.Contains(string(got), "[JSON Preview:") {
@@ -476,7 +476,7 @@ func TestMCPJSONPreviewBudgetConsistencyAndIsolation(t *testing.T) {
 	}
 	// Pick window so trigger (80% of budget) sits strictly between preview and raw.
 	// Add headroom for system prompt + tool specs so preview stays under trigger.
-	tc := turnCtx{s: r.s, agent: AgentSpec{Name: "mcp-only", Tools: []string{"recall_context(*)"}}, runStart: time.Now(), guard: newRunGuard(nil)}
+	tc := turnCtx{s: r.s, agent: AgentSpec{Name: "mcp-only", Tools: []string{"recall_context"}}, runStart: time.Now(), guard: newRunGuard(nil)}
 	specs := r.a.sessionToolSpecs(r.sid, tc.agent)
 	sys := r.a.stepSystemFor(r.sid, tc.agent, r.s.Workdir, evs, contextToolNames(specs), 0)
 	previewTotal := estimateTokens(sys, rawMsgs) + toolSpecTokens(specs)
@@ -487,7 +487,9 @@ func TestMCPJSONPreviewBudgetConsistencyAndIsolation(t *testing.T) {
 	// compactBudget = window - reserve; trigger = compactBudget * CompactAt (0.8).
 	// Target trigger midpoint between previewTotal and rawTotal.
 	midTrigger := (previewTotal + rawTotal) / 2
-	if r.a.cfg.CompactRatio <= 0 { r.a.cfg.CompactRatio = 0.8 }
+	if r.a.cfg.CompactRatio <= 0 {
+		r.a.cfg.CompactRatio = 0.8
+	}
 	r.a.cfg.ContextTokens = int(float64(midTrigger) / r.a.cfg.CompactRatio)
 
 	req, refreshed := r.a.buildStepRequest(ctx, tc, evs, 1, 0)
