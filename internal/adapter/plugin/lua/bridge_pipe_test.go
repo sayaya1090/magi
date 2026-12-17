@@ -212,7 +212,7 @@ func TestPipeWriteFailureReportsExitAndRedactsSecrets(t *testing.T) {
 		"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJwaXBlIn0.pipeSigSecret",
 	}
 	shCmd := fmt.Sprintf("echo %q 1>&2; exit 41",
-		"keychain lookup timed out; authentication failed; token="+secrets[0]+" Bearer "+secrets[1]+" refresh_token="+secrets[2]+" jwt="+secrets[3])
+		"keychain lookup timed out; authentication failed; token="+secrets[0]+" Bearer "+secrets[1]+" refresh_token=\""+secrets[2]+"\" jwt='"+secrets[3]+"' password='"+secrets[0]+"'")
 	luaSrc := fmt.Sprintf("local ch = magi.pipe(\"sh\", {\"-c\", %q})\n"+
 		"magi.sleep(0.05)\n"+
 		"local ok, werr = ch:write(\"hello\")\n"+

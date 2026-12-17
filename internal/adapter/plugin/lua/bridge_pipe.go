@@ -84,7 +84,7 @@ var pipeSecretRes = []struct {
 	{regexp.MustCompile(`gh[pousr]_[A-Za-z0-9]{16,}`), `[redacted]`},
 	{regexp.MustCompile(`eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]*`), `[redacted]`},
 	{regexp.MustCompile(`(?i)(bearer|basic)\s+[A-Za-z0-9._~+/=\-]{8,}`), `$1 [redacted]`},
-	{regexp.MustCompile(`(?i)((?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|client[_-]?secret|session[_-]?token|cookie|authorization|token|secret|password|passwd|credential)\s*[=:]\s*)[^\s,;"']+`), `${1}[redacted]`},
+	{regexp.MustCompile(`(?i)((?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|client[_-]?secret|session[_-]?token|cookie|authorization|token|secret|password|passwd|credential)\s*[=:]\s*["']?)[^\s,;"']+`), `${1}[redacted]`},
 	{regexp.MustCompile(`(?i)("(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|client[_-]?secret|session[_-]?token|cookie|authorization|token|secret|password|passwd|credential)"\s*:\s*")[^"]+(")`), `${1}[redacted]${2}`},
 }
 
