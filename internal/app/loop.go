@@ -1133,11 +1133,14 @@ func (a *App) buildStepRequest(ctx context.Context, tc turnCtx, evs []event.Even
 	}
 	a.dedupToolResults(compactMsgs)
 	var previews resultPreviews
-	if !agent.preserveContext && canPreview(specs, available) {
+	recallOK := !agent.preserveContext && a.recallAllowed(specs, available)
+	allowText := recallOK && available["dummy_plug"]
+	allowMCP := recallOK
+	if allowText || allowMCP {
 		previews = make(resultPreviews)
-		previews.apply(compactMsgs)
+		previews.applyAllowed(compactMsgs, allowText, allowMCP)
 	}
-	if a.maybeCompactWithPreviews(ctx, s, agent, agentActor, evs, compactMsgs, sys+"\n\n"+vol, previews) {
+	if a.maybeCompactWithPreviews(ctx, s, agent, agentActor, evs, compactMsgs, sys+"\n\n"+vol, previews, allowText, allowMCP) {
 		// What a recall re-hydrated may have just been shed again, so "already recalled this topic
 		// this turn — use what was returned earlier" would point at content that is no longer here.
 		tc.guard.forgetRecalledTopics()
@@ -1149,7 +1152,7 @@ func (a *App) buildStepRequest(ctx context.Context, tc turnCtx, evs []event.Even
 	msgs := reconstruct(a.liveEvents(sid, evs))
 	a.dedupToolResults(msgs)
 	if previews != nil {
-		previews.apply(msgs)
+		previews.applyAllowed(msgs, allowText, allowMCP)
 	}
 	if a.cfg.Council != nil {
 		if a.councilFor(sid) != nil {

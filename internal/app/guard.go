@@ -901,6 +901,27 @@ func (g *runGuard) shouldNudge() string {
 // file) can't overflow the context window past what compaction can recover.
 const toolResultCap = 64 << 10
 
+const (
+	capTruncatedPrefix = "\n\n…[output truncated: showing "
+	capTruncatedSuffix = " — re-run with a narrower range or filter (read offset/limit, grep, head/tail) to see the rest]"
+	capOmittedPrefix   = "[result omitted: "
+	capOmittedSuffix   = "-byte result cap — re-run with a narrower query so the answer fits]"
+)
+
+// isCappedToolResult reports whether raw already suffered pre-storage truncation
+// in capToolResult, meaning the full original payload does not exist in the
+// event log and cannot be recovered by recall_context.
+func isCappedToolResult(raw json.RawMessage) bool {
+	var s string
+	if json.Unmarshal(raw, &s) != nil {
+		s = string(raw)
+	}
+	if strings.HasSuffix(s, capTruncatedSuffix) && strings.Contains(s, capTruncatedPrefix) {
+		return true
+	}
+	return strings.HasPrefix(s, capOmittedPrefix) && strings.HasSuffix(s, capOmittedSuffix)
+}
+
 // capToolResult truncates an oversized tool result, appending a note that tells the agent to narrow
 // its read/command rather than silently losing data.
 //
@@ -930,9 +951,7 @@ func capToolResult(b []byte) []byte {
 	// bytes it never had in that form — the shown fraction came out smaller than what it actually
 	// received. The caller passes the total that matches what it cut.
 	marker := func(shown, total int) string {
-		return fmt.Sprintf(
-			"\n\n…[output truncated: showing %d of %d bytes — re-run with a narrower range or filter "+
-				"(read offset/limit, grep, head/tail) to see the rest]", shown, total)
+		return fmt.Sprintf("%s%d of %d bytes%s", capTruncatedPrefix, shown, total, capTruncatedSuffix)
 	}
 	var text string
 	if json.Unmarshal(b, &text) == nil {
@@ -967,8 +986,7 @@ func capToolResult(b []byte) []byte {
 	if json.Valid(b) {
 		// Structured output (a JSON object/array). There is no prefix of it that is still itself, so
 		// say what happened instead of handing back something that cannot be parsed.
-		out, err := json.Marshal(fmt.Sprintf("[result omitted: %d bytes of structured output exceeded "+
-			"the %d-byte result cap — re-run with a narrower query so the answer fits]", len(b), toolResultCap))
+		out, err := json.Marshal(fmt.Sprintf("%s%d bytes of structured output exceeded the %d%s", capOmittedPrefix, len(b), toolResultCap, capOmittedSuffix))
 		if err == nil {
 			return out
 		}
