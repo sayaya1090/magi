@@ -130,8 +130,9 @@ type Config struct {
 // MaxOutputTokens sets the per-request output cap sent to the LLM (0 = provider default).
 // ContextTokens overrides each model's context-window budget used for compaction sizing
 // (0 = use the model's probed/registered window).
-// CompactRatio is the share of that window that may be used before auto-compaction runs
-// (0 = the built-in default of 0.8; anything outside (0,1] falls back to it).
+// CompactRatio is the full-compaction share of the usable input budget (effective window
+// minus output reserve) (0 = the built-in default of 0.8; anything outside (0,1] falls back
+// to it). Cheap tool-result elision runs earlier at 0.75 * CompactRatio (60% at default).
 //
 // The ratio decides a real trade, which is why it is settable rather than fixed: compacting
 // EARLIER makes every later step cheaper to prefill (measured on fix-ocaml-gc, 2026-07-31: 91k
@@ -143,9 +144,10 @@ type LimitsConfig struct {
 	MaxOutputTokens int     `toml:"max_output_tokens"`
 	ContextTokens   int     `toml:"context_tokens"`
 	CompactRatio    float64 `toml:"compact_ratio"`
-	// CompactMaxTokens caps the auto-compaction budget in absolute tokens so huge 1M-context
-	// models do not accumulate 500k–800k tokens of stale tool results before elision/compaction
-	// triggers (0 = built-in default 120000; <0 = disabled, use pure window * compact_ratio).
+	// CompactMaxTokens optionally caps the auto-compaction budget in absolute tokens.
+	// 0 (default) scales soft elision and full compaction proportionally to the model's
+	// usable input budget (window minus output reserve); >0 enforces an explicit token
+	// cap; <0 explicitly disables any absolute cap.
 	CompactMaxTokens int `toml:"compact_max_tokens"`
 	// CompactKeep is the share of the compaction budget kept VERBATIM as the recent tail when the
 	// rest is folded (default 0.25). The tail used to be a fixed six events, which was half the

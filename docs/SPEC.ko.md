@@ -346,7 +346,7 @@ flowchart TD
 
 ## F-COMPACT — 컨텍스트 압축
 규칙:
-- R1 컨텍스트 토큰이 임계치(모델 window의 X%) 초과 시 자동 압축. 비율은 `[limits] compact_ratio`(기본 0.8).
+- R1 컨텍스트 토큰이 유효 창(모델 window·공급자 입력 한도)에서 출력 예약량을 뺀 가용 입력 임계치를 초과할 때 자동 압축합니다. 기본값(`[limits] compact_ratio = 0.8`, `compact_max_tokens = 0`)에서는 가용 입력의 60%(`0.75 × compact_ratio`)에서 도구 결과 생략을 먼저 수행하고, 생략 후에도 80%(`compact_ratio`)를 넘을 때 전체 요약을 실행합니다(명시 `compact_max_tokens > 0`은 절대 상한, 음수는 절대 상한 비활성화).
 - R2 오래된 메시지 요약 → `compaction` 이벤트 append(원본 보존).
 - R3 이후 컨텍스트 = 최신 compaction 요약 + 그 이후 이벤트입니다. 압축으로 축약된 상세 내용은 `recall_context`를 통해 복원할 수 있습니다.
 - R4 수동 `Compact` 커맨드도 동일하게 동작합니다.
@@ -356,11 +356,11 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    O["컨텍스트가 창의 [limits] compact_ratio<br/>(기본 0.8)를 넘음"] --> T1["1. 어시스턴트가 이미 설명한 큰 도구 결과를<br/>최신부터 덜어냄"]
-    T1 --> C1{"충분한가?"}
+    O["가용 입력(유효 창 - 출력 예약)이 소프트 임계치<br/>(0.75×compact_ratio, 기본 60%)를 넘음"] --> T1["1. 어시스턴트가 이미 설명한 큰 도구 결과를<br/>최신부터 덜어냄"]
+    T1 --> C1{"소프트 이하인가?"}
     C1 -->|"예"| DONE["요약 안 씀"]
     C1 -->|"아니오"| T2["2. 읽기 전용 결과(readOnlyHint)를<br/>오래된 것부터 덜어냄, 최신 셋은 둠"]
-    T2 --> C2{"충분한가?"}
+    T2 --> C2{"하드 임계치<br/>(compact_ratio, 기본 80%) 이하인가?"}
     C2 -->|"예"| DONE
     C2 -->|"아니오"| T3["3. 접기: 토큰 꼬리(compact_keep, 6개 이상) 남기고<br/>새 턴을 누적 브리프 뒤에 붙임"]
     T3 --> C3{"브리프가 예산의<br/>1/10 을 넘나?"}
@@ -452,7 +452,7 @@ flowchart TD
   - **모든 판단의 영속 기록**(`Deliberation.Close`, `renderCouncilAdvice` 리드 상단 렌더링, 라운드당 stderr 1행 *agreed with* / *DISAGREED with* 출력): 로그에 명시되지 않는 내부 분기는 사후 진단 시 정상 합의와 미실행 상태를 구별할 수 없게 만들기 때문입니다.
 - R18 **아무도 표를 내지 않은 판은 거부가 아니라 판정 없음**(`unjudged`, `noteUnjudged`). done·continue 를 낸 위원이 없으면(전원 기권·무응답) 결정은 continue 로 두되(R3), 에이전트에게는 판정이 나지 않았고 그 때문에 작업을 바꾸지 말라고 알립니다. 이런 판은 거부와 따로 세어 `councilUnjudgedCap`(3) 연속이면 「검토단이 판정하지 못했다」로 UNVERIFIED 착지합니다. 거부 상한은 이 판을 세지 않아, 그 착지 사유가 아무도 하지 않은 거부를 말하지 않습니다.
 - R19 **사람만 채울 수 있는 빈자리는 질문으로 턴을 끝냅니다**(`needs_person`, `onlyThePersonCan`). continue 는 더 일해도 채울 수 없는 빈자리를 댈 수 있습니다 — 과제가 전제했는데 철저히 찾아도 없는 입력, 자격 증명, 사람이 내릴 결정. 안 찾아본 곳·안 돌린 명령은 해당하지 않습니다(`needsPersonOf` 가 done·abstain 과 채움말을 버림). 표를 낸 위원의 엄격한 과반이 이것을 대고 **동시에** `ask_user` 가 등록된 실행(사람이 답할 수 있는 실행 — TUI·데몬, `-p` 아님)이면, 턴은 「사람에게서만 올 수 있다」로 UNVERIFIED 착지하고 에이전트의 마지막 답이 그 질문이 됩니다. 아니면 거부가 그대로 섭니다. 위원별 `needsPerson` 은 `council.verdict` 에 기록됩니다.
-- R20 **BLOCKED: 불가능이 증명된 요구사항**(`councilCore`, `panelCloseAsk`, `created_inputs.go`). 요구사항 점검은 SATISFIED·UNSATISFIED·BLOCKED 로 짚고, 모두 SATISFIED 또는 BLOCKED 면 done 입니다. BLOCKED 는 다섯 조건을 모두 요구합니다: 과제가 **전제한** 것에 달려 있을 것(만들라·고치라·설치하라·돌리라고 한 것은 절대 아님), 도구 결과가 부재를 보일 것, 워크스페이스 전체·이름 변형·뻔한 대안까지 찾았을 것, 보고가 안 했다고 분명히 말할 것, 빈자리를 지어낸 것이 없을 것. 종결 호출은 BLOCKED 를 같은 조건으로 다시 확인합니다. 위원은 과제가 전제한 것을 만들라고 지시할 수 없고, 과제가 이름 댄 파일이 턴 시작 기준선에 없다가 지금 있으면 증거 맨 앞에 「NAMED BY THE TASK, CREATED BY THIS TURN」이 섭니다 — 판정이 아니라 사실이며, 과제가 그 파일을 요구했는지는 위원이 가립니다.
+- R20 **BLOCKED: 불가능이 증명된 요구사항**(`councilCore`, `panelCloseAsk`, `created_inputs.go`). 요구사항 점검은 SATISFIED·UNSATISFIED·BLOCKED 로 짚고, 모두 SATISFIED 또는 BLOCKED 면 done 입니다. BLOCKED 는 다섯 조건을 모두 요구합니다: 에이전트에게 여기서 만들거나 얻을 수단이 남지 않은 것에 달려 있을 것(과제가 **전제한** 것, 다른 사람의 입력·결정, 이 실행이 막은 권한. 만들라·고치라·설치하라·돌리라는 수단이 있는 동안에는 BLOCKED 가 아니고, 도구 결과가 그 수단의 거부(샌드박스·권한·인증 등 종류 불문)나 다른 사람 대기를 보이면 과제 동사와 무관하게 BLOCKED. 닫힌 목록이 아니라 예시), 도구 결과가 부재나 거부를 보일 것, 워크스페이스 전체·이름 변형·뻔한 대안까지 찾았을 것, 보고가 안 했다고 분명히 말할 것, 빈자리를 지어낸 것이 없을 것. 종결 호출은 BLOCKED 를 같은 조건으로 다시 확인합니다. 위원은 과제가 전제한 것을 만들라고 지시할 수 없고, 과제가 이름 댄 파일이 턴 시작 기준선에 없다가 지금 있으면 증거 맨 앞에 「NAMED BY THE TASK, CREATED BY THIS TURN」이 섭니다 — 판정이 아니라 사실이며, 과제가 그 파일을 요구했는지는 위원이 가립니다.
 
 ```
 council-tally-unanimous-1: rule=unanimous, [done,done,continue]      ⇒ continue

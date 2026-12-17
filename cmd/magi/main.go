@@ -987,7 +987,7 @@ func runWithContext(runCtx context.Context) int {
 		CompactKeep:         cfg.Limits.CompactKeep,         // [limits]; share of the budget kept verbatim when folding (0 = default)
 		CompactModel:        cfg.Limits.CompactModel,        // [limits]; the model that writes fold summaries ("" = the session's)
 		CompactRatio:        cfg.Limits.CompactRatio,        // [limits]; share of the window used before compaction (0 = default)
-		CompactMaxTokens:    cfg.Limits.CompactMaxTokens,    // [limits]; absolute token cap on compaction budget (0 = default 200k, <0 = off)
+		CompactMaxTokens:    cfg.Limits.CompactMaxTokens,    // [limits]; optional absolute token cap on compaction budget (0 = proportional auto, >0 = cap, <0 = off)
 		MaxParallelChildren: cfg.Limits.MaxParallelChildren, // [limits]; subagent calls of one step at once (0 = default 4)
 		Experience:          experienceStore,
 		Companion:           cfg.Companion.Name,

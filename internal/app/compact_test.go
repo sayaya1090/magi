@@ -186,20 +186,34 @@ func TestMaybeCompactReservesSystemAndToolSpaceInMessageBudget(t *testing.T) {
 func TestCompactMaxTokensAndKVCacheHotDeferral(t *testing.T) {
 	a := &App{cfg: Config{CompactRatio: 0.8, CompactMaxTokens: 120000}}
 	if got := a.compactBudget(1_000_000); got != 120000 {
-		t.Fatalf("1M soft budget = %d, want 120000", got)
+		t.Fatalf("1M explicit-cap soft budget = %d, want 120000", got)
 	}
 	if got := a.hardCompactBudget(1_000_000); got != 240000 {
-		t.Fatalf("1M hard budget = %d, want 240000", got)
+		t.Fatalf("1M explicit-cap hot hard budget = %d, want 240000", got)
 	}
-	if got := a.compactBudget(128_000); got != 102400 {
-		t.Fatalf("128k soft budget = %d, want 102400", got)
+	// 128k proportional soft = 128000 * 0.8 * 0.75 = 76800, hard = 128000 * 0.8 = 102400.
+	if got := a.compactBudget(128_000); got != 76800 {
+		t.Fatalf("128k soft budget = %d, want 76800", got)
 	}
 	if got := a.hardCompactBudget(128_000); got != 102400 {
 		t.Fatalf("128k hard budget = %d, want 102400", got)
 	}
+	aAuto := &App{cfg: Config{CompactRatio: 0.8}.withDefaults()}
+	if aAuto.cfg.CompactMaxTokens != 0 {
+		t.Fatalf("default CompactMaxTokens = %d, want 0 (proportional auto)", aAuto.cfg.CompactMaxTokens)
+	}
+	if got := aAuto.compactBudget(1_000_000); got != 600000 {
+		t.Fatalf("1M default soft budget = %d, want 600000", got)
+	}
+	if got := aAuto.hardCompactBudget(1_000_000); got != 800000 {
+		t.Fatalf("1M default hard budget = %d, want 800000", got)
+	}
 	aDisabled := &App{cfg: Config{CompactRatio: 0.8, CompactMaxTokens: -1}}
-	if got := aDisabled.compactBudget(1_000_000); got != 800000 {
-		t.Fatalf("disabled cap budget = %d, want 800000", got)
+	if got := aDisabled.compactBudget(1_000_000); got != 600000 {
+		t.Fatalf("disabled cap soft budget = %d, want 600000", got)
+	}
+	if got := aDisabled.hardCompactBudget(1_000_000); got != 800000 {
+		t.Fatalf("disabled cap hard budget = %d, want 800000", got)
 	}
 
 	now := time.Now()

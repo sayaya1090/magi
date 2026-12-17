@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,36 +24,206 @@ const keepRecentEvents = 6
 
 const kvCacheHotTTL = 5 * time.Minute
 
-// compactBudget returns the effective soft token budget before elision and cold-cache
-// auto-compaction fire: window * CompactRatio, capped by CompactMaxTokens when positive so
-// 1M-window models do not carry 500k-800k tokens of stale tool outputs in long-lived sessions.
-func (a *App) compactBudget(window int) int {
-	if window <= 0 {
-		return 0
-	}
-	budget := int(float64(window) * a.cfg.CompactRatio)
-	if a.cfg.CompactMaxTokens > 0 && budget > a.cfg.CompactMaxTokens {
-		budget = a.cfg.CompactMaxTokens
-	}
-	return budget
+const (
+	// softBudgetFactor places the soft tool-result elision threshold at 75% of the
+	// full-compaction ratio (0.60 of usable input when CompactRatio is 0.80), so
+	// cheap tail cleanup runs around 50–60% of the window while full summarization
+	// waits until ~75–80%.
+	softBudgetFactor = 0.75
+	// maxAutoOutputReserve caps output space automatically derived from model metadata
+	// so synthetic probe defaults (e.g. window/4 on a 1M window) do not shrink usable
+	// input by hundreds of thousands of tokens. Covers 64K-output models like Gemini 2.5 Pro
+	// and Claude Sonnet 4.6.
+	maxAutoOutputReserve = 65536
+	// maxAutoOutputShare prevents automatic output reservation from consuming more than
+	// 25% of the effective window on compact or provider-capped windows.
+	maxAutoOutputShare = 4
+)
+
+// CompactBudgetPlan records the derived soft/hard auto-compaction thresholds and
+// the basis for each limit. All budgets describe TOTAL input tokens (system prompt +
+// tool schemas + conversation messages) after reserving output space.
+type CompactBudgetPlan struct {
+	ModelWindow        int
+	ProviderInputLimit int
+	EffectiveWindow    int
+	OutputReserve      int
+	UsableInput        int
+	SoftBudget         int
+	HardBudget         int
+	HotHardBudget      int
+	ExplicitCapActive  bool
+	SoftCapBasis       string
+	HardCapBasis       string
 }
 
-// hardCompactBudget returns the mid-turn ceiling used when the provider's KV prefix cache is
-// likely still hot (<5m since the last assistant output). Between compactBudget and
-// hardCompactBudget, tail-side tool-result elision runs immediately while head-rewriting full
-// folds wait until the cache cools between turns (or context exceeds hardCompactBudget).
-func (a *App) hardCompactBudget(window int) int {
-	if window <= 0 {
-		return 0
+// CompactDecision is a sanitized diagnostic record for one over-soft-budget evaluation.
+// It carries only numeric counts, identifiers, booleans, and fixed reason codes — never
+// raw prompt, message, tool output, or summary text.
+type CompactDecision struct {
+	SessionID         string
+	Model             string
+	Plan              CompactBudgetPlan
+	TokensBefore      int
+	FixedTokens       int
+	ElidedCount       int
+	TokensAfterElide  int
+	CacheHot          bool
+	FullThreshold     int
+	Action            string
+	FullCompactReason string
+}
+
+// LogLine renders a single-line structured log without any raw conversation content.
+func (d CompactDecision) LogLine() string {
+	return fmt.Sprintf(
+		"magi: compact decision session=%s model=%s action=%s effective_window=%d model_window=%d provider_input_limit=%d output_reserve=%d usable_input=%d soft_budget=%d soft_basis=%s hard_budget=%d hard_basis=%s full_threshold=%d tokens_before=%d fixed_tokens=%d elided=%d tokens_after_elide=%d cache_hot=%t full_compact_reason=%s",
+		d.SessionID, d.Model, d.Action,
+		d.Plan.EffectiveWindow, d.Plan.ModelWindow, d.Plan.ProviderInputLimit, d.Plan.OutputReserve, d.Plan.UsableInput,
+		d.Plan.SoftBudget, d.Plan.SoftCapBasis, d.Plan.HardBudget, d.Plan.HardCapBasis, d.FullThreshold,
+		d.TokensBefore, d.FixedTokens, d.ElidedCount, d.TokensAfterElide, d.CacheHot, d.FullCompactReason,
+	)
+}
+
+func (a *App) recordCompactDecision(d CompactDecision) {
+	log.Printf("%s", d.LogLine())
+	if a.cfg.OnCompactDecision != nil {
+		a.cfg.OnCompactDecision(d)
 	}
-	ratioBudget := int(float64(window) * a.cfg.CompactRatio)
-	if a.cfg.CompactMaxTokens > 0 {
-		hard := a.cfg.CompactMaxTokens * 2
-		if hard < ratioBudget {
-			return hard
+}
+
+func (a *App) providerInputLimit(modelID string) int {
+	if a.cfg.ProviderInputLimit != nil {
+		if n, ok := a.cfg.ProviderInputLimit(modelID); ok && n > 0 {
+			return n
 		}
 	}
-	return ratioBudget
+	if lp, ok := a.llm.(interface{ InputTokenLimit(string) (int, bool) }); ok {
+		if n, ok := lp.InputTokenLimit(modelID); ok && n > 0 {
+			return n
+		}
+	}
+	return 0
+}
+
+func (a *App) outputReserve(modelID string, effectiveWindow int) int {
+	if effectiveWindow <= 0 {
+		return 0
+	}
+	if a.cfg.MaxOutputTokens > 0 {
+		r := a.cfg.MaxOutputTokens
+		if cap := effectiveWindow / 2; r > cap {
+			r = cap
+		}
+		return r
+	}
+	if a.cfg.Models != nil {
+		info := a.cfg.Models.Get(modelID)
+		if info.MaxOutput > 0 {
+			r := info.MaxOutput
+			if r > maxAutoOutputReserve {
+				r = maxAutoOutputReserve
+			}
+			if cap := effectiveWindow / maxAutoOutputShare; r > cap {
+				r = cap
+			}
+			return r
+		}
+	}
+	return 0
+}
+
+// compactBudgetPlan computes the effective window, output reserve, usable input budget,
+// and soft/hard compaction thresholds for modelID.
+func (a *App) compactBudgetPlan(modelID string) CompactBudgetPlan {
+	modelWindow := a.contextWindow(modelID)
+	providerLimit := a.providerInputLimit(modelID)
+	effectiveWindow := modelWindow
+	providerConstrained := false
+	if providerLimit > 0 && (effectiveWindow <= 0 || providerLimit < effectiveWindow) {
+		effectiveWindow = providerLimit
+		providerConstrained = true
+	}
+	reserve := a.outputReserve(modelID, effectiveWindow)
+	return a.planCompactBudget(modelWindow, providerLimit, effectiveWindow, providerConstrained, reserve)
+}
+
+func (a *App) planCompactBudget(modelWindow, providerLimit, effectiveWindow int, providerConstrained bool, reserve int) CompactBudgetPlan {
+	if effectiveWindow <= 0 {
+		return CompactBudgetPlan{ModelWindow: modelWindow, ProviderInputLimit: providerLimit}
+	}
+	usable := effectiveWindow - reserve
+	if usable <= 0 {
+		usable = effectiveWindow
+	}
+	ratio := a.cfg.CompactRatio
+	if ratio <= 0 || ratio > 1 {
+		ratio = 0.8
+	}
+	propHard := int(float64(usable) * ratio)
+	propSoft := int(float64(usable) * ratio * softBudgetFactor)
+
+	softBasis := "proportional_soft"
+	hardBasis := "proportional_ratio"
+	if providerConstrained {
+		softBasis = "provider_input_limit_soft"
+		hardBasis = "provider_input_limit_ratio"
+	} else if a.cfg.CompactMaxTokens < 0 {
+		softBasis = "proportional_soft_cap_disabled"
+		hardBasis = "proportional_ratio_cap_disabled"
+	}
+
+	plan := CompactBudgetPlan{
+		ModelWindow:        modelWindow,
+		ProviderInputLimit: providerLimit,
+		EffectiveWindow:    effectiveWindow,
+		OutputReserve:      reserve,
+		UsableInput:        usable,
+		SoftBudget:         propSoft,
+		HardBudget:         propHard,
+		HotHardBudget:      propHard,
+		SoftCapBasis:       softBasis,
+		HardCapBasis:       hardBasis,
+	}
+
+	if a.cfg.CompactMaxTokens > 0 {
+		cap := a.cfg.CompactMaxTokens
+		if cap < plan.SoftBudget {
+			plan.SoftBudget = cap
+			plan.SoftCapBasis = "explicit_compact_max_tokens"
+			plan.HardBudget = cap
+			plan.HardCapBasis = "explicit_compact_max_tokens"
+			plan.ExplicitCapActive = true
+			hot := cap * 2
+			if hot > propHard {
+				hot = propHard
+			}
+			plan.HotHardBudget = hot
+		} else if cap < plan.HardBudget {
+			plan.HardBudget = cap
+			plan.HotHardBudget = cap
+			plan.HardCapBasis = "explicit_compact_max_tokens"
+			plan.ExplicitCapActive = true
+		}
+	}
+	return plan
+}
+
+// compactBudget returns the effective soft token budget before tail-side elision runs
+// for a raw window without model-specific output reservation.
+func (a *App) compactBudget(window int) int {
+	return a.planCompactBudget(window, 0, window, false, 0).SoftBudget
+}
+
+// hardCompactBudget returns the full-compaction token ceiling for a raw window.
+// When an explicit positive CompactMaxTokens caps below the proportional soft budget,
+// hot KV caches (<5m) defer full folds up to 2x that cap (bounded by window * CompactRatio).
+func (a *App) hardCompactBudget(window int) int {
+	p := a.planCompactBudget(window, 0, window, false, 0)
+	if p.ExplicitCapActive {
+		return p.HotHardBudget
+	}
+	return p.HardBudget
 }
 
 // kvCacheLikelyHot reports whether the session had an assistant LLM output within kvCacheHotTTL.
@@ -71,84 +242,215 @@ func kvCacheLikelyHot(evs []event.Event, now time.Time) bool {
 	return false
 }
 
-// maybeCompact summarizes older context when the estimated token count exceeds
-// the model's window budget, returning true if a compaction event was appended.
-// (M6 context-aware compaction, building on F-COMPACT.)
-// msgs is reconstruct(evs), built once per step by the caller and shared (reconstruct is
-// O(events); this sizing check runs every step).
+// maybeCompact manages auto-compaction in two distinct tiers:
+//  1. Soft threshold (proportional ~50–60% of window, or explicit compact_max_tokens): runs
+//     cheap tail-side tool-result elision only.
+//  2. Hard threshold (proportional ~75–80% of usable input, or explicit cap): runs full
+//     history summarization when post-elision tokens still exceed the threshold.
+//
+// Under the default proportional policy, a cold KV cache never triggers early full
+// summarization between SoftBudget and HardBudget. System prompt and tool schema tokens
+// are included in total input tokens and subtracted at most once when sizing message space.
 func (a *App) maybeCompact(ctx context.Context, s session.Session, agent AgentSpec, actor event.Actor, evs []event.Event, msgs []session.Message, sys string) bool {
+	var previews resultPreviews
+	if !agent.preserveContext {
+		specs := a.sessionToolSpecs(s.ID, agent)
+		if canPreview(specs, contextToolNames(specs)) {
+			previews = make(resultPreviews)
+			projected := make([]session.Message, len(msgs))
+			for i, m := range msgs {
+				parts := make([]session.Part, len(m.Parts))
+				copy(parts, m.Parts)
+				m.Parts = parts
+				projected[i] = m
+			}
+			previews.apply(projected)
+			msgs = projected
+		}
+	}
+	return a.maybeCompactWithPreviews(ctx, s, agent, actor, evs, msgs, sys, previews)
+}
+
+func (a *App) maybeCompactWithPreviews(ctx context.Context, s session.Session, agent AgentSpec, actor event.Actor, evs []event.Event, msgs []session.Message, sys string, previews resultPreviews) bool {
 	if agent.preserveContext {
 		return false
 	}
-	window := a.contextWindow(s.Model.Model)
-	if window <= 0 {
+	plan := a.compactBudgetPlan(s.Model.Model)
+	if plan.EffectiveWindow <= 0 || plan.SoftBudget <= 0 || plan.HardBudget <= 0 {
 		return false // unknown/unlimited window → no ratio-based auto-compaction
 	}
-	budget := a.compactBudget(window)
 	// The provider's real prompt_tokens lags within a turn (it reflects the last completed
 	// call), so as a turn accumulates large tool results the trigger would under-count and
 	// miss the growth. Use whichever is larger — the real count or the current estimate.
 	tokens := a.contextTokens(s.ID, sys, msgs)
 	// The tool block rides on every request — names, descriptions and schemas, ~6-7k tokens on the
-	// default roster — and the estimate never counted it, so on a backend that reports no real
-	// prompt_tokens (many local ones) the meter and this trigger ran that much light and compaction
-	// fired late. Cheap to add: summing lengths, no marshalling.
+	// default roster — and is counted once in total input tokens alongside system and messages.
 	fixed := estimateTokens(sys, nil) + toolSpecTokens(a.sessionToolSpecs(s.ID, agent))
 	scale := a.estimateScaleOf(s.ID)
-	if est := scaleEstimate(fixed+estimateTokens("", msgs), scale); est > tokens {
+	scaledFixed := scaleEstimate(fixed, scale)
+	msgTokensBefore := estimateTokens("", msgs)
+	scaledMsgBefore := scaleEstimate(msgTokensBefore, scale)
+	if est := scaleEstimate(fixed+msgTokensBefore, scale); est > tokens {
 		tokens = est
 	}
-	if tokens <= budget {
+	if tokens <= plan.SoftBudget {
 		return false
 	}
-	// Reserve the fixed prompt/catalog before deciding whether messages fit.
+	// Reserve the fixed prompt/catalog ONCE when deciding whether messages fit.
 	// Comparing messages with the entire budget skipped requests whose combined
-	// size was already over it. If fixed content alone consumes the budget,
-	// retain the old guard: shrink oversized history, but do not repeatedly
-	// summarize a small conversation to try to reclaim immutable instructions.
-	messageBudget := budget - fixed
-	if messageBudget <= 0 {
-		messageBudget = budget
+	// size was already over it. If fixed content alone consumes even the hard budget,
+	// retain the guard so small conversations are not repeatedly folded for immutable prompts.
+	softMsgBudget := plan.SoftBudget - scaledFixed
+	guardMsgBudget := softMsgBudget
+	if guardMsgBudget <= 0 {
+		guardMsgBudget = plan.HardBudget - scaledFixed
+		if guardMsgBudget <= 0 {
+			guardMsgBudget = plan.HardBudget
+		}
 	}
-	if scaleEstimate(estimateTokens("", msgs), scale) <= messageBudget {
+	if scaledMsgBefore <= guardMsgBudget {
+		a.recordCompactDecision(CompactDecision{
+			SessionID:         string(s.ID),
+			Model:             s.Model.Model,
+			Plan:              plan,
+			TokensBefore:      tokens,
+			FixedTokens:       scaledFixed,
+			TokensAfterElide:  tokens,
+			FullThreshold:     plan.HardBudget,
+			Action:            "skip_messages_fit",
+			FullCompactReason: "none",
+		})
 		return false
 	}
-	// Over budget: a compaction starts here, so take the lock now, before the cheap cut too. If one
+	// Over soft budget: take the compaction lock now, before the cheap cut too. If one
 	// is already running (a manual one from a client), this step does not start another.
 	if !a.beginCompaction(s.ID) {
 		return false
 	}
 	defer a.endCompaction(s.ID)
-	// Before the fold, the cheaper cut: give up recent bulky tool results instead of the oldest
-	// turns. A fold rewrites the head, so the cache re-bills everything behind it and a summariser
-	// call is paid to preserve what cannot be re-derived; an elided result costs neither — the
-	// replacement lands near the TAIL, and the bytes are re-derivable (the file is still on disk,
-	// the command still runs). Only DIGESTED results qualify: if the assistant never narrated what
-	// a result meant, eliding it deletes knowledge that exists nowhere else, and that is exactly
-	// what the fold's summary is for. When eliding reclaims enough, the fold does not run at all;
-	// when it cannot, the fold runs over what remains.
-	over := estimateTokens("", msgs) - scaleKeep(messageBudget, scale)
-	// Leave generous room for later tool results so a single elision pass avoids repeatedly
-	// tripping the threshold every few steps and re-writing the KV cache tail. The lower target
-	// is best effort: reaching the original budget still suffices to avoid a summarizer call.
-	headroom := scaleKeep(min(budget/3, messageBudget/2), scale)
-	elided := false
-	if n, covered := a.elideResultsToTarget(ctx, s, actor, evs, msgs, over, over+headroom); n > 0 {
-		elided = true
-		if covered {
-			return true
-		}
-		evs, _ = a.store.Read(ctx, s.ID, 0)
+
+	// Tier 1 (Soft threshold): cheap tail-side tool-result elision.
+	elideMsgTarget := softMsgBudget
+	if elideMsgTarget <= 0 {
+		elideMsgTarget = guardMsgBudget
 	}
-	// A full fold rewrites the head and invalidates the entire KV prefix cache. When only the
-	// soft CompactMaxTokens cap tripped (below hardCompactBudget) while the KV cache is still
-	// hot (<5m since the last assistant output), keep the hot prefix intact until the cache cools
-	// off between turns or context reaches the hard ceiling.
-	hardBudget := a.hardCompactBudget(window)
-	if hardBudget > budget && tokens <= hardBudget && kvCacheLikelyHot(evs, time.Now()) {
+	over := msgTokensBefore - scaleKeep(elideMsgTarget, scale)
+	headroom := scaleKeep(min(plan.SoftBudget/3, elideMsgTarget/2), scale)
+	elidedCount := 0
+	elided := false
+	tokensAfterElide := tokens
+	msgTokensAfter := msgTokensBefore
+	if over > 0 {
+		if n, _ := a.elideResultsToTarget(ctx, s, actor, evs, msgs, over, over+headroom); n > 0 {
+			elidedCount = n
+			elided = true
+			// The prior provider prompt_tokens measured the pre-elision request; clear it so the
+			// post-elision decision and live context meter reflect the reduced projection instead
+			// of being masked by stale usage.
+			a.setPromptTokens(s.ID, 0)
+			if fresh, err := a.store.Read(ctx, s.ID, 0); err == nil {
+				evs = fresh
+			}
+			postMsgs := reconstruct(a.liveEvents(s.ID, evs))
+			a.dedupToolResults(postMsgs)
+			if previews != nil {
+				previews.apply(postMsgs)
+			}
+			msgTokensAfter = estimateTokens("", postMsgs)
+			tokensAfterElide = scaleEstimate(fixed+msgTokensAfter, scale)
+		}
+	}
+
+	cacheHot := kvCacheLikelyHot(evs, time.Now())
+	fullThreshold := plan.HardBudget
+	fullReason := "exceeded_hard_budget"
+	if plan.ExplicitCapActive && cacheHot && plan.HotHardBudget > fullThreshold {
+		fullThreshold = plan.HotHardBudget
+		fullReason = "exceeded_hot_hard_budget"
+	} else if plan.ExplicitCapActive && !cacheHot && plan.HardCapBasis == "explicit_compact_max_tokens" {
+		fullReason = "exceeded_explicit_cap_cold_cache"
+	}
+
+	if elided && (tokensAfterElide <= plan.SoftBudget || (scaledFixed >= plan.SoftBudget && scaleEstimate(msgTokensAfter, scale) <= elideMsgTarget)) {
+		a.recordCompactDecision(CompactDecision{
+			SessionID:         string(s.ID),
+			Model:             s.Model.Model,
+			Plan:              plan,
+			TokensBefore:      tokens,
+			FixedTokens:       scaledFixed,
+			ElidedCount:       elidedCount,
+			TokensAfterElide:  tokensAfterElide,
+			CacheHot:          cacheHot,
+			FullThreshold:     fullThreshold,
+			Action:            "elide_only",
+			FullCompactReason: "none",
+		})
+		return true
+	}
+
+	// Tier 2 (Hard threshold): full history fold only when post-elision tokens still
+	// exceed fullThreshold.
+	if tokensAfterElide <= fullThreshold {
+		action := "defer_below_hard"
+		if plan.ExplicitCapActive && cacheHot && tokensAfterElide > plan.HardBudget {
+			action = "defer_hot_cache"
+		}
+		a.recordCompactDecision(CompactDecision{
+			SessionID:         string(s.ID),
+			Model:             s.Model.Model,
+			Plan:              plan,
+			TokensBefore:      tokens,
+			FixedTokens:       scaledFixed,
+			ElidedCount:       elidedCount,
+			TokensAfterElide:  tokensAfterElide,
+			CacheHot:          cacheHot,
+			FullThreshold:     fullThreshold,
+			Action:            action,
+			FullCompactReason: "none",
+		})
 		return elided
 	}
-	return a.compactNowHeld(ctx, s, agent, actor, evs)
+
+	hardMsgBudget := fullThreshold - scaledFixed
+	if hardMsgBudget <= 0 {
+		hardMsgBudget = fullThreshold
+	}
+	if scaleEstimate(msgTokensAfter, scale) <= hardMsgBudget {
+		a.recordCompactDecision(CompactDecision{
+			SessionID:         string(s.ID),
+			Model:             s.Model.Model,
+			Plan:              plan,
+			TokensBefore:      tokens,
+			FixedTokens:       scaledFixed,
+			ElidedCount:       elidedCount,
+			TokensAfterElide:  tokensAfterElide,
+			CacheHot:          cacheHot,
+			FullThreshold:     fullThreshold,
+			Action:            "skip_messages_fit",
+			FullCompactReason: "none",
+		})
+		return elided
+	}
+
+	folded := a.compactNowHeld(ctx, s, agent, actor, evs, fixed)
+	action := "full_compact"
+	if !folded {
+		action = "full_compact_noop"
+	}
+	a.recordCompactDecision(CompactDecision{
+		SessionID:         string(s.ID),
+		Model:             s.Model.Model,
+		Plan:              plan,
+		TokensBefore:      tokens,
+		FixedTokens:       scaledFixed,
+		ElidedCount:       elidedCount,
+		TokensAfterElide:  tokensAfterElide,
+		CacheHot:          cacheHot,
+		FullThreshold:     fullThreshold,
+		Action:            action,
+		FullCompactReason: fullReason,
+	})
+	return folded || elided
 }
 
 // elideMinBytes: below this a result is not worth a stub — the stub itself is ~150 bytes, and a
@@ -189,10 +491,13 @@ func (a *App) toolReadOnly(name string) bool {
 // estimated savings covered the overage.
 //
 // Newest-first is the cache arithmetic: replacing a result re-bills only what follows it, so the
-// later the cut, the cheaper. The single newest result is exempt — it is what the model is about
-// to act on. "Digested" means an assistant TEXT part follows the result somewhere before the next
-// tool result: the model wrote down what it learned, so the raw bytes are redundant as well as
-// re-derivable. An undigested result is left for the fold, whose summary supplies the digestion.
+// later the cut, the cheaper. The newest result batch is exempt — it is what the model is about
+// to act on. Candidates separate committed delivery (the model saw the result and produced a
+// non-cut, non-cancelled response) from preserved evidence (non-blank follow-up text that retains
+// the result's anchors, not merely whitespace or a silent next tool call). Unresolved error and
+// uncertain (MayHaveRun) results stay protected in both tiers until a later matching success or
+// resolution clears them; unevidenced results stay out of tier 1 (and remain eligible for tier 2
+// only when delivered and produced by a re-derivable read-only tool).
 func (a *App) elideRecentResults(ctx context.Context, s session.Session, actor event.Actor, evs []event.Event, overTokens int) (int, bool) {
 	return a.elideResultsToTarget(ctx, s, actor, evs, reconstruct(evs), overTokens, overTokens)
 }
@@ -201,7 +506,6 @@ func (a *App) elideResultsToTarget(ctx context.Context, s session.Session, actor
 	if overTokens <= 0 {
 		return 0, true
 	}
-	already := map[string]bool{}
 	// A previous fold already hid old raw results. Do not count those bytes as
 	// reclaimed from the current model context or mark them elided for no gain.
 	// A stored result may only occupy a short preview in the model request.
@@ -213,45 +517,20 @@ func (a *App) elideResultsToTarget(ctx context.Context, s session.Session, actor
 			}
 		}
 	}
-	type cand struct {
-		callID string
-		bytes  int
-	}
-	var results []cand // every tool result, in order
-	digested := map[string]bool{}
-	toolOf := map[string]string{} // callID → tool name, for the read-only tier
-	lastResult := ""              // callID of the newest result — exempt
-	for _, ev := range evs {
-		switch ev.Type {
-		case event.TypeResultElided:
-			var d event.ResultElidedData
-			if json.Unmarshal(ev.Data, &d) == nil {
-				already[d.CallID] = true
-			}
-		case event.TypePartAppended:
-			var d event.PartAppendedData
-			if json.Unmarshal(ev.Data, &d) != nil {
-				continue
-			}
-			for _, p := range []session.Part{d.Part} {
-				if p.ToolCall != nil {
-					toolOf[p.ToolCall.CallID] = p.ToolCall.Name
-				}
-				if p.ToolResult != nil && activeResults[p.ToolResult.CallID] > 0 {
-					results = append(results, cand{p.ToolResult.CallID, len(p.ToolResult.Content)})
-					lastResult = p.ToolResult.CallID
-				}
-				if p.Kind == session.PartText && d.Role == session.RoleAssistant && len(results) > 0 {
-					digested[results[len(results)-1].callID] = true
-				}
-			}
-		}
-	}
-	saved, n := 0, 0
+	referenced := dedupReferencedCalls(msgs)
+	analysis := analyzeElisionCandidates(evs, activeResults)
+	already := analysis.already
+	results := analysis.results
+	lastBatchID := analysis.lastBatchID
+
+	savedBytes, n := 0, 0
 	for i := len(results) - 1; i >= 0; i-- {
 		c := results[i]
-		if c.callID == lastResult || c.callID == "" || already[c.callID] ||
-			!digested[c.callID] || activeResults[c.callID] < elideMinBytes {
+		if c.protected(already, lastBatchID) || referenced[c.callID] || !c.evidenced || activeResults[c.callID] < elideMinBytes {
+			continue
+		}
+		netBytes := elideNetSavedBytes(activeResults[c.callID], c.bytes)
+		if netBytes <= 0 {
 			continue
 		}
 		d, _ := json.Marshal(event.ResultElidedData{CallID: c.callID, Bytes: c.bytes})
@@ -259,34 +538,39 @@ func (a *App) elideResultsToTarget(ctx context.Context, s session.Session, actor
 			break
 		}
 		already[c.callID] = true
-		saved += activeResults[c.callID] / 4
+		savedBytes += netBytes
 		n++
-		if saved >= target {
+		if savedBytes/4 >= target {
 			break
 		}
 	}
-	// Second tier: old read-only looks, oldest first, the newest keepFreshLooks spared.
+	// Second tier: old read-only looks that have already been delivered to a committed
+	// response, oldest first, with unresolved errors and the newest keepFreshLooks spared.
 	looks := 0
-	if saved < target {
-		var reads []cand
+	if savedBytes/4 < target {
+		var reads []elisionCandidate
 		for _, c := range results {
-			if c.callID == lastResult || c.callID == "" || already[c.callID] ||
-				activeResults[c.callID] < elideLookMinBytes || !a.toolReadOnly(toolOf[c.callID]) {
+			if c.protected(already, lastBatchID) || referenced[c.callID] ||
+				activeResults[c.callID] < elideLookMinBytes || !a.toolReadOnly(c.toolName) {
 				continue
 			}
 			reads = append(reads, c)
 		}
-		for i := 0; i < len(reads)-keepFreshLooks && saved < target; i++ {
+		for i := 0; i < len(reads)-keepFreshLooks && savedBytes/4 < target; i++ {
 			c := reads[i]
 			if already[c.callID] {
 				continue // taken by the first tier in this same pass
+			}
+			netBytes := elideNetSavedBytes(activeResults[c.callID], c.bytes)
+			if netBytes <= 0 {
+				continue
 			}
 			d, _ := json.Marshal(event.ResultElidedData{CallID: c.callID, Bytes: c.bytes})
 			if a.appendFact(ctx, s.ID, event.TypeResultElided, actor, d) != nil {
 				break
 			}
 			already[c.callID] = true
-			saved += activeResults[c.callID] / 4
+			savedBytes += netBytes
 			n++
 			looks++
 		}
@@ -299,7 +583,17 @@ func (a *App) elideResultsToTarget(ctx context.Context, s session.Session, actor
 		a.emitToolProgress(s.ID, actor, compactDoingCall, "compact",
 			fmt.Sprintf("freed the window by eliding %d bulky tool result(s) — %s", n, what))
 	}
-	return n, saved >= overTokens
+	return n, savedBytes/4 >= overTokens
+}
+
+// elideNetSavedBytes returns the net bytes reclaimed when a tool result currently
+// occupying visibleBytes in the model request is replaced by elideStub(origBytes).
+func elideNetSavedBytes(visibleBytes, origBytes int) int {
+	net := visibleBytes - len(elideStub(origBytes))
+	if net < 0 {
+		return 0
+	}
+	return net
 }
 
 // compactNow folds older context into a summary down to the last keepRecentEvents facts,
@@ -313,11 +607,11 @@ func (a *App) compactNow(ctx context.Context, s session.Session, agent AgentSpec
 		return false // another compaction is running for this session
 	}
 	defer a.endCompaction(s.ID)
-	return a.compactNowHeld(ctx, s, agent, actor, evs)
+	return a.compactNowHeld(ctx, s, agent, actor, evs, 0)
 }
 
 // compactNowHeld is the fold itself; the caller holds the session's compaction lock.
-func (a *App) compactNowHeld(ctx context.Context, s session.Session, agent AgentSpec, actor event.Actor, evs []event.Event) bool {
+func (a *App) compactNowHeld(ctx context.Context, s session.Session, agent AgentSpec, actor event.Actor, evs []event.Event, fixedTokens int) bool {
 	// Resolve copies across the entire log before cutting it at the fold boundary.
 	evs = dropResurfacedOrigins(evs)
 	// Find the boundary: keep the last keepRecentEvents fact events verbatim.
@@ -407,15 +701,34 @@ func (a *App) compactNowHeld(ctx context.Context, s session.Session, agent Agent
 	if prior != "" {
 		summary = prior + "\n\n" + summary
 	}
-	if cap := a.briefCapTokens(s); cap > 0 && briefTokens(summary) > cap {
-		summary = a.condenseIfItShrinks(ctx, agent, s, actor, summary, cap)
+	briefCap := a.briefCapTokens(s)
+	if briefCap > 0 && briefTokens(summary) > briefCap {
+		recallTopics := validRecallTopics(evs, shards)
+		if reduced, ok := reduceBriefForBudget(summary, briefCap, recallTopics); ok {
+			a.emitToolProgress(s.ID, actor, compactDoingCall, "compact",
+				fmt.Sprintf("trimmed repeated/completed brief history (%d → %d tokens, cap %d)",
+					briefTokens(summary), briefTokens(reduced), briefCap))
+			summary = reduced
+		}
+		if briefTokens(summary) > briefCap {
+			beforeCondense := summary
+			summary = a.condenseIfItShrinks(ctx, agent, s, actor, summary, briefCap)
+			if summary != beforeCondense && briefTokens(summary) > briefCap {
+				if reduced, ok := reduceBriefForBudget(summary, briefCap, recallTopics); ok {
+					summary = reduced
+				}
+			}
+		}
 	}
 
+	if fixedTokens <= 0 {
+		fixedTokens = a.fixedPromptTokens(s.ID, s, agent, evs)
+	}
 	compaction := event.CompactionData{
 		Summary: summary, ReplacesUpToSeq: boundary, Shards: shards,
 		TokensBefore: estimateTokens("", reconstruct(evs)),
 	}
-	compaction.TokensAfter = compactedHistoryTokens(evs, compaction)
+	compaction.TokensAfter, compaction.Breakdown = measureCompaction(evs, compaction, fixedTokens, briefCap)
 	d, _ := json.Marshal(compaction)
 	if err := a.appendFact(ctx, s.ID, event.TypeCompaction, actor, d); err != nil {
 		return false
@@ -429,9 +742,12 @@ func (a *App) compactNowHeld(ctx context.Context, s session.Session, agent Agent
 	// And say what it cost. The numbers are the ones the fact carries, so the line and the record
 	// cannot disagree — and "what did I just lose" is the question somebody has when they see the
 	// transcript fold underneath them.
-	a.emitToolProgress(s.ID, actor, compactDoingCall, "compact",
-		fmt.Sprintf("compacted — %d → %d tokens, %d messages summarised, %d topics recallable",
-			tokensBefore, tokensAfter, len(older), len(shards)))
+	progressMsg := fmt.Sprintf("compacted — %d → %d tokens, %d messages summarised, %d topics recallable",
+		tokensBefore, tokensAfter, len(older), len(shards))
+	if bd := compaction.Breakdown; bd != nil {
+		progressMsg += fmt.Sprintf(" (summary %d, recall %d, recent %d, fixed %d)", bd.Summary, bd.RecallHint, bd.Recent, bd.Fixed)
+	}
+	a.emitToolProgress(s.ID, actor, compactDoingCall, "compact", progressMsg)
 	// The real prompt count is now a measurement of a context that no longer exists — and it is
 	// the LARGER number, so the trigger (which takes max of the real count and the estimate) would
 	// keep firing on the emptied window. The log-derived reader already zeroes it after a fold for
@@ -776,7 +1092,7 @@ func flattenForSummary(msgs []session.Message) []session.Message {
 // keepTailTokens is how much recent conversation a fold keeps verbatim: CompactKeep of the
 // compaction budget. 0 when the window is unknown — then the event-count floor is all there is.
 func (a *App) keepTailTokens(s session.Session) int {
-	budget := a.compactBudget(a.contextWindow(s.Model.Model))
+	budget := a.compactBudgetPlan(s.Model.Model).HardBudget
 	if budget <= 0 {
 		return 0
 	}
@@ -795,7 +1111,7 @@ func scaleKeep(keep int, scale float64) int {
 // compaction budget, or a fixed 4k when the window is unknown (an unbounded brief on an unknown
 // window is the one case where the accumulation could eat the window it exists to save).
 func (a *App) briefCapTokens(s session.Session) int {
-	budget := a.compactBudget(a.contextWindow(s.Model.Model))
+	budget := a.compactBudgetPlan(s.Model.Model).HardBudget
 	if budget <= 0 {
 		return 4000
 	}
@@ -843,6 +1159,11 @@ func (a *App) condenseIfItShrinks(ctx context.Context, agent AgentSpec, s sessio
 		fmt.Sprintf("the running brief outgrew its share (%d tokens over %d) — condensing it", size, cap))
 	condensed := a.condenseBrief(ctx, agent, s, brief, cap)
 	if condensed == "" {
+		if ctx.Err() == nil {
+			a.emitToolProgress(s.ID, actor, compactDoingCall, "compact",
+				fmt.Sprintf("condensing the brief (%d tokens) returned empty — keeping the original until it grows", size))
+			a.setCondenseFailed(s.ID, size)
+		}
 		return brief
 	}
 	if got := briefTokens(condensed); float64(got) > float64(size)*condenseKeep {
@@ -1056,7 +1377,7 @@ func (a *App) condenseBrief(ctx context.Context, agent AgentSpec, s session.Sess
 	system := condensePrompt + a.compactionGuidance(ctx, s)
 	// A number, not just "shorter": told only to keep every identifier verbatim, the model kept
 	// nearly everything (measured 91–99% of the input written back).
-	system += fmt.Sprintf("\n\nThe brief is about %d tokens. Write at most %d tokens: merge and drop the detail of closed items first, and keep open items and the names in play.", briefTokens(brief), target)
+	system += fmt.Sprintf("\n\nThe brief is about %d tokens. Write at most %d tokens: merge or drop repeated details of completed work (Done) first, and preserve goals, user constraints, decision rationale, unresolved errors, remaining verification conditions (Open), and exact names.", briefTokens(brief), target)
 	if d := langDirective(brief); d != "" {
 		system += "\n\n" + d
 	}
@@ -1262,7 +1583,7 @@ func (a *App) compactForOverflow(ctx context.Context, s session.Session, agent A
 	for attempt := 0; attempt < 4; attempt++ {
 		if a.beginCompaction(s.ID) {
 			defer a.endCompaction(s.ID)
-			return a.compactNowHeld(ctx, s, agent, actor, evs)
+			return a.compactNowHeld(ctx, s, agent, actor, evs, 0)
 		}
 		before := lastCompactionBoundary(evs)
 		a.emitToolProgress(s.ID, actor, "", agent.Name, "context too large for the model — waiting for the compaction already running")

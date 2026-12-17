@@ -903,7 +903,7 @@ func (a *App) applyToolControl(ctx context.Context, tc turnCtx, ts *turnState, e
 		// "redirect" re-anchors turnTask; "append" folds the steer in as a constraint
 		// on the work already under way; "queue"/"" leaves turnTask untouched, and an
 		// empty resolve means it was already absorbed, so the route is a no-op.
-		if mid, it := a.resolveRouteTarget(sid, tc.routeID); it != "" {
+		if mid, it := a.resolveRouteTargetForAction(sid, tc.route, tc.routeID); it != "" {
 			if nt, changed := a.applyInterjectRoute(ctx, sid, tc.route, turnTask, mid, it, reground); changed {
 				turnTask = nt
 			}
@@ -1127,15 +1127,24 @@ func (a *App) buildStepRequest(ctx context.Context, tc turnCtx, evs []event.Even
 	// Context-aware auto-compaction (M6): if the assembled context exceeds the model's
 	// window budget, summarize older turns and re-read. Measure against sys+vol so the
 	// trigger still accounts for the volatile block (it's only used for sizing here).
+	compactMsgs := raw
+	if liveEvs := a.liveEvents(sid, evs); len(liveEvs) != len(evs) {
+		compactMsgs = reconstruct(liveEvs)
+	}
+	a.dedupToolResults(compactMsgs)
 	var previews resultPreviews
 	recallOK := !agent.preserveContext && a.recallAllowed(specs, available)
 	allowText := recallOK && available["dummy_plug"]
 	allowMCP := recallOK
 	if allowText || allowMCP {
 		previews = make(resultPreviews)
+<<<<<<< HEAD
 		previews.applyAllowed(raw, allowText, allowMCP)
+=======
+		previews.apply(compactMsgs)
+>>>>>>> 8afccd642950c0addc91e8855425fad2460e7d95
 	}
-	if a.maybeCompact(ctx, s, agent, agentActor, evs, raw, sys+"\n\n"+vol) {
+	if a.maybeCompactWithPreviews(ctx, s, agent, agentActor, evs, compactMsgs, sys+"\n\n"+vol, previews) {
 		// What a recall re-hydrated may have just been shed again, so "already recalled this topic
 		// this turn — use what was returned earlier" would point at content that is no longer here.
 		tc.guard.forgetRecalledTopics()
@@ -1145,6 +1154,7 @@ func (a *App) buildStepRequest(ctx context.Context, tc turnCtx, evs []event.Even
 	}
 
 	msgs := reconstruct(a.liveEvents(sid, evs))
+	a.dedupToolResults(msgs)
 	if previews != nil {
 		previews.applyAllowed(msgs, allowText, allowMCP)
 	}
