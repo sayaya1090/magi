@@ -616,13 +616,15 @@ NERV_VERSION=v0.45.0 NERV_RECEIPT_PATH=/tmp/receipt.json scripts/release-replace
   checks that copy differently, this step has to follow.
 - The result is the exit code (0 done or nothing to do, 1 binary not replaced, 2 a daemon not brought onto
   the new version, 3 another run holds the lock, 64 usage) and a JSON receipt at `NERV_RECEIPT_PATH`,
-  swapped in with tmp+mv. Its `candidate_sha` carries `NERV_CANDIDATE_SHA` and its `status` is `passed`
-  or `failed`, matching NERV's contract (NERV counts anything else as failed). `--dry-run` writes its
-  receipt to `receipt.dry-run.json` in the state directory instead, so a dry run never settles the gate.
-  To recover a legacy receipt (`sha` / `succeeded`) without redeploying, run `--repair-receipt` with
-  `NERV_VERSION`, `NERV_RELEASE_ID`, `NERV_MILESTONE_ID`, `NERV_CANDIDATE_SHA`, and `NERV_RECEIPT_PATH`:
-  it verifies the receipt fields and the installed binary's version and commit prefix before rewriting
-  `candidate_sha` and `status: passed`. Lock, run logs and the backup live in `RELEASE_REPLACE_STATE_DIR`
+  swapped in with tmp+mv. It records NERV's contract fields — `release_id`, `milestone_id`,
+  `candidate_sha` (`NERV_CANDIDATE_SHA`), `completed_at`, and `status` (`passed` or `failed`; NERV counts
+  anything else as failed) — while keeping legacy `sha` and `finished_at` aligned for compatibility.
+  `--dry-run` writes its receipt to `receipt.dry-run.json` in the state directory instead, so a dry run
+  never settles the gate. To recover a legacy receipt (`sha` / `finished_at` / `succeeded`) without
+  redeploying, run `--repair-receipt` with `NERV_VERSION`, `NERV_RELEASE_ID`, `NERV_MILESTONE_ID`,
+  `NERV_CANDIDATE_SHA`, and `NERV_RECEIPT_PATH`: it verifies the receipt fields and the installed binary's
+  version and commit prefix before rewriting `candidate_sha`, `completed_at`, and `status: passed`. Lock,
+  run logs and the backup live in `RELEASE_REPLACE_STATE_DIR`
   (default `~/.local/state/magi/release-replace`); `--help` lists the rest of the environment.
 
 ## 3. Configuration

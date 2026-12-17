@@ -457,12 +457,13 @@ NERV_VERSION=v0.45.0 NERV_RECEIPT_PATH=/tmp/receipt.json scripts/release-replace
   만든 사본에 쓰는 방식이라, NERV가 사본 위치나 검증 방식을 바꾸면 이 단계도 따라 고쳐야 함.
 - 결과는 종료 코드(0 완료 또는 할 일 없음, 1 바이너리 교체 실패, 2 데몬을 새 버전으로 올리지 못함, 3 다른 실행이
   잠금을 쥠, 64 사용법 오류)와 `NERV_RECEIPT_PATH` 의 JSON 영수증(tmp+mv로 원자적)으로 알림. 영수증은
-  `candidate_sha` 에 `NERV_CANDIDATE_SHA` 를 담고 `status` 는 NERV 계약에 맞춰 `passed`·`failed` 중 하나를
-  씀(NERV는 그 밖의 값을 모두 실패로 침). `--dry-run` 은 영수증을 상태 디렉터리의 `receipt.dry-run.json` 에만
-  써서 관문 판정에 쓰이지 않음. 구형 영수증(`sha`·`succeeded`)을 재배포 없이 복구할 때는 `NERV_VERSION`,
-  `NERV_RELEASE_ID`, `NERV_MILESTONE_ID`, `NERV_CANDIDATE_SHA`, `NERV_RECEIPT_PATH` 를 지정해
-  `--repair-receipt` 를 실행하면 영수증 항목과 설치된 바이너리의 버전·커밋 일치 여부를 확인한 뒤
-  `candidate_sha` 와 `status: passed` 만 갱신함. 잠금·실행 로그·백업은 `RELEASE_REPLACE_STATE_DIR`
+  NERV 계약에 맞춰 `release_id`, `milestone_id`, `candidate_sha`(`NERV_CANDIDATE_SHA`), `completed_at`,
+  `status`(`passed`·`failed` 중 하나; NERV는 그 밖의 값을 모두 실패로 침)를 기록하며 기존 소비자 호환을 위해
+  `sha`·`finished_at` 도 함께 남김. `--dry-run` 은 영수증을 상태 디렉터리의 `receipt.dry-run.json` 에만
+  써서 관문 판정에 쓰이지 않음. 구형 영수증(`sha`·`finished_at`·`succeeded`)을 재배포 없이 복구할 때는
+  `NERV_VERSION`, `NERV_RELEASE_ID`, `NERV_MILESTONE_ID`, `NERV_CANDIDATE_SHA`, `NERV_RECEIPT_PATH` 를
+  지정해 `--repair-receipt` 를 실행하면 영수증 항목과 설치된 바이너리의 버전·커밋 일치 여부를 확인한 뒤
+  `candidate_sha`, `completed_at`, `status: passed` 를 갱신함. 잠금·실행 로그·백업은 `RELEASE_REPLACE_STATE_DIR`
   (기본 `~/.local/state/magi/release-replace`). 나머지 환경 변수는 `--help`.
 
 ## 3. 설정

@@ -13,7 +13,7 @@
 #                     With --repair-receipt, verify the existing receipt without modifying it.
 #   --repair-receipt  verify an existing legacy receipt (release_id, milestone_id, version, sha) and
 #                     the installed binary (version + commit prefix) against NERV_*, then rewrite the
-#                     receipt atomically with candidate_sha and status=passed without redeploying.
+#                     receipt atomically with candidate_sha, completed_at, and status=passed without redeploying.
 #
 # Environment:
 #   NERV_VERSION              required. The released version, with or without a leading "v".
@@ -127,13 +127,14 @@ with open(out, "w", encoding="utf-8") as f:
     json.dump({"release_id": rid, "milestone_id": mid, "version": ver,
                "candidate_sha": sha, "sha": sha,
                "status": status, "summary": summary, "rolled_back": rolled_back == "true",
-               "error": err, "started_at": started, "finished_at": finished,
+               "error": err, "started_at": started,
+               "completed_at": finished, "finished_at": finished,
                "log_tail": "\n".join(tail)}, f, indent=2)
     f.write("\n")
 '
 
 REPAIR_RECEIPT_PY='
-import json, re, sys
+import datetime, json, re, sys
 (src, out, want_rid, want_mid, want_ver, want_sha, bin_ver_out, dry_run) = sys.argv[1:9]
 
 def fail(msg):
@@ -196,6 +197,11 @@ if dry_run == "1":
 data["candidate_sha"] = want_sha
 data["sha"] = want_sha
 data["status"] = "passed"
+completed_at = str(data.get("completed_at") or "").strip()
+finished_at = str(data.get("finished_at") or "").strip()
+ts = completed_at or finished_at or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+data["completed_at"] = ts
+data["finished_at"] = ts
 with open(out, "w", encoding="utf-8") as f:
     json.dump(data, f, indent=2)
     f.write("\n")
@@ -373,10 +379,10 @@ if ((REPAIR_RECEIPT)); then
     exit 1
   fi
   if ((DRY_RUN)); then
-    log "repair-receipt (dry-run): verified $RECEIPT against $INSTALLED_OUT; would set candidate_sha=$SHA and status=passed"
+    log "repair-receipt (dry-run): verified $RECEIPT against $INSTALLED_OUT; would set candidate_sha=$SHA, completed_at, and status=passed"
   else
     mv -f "$repair_tmp" "$RECEIPT"
-    log "repair-receipt: updated $RECEIPT (candidate_sha=$SHA, status=passed) verified against $INSTALLED_OUT"
+    log "repair-receipt: updated $RECEIPT (candidate_sha=$SHA, completed_at populated, status=passed) verified against $INSTALLED_OUT"
   fi
   exit 0
 fi
