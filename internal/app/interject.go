@@ -33,6 +33,82 @@ func applyRoute(action, turnTask, interject string) (newTask string, changed boo
 	}
 }
 
+// isExplicitRedirectIntent reports whether a user interjection explicitly cancels,
+// abandons, or switches away from prior work (e.g. "이전 작업 집어치우고 X만 해",
+// "drop the previous task and just do X"). Conservative by design: normal additive
+// constraints or technical terms mentioning "cancel"/"skip" return false so valid
+// "append" routes are never misclassified.
+func isExplicitRedirectIntent(text string) bool {
+	s := strings.TrimSpace(text)
+	if s == "" {
+		return false
+	}
+	// Korean unmistakable abandonment idioms.
+	for _, kw := range []string{
+		"집어치우", "집어치워", "때려치우", "때려치워",
+		"방향 바꿔", "방향을 바꿔", "방향 전환", "방향전환",
+		"그건 됐고", "그거 됐고", "그건 말고", "그거 말고",
+		"그건 취소", "그거 취소", "그건 그만", "그거 그만",
+		"그건 버리", "그거 버리", "그건 버려", "그거 버려",
+		"그건 잊고", "그거 잊고", "그건 무시", "그거 무시",
+		"아까 건 취소", "아까 거 취소", "아까 건 말고", "아까 거 말고",
+		"다 버리고", "다 취소하고", "다 잊고", "다 무시하고", "다 중단하고", "다 그만두고",
+	} {
+		if strings.Contains(s, kw) {
+			return true
+		}
+	}
+	// Korean prior-work referent paired with an abandonment/cancellation/switch verb.
+	koPrior := []string{
+		"이전 작업", "기존 작업", "앞의 작업", "앞선 작업", "원래 작업", "방금 작업", "하던 작업", "지금 작업", "그 작업",
+		"이전 요청", "기존 요청", "앞의 요청", "앞선 요청", "원래 요청", "방금 요청", "그 요청",
+		"이전 거", "이전 건", "앞에 거", "앞에 건", "기존 거", "기존 건", "원래 거", "원래 건", "하던 거", "하던 건",
+		"이전에 시킨", "아까 시킨", "이전 큐", "대기열",
+	}
+	koAbandon := []string{
+		"취소", "중단", "멈추", "멈춰", "그만", "버리", "버려", "무시", "잊어", "잊고",
+		"폐기", "접고", "접어", "포기", "하지 말고", "말고", "안 해도", "필요 없",
+		"신경 쓰지", "제쳐", "치우", "치워", "대신",
+	}
+	if containsAny(s, koPrior...) && containsAny(s, koAbandon...) {
+		return true
+	}
+	if (strings.Contains(s, "그만두고") || strings.Contains(s, "그만 하고") || strings.Contains(s, "그만하고")) &&
+		(strings.Contains(s, "만 해") || strings.Contains(s, "만해") || strings.Contains(s, "대신") || strings.Contains(s, "바꿔") || strings.Contains(s, "전환")) {
+		return true
+	}
+
+	// English case-insensitive checks.
+	low := strings.ToLower(s)
+	for _, phrase := range []string{
+		"never mind", "nevermind",
+		"scratch that", "scrap that", "forget that", "forget about that",
+		"drop that", "abort that", "abandon that", "ignore that", "disregard that",
+		"cancel that", "belay that", "stop doing that", "don't do that", "do not do that",
+		"change direction", "switch direction", "switch focus to",
+	} {
+		if strings.Contains(low, phrase) {
+			return true
+		}
+	}
+	enPrior := []string{
+		"previous task", "previous work", "previous request",
+		"prior task", "prior work", "prior request",
+		"old task", "old work", "old request",
+		"original task", "original work", "original request",
+		"current task", "current work", "current request",
+		"earlier task", "earlier work", "earlier request",
+		"queued task", "queued work", "queued request", "queued item",
+		"what you were doing", "what you're doing", "what you are doing",
+	}
+	enAbandon := []string{
+		"cancel", "drop", "abort", "abandon", "stop", "forget", "ignore",
+		"disregard", "discard", "scrap", "scratch", "skip", "instead of",
+		"switch away from", "set aside", "never mind", "nevermind",
+	}
+	return containsAny(low, enPrior...) && containsAny(low, enAbandon...)
+}
+
 // applyInterjectRoute absorbs a routed mid-turn interjection into the running turn and
 // applies the reground the loop owns. It returns the (possibly re-anchored) turnTask and
 // whether it changed. The reground COST differs by route, and that difference is the whole
@@ -61,15 +137,29 @@ func (a *App) applyInterjectRoute(ctx context.Context, sid session.SessionID, ro
 		a.appendFact(ctx, sid, event.TypeInterjectionAnswered, event.Actor{Kind: event.ActorSystem, ID: "interject"}, ad)
 		return turnTask, false
 	}
+	promoted := false
+	if route == "append" && isExplicitRedirectIntent(interject) {
+		route = "redirect"
+		promoted = true
+	}
 	nt, changed := applyRoute(route, turnTask, interject)
 	if !changed {
 		return turnTask, false
 	}
-	a.consumeInterjectByID(ctx, sid, msgID)
 	if route == "redirect" {
+		a.consumeRedirectByID(ctx, sid, msgID)
+		a.injectRedirectNotice(ctx, sid, interject)
+		if promoted {
+			a.mu.Lock()
+			a.stateLocked(sid).asideNoteOnce = "magi runtime note: the routed request explicitly cancels or replaces prior work, so magi promoted it from append to redirect — the previous task and any older queued requests are set aside. Focus only on the redirected request."
+			a.mu.Unlock()
+		}
+		a.setLiveTurnTask(sid, nt)
 		reground()
 	} else {
+		a.consumeInterjectByID(ctx, sid, msgID)
 		a.injectSteerConstraint(ctx, sid, interject)
+		a.setLiveTurnTask(sid, nt)
 		reground()
 	}
 	return nt, true
@@ -102,7 +192,12 @@ func (a *App) noteInterjection(sid session.SessionID, turnTask, msgID, interject
 			clipSpec(turnTask, 800) + "\n\n" +
 			"Keep working on the current task; do not switch away from it. If — and only if — you are confident the new " +
 			"request should change your direction NOW, or be folded into the current task, call route_interjection " +
-			"(action \"redirect\" or \"append\") with a one-line reason. When unsure, do nothing and it stays queued.\n\n" +
+			"(action \"redirect\" or \"append\") with a one-line reason:\n" +
+			"- A request that sets aside, cancels, or switches away from the current work (\"drop that, just do X\") " +
+			"is a redirect, never an append: redirect replaces the current task and drops older queued requests, " +
+			"whereas an append keeps the set-aside work in what this turn is judged against.\n" +
+			"- Use \"append\" only to add a constraint to the current task so both must be satisfied.\n" +
+			"When unsure, do nothing and it stays queued.\n\n" +
 			"If you simply ANSWER it in your reply — a question you can settle in a sentence, without changing what " +
 			"you are doing — say so with route_interjection action \"answered\". Otherwise it stays queued and gets " +
 			"handled a second time after this task, and the user keeps seeing it marked as waiting while you have " +
@@ -223,11 +318,16 @@ const startTriageSystem = "A user message has been waiting since before the task
 	"- If it is a question, a greeting, or otherwise fully answerable from the conversation so far — including " +
 	"anything the work you just finished now makes answerable — ANSWER it now in one or two sentences and end your " +
 	"turn with NO tool call.\n" +
+	"- If it explicitly cancels, abandons, or replaces the task about to start (e.g. dropping prior work to do only " +
+	"something else), call route_interjection with action \"redirect\" and a one-line reason. NEVER use \"append\" " +
+	"for a direction change or cancellation.\n" +
 	"- If it belongs WITH the task about to start (it narrows it, adds a constraint, or asks for something that is " +
 	"part of the same job), call route_interjection with action \"append\" and a one-line reason. It will be folded " +
 	"into that task and carried out with it.\n" +
 	"- If it is SEPARATE work, call route_interjection with action \"queue\". It stays waiting and runs as its own " +
 	"turn after this one.\n" +
+	"- If the task about to start sets aside, cancels or replaces earlier work (\"drop that, just do X\"), a message " +
+	"waiting from before it does NOT belong with it: never append it, choose queue.\n" +
 	"Do NOT do the work here. When unsure between append and queue, choose queue: a task the user did not ask for " +
 	"is worse than one that waits a little longer."
 
@@ -237,6 +337,7 @@ type startTriageDisposition int
 const (
 	startAnswered   startTriageDisposition = iota // answered inline; it leaves the queue
 	startFold                                     // fold it into the task about to start
+	startRedirect                                 // replaces the task about to start and drops older queued work
 	startKeepQueued                               // separate work; leave it waiting
 )
 
@@ -256,11 +357,16 @@ func (a *App) triageAtTurnStart(ctx context.Context, agent AgentSpec, s session.
 	}
 	replied, eff := a.interjectTurn(ctx, agent, s, 0, sys, waiting, msgID, false)
 	switch {
+	case eff.route == "redirect":
+		return startRedirect
 	case eff.route == "append":
+		if isExplicitRedirectIntent(waiting) {
+			return startRedirect
+		}
 		return startFold
 	case eff.escalate:
-		// Any other route — "queue", or a redirect the wording did not offer. It keeps waiting and
-		// this turn's finish boundary gives it a turn of its own.
+		// Any other route ("queue"). It keeps waiting and this turn's finish boundary gives it a
+		// turn of its own.
 		return startKeepQueued
 	case replied:
 		return startAnswered

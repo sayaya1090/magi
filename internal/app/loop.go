@@ -903,7 +903,7 @@ func (a *App) applyToolControl(ctx context.Context, tc turnCtx, ts *turnState, e
 		// "redirect" re-anchors turnTask; "append" folds the steer in as a constraint
 		// on the work already under way; "queue"/"" leaves turnTask untouched, and an
 		// empty resolve means it was already absorbed, so the route is a no-op.
-		if mid, it := a.resolveRouteTarget(sid, tc.routeID); it != "" {
+		if mid, it := a.resolveRouteTargetForAction(sid, tc.route, tc.routeID); it != "" {
 			if nt, changed := a.applyInterjectRoute(ctx, sid, tc.route, turnTask, mid, it, reground); changed {
 				turnTask = nt
 			}

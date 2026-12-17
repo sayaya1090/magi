@@ -128,13 +128,15 @@ func (a *App) councilAdviceWithQuestion(ctx context.Context, s session.Session, 
 	if rerr != nil {
 		return "", fmt.Errorf("the council cannot judge this turn: its log could not be read: %w", rerr)
 	}
-	evs = a.taskEvents(sid, evs)
+	evs = filterDeferredEvents(a.taskEvents(sid, evs), abandonedPromptIDs(evs))
 	task := lastUserPromptText(evs)
 	// The task the loop is actually answering wins when it is known. A redirect interjection
 	// re-anchors the goal and masks its own prompt from taskEvents, so lastUserPromptText above
 	// falls back to the ABANDONED original — and the council then vetoes completion forever
-	// (livelock, observed live). turnTaskNow carries the re-anchored goal.
-	if live := strings.TrimSpace(a.turnTaskNow(sid)); live != "" {
+	// (livelock, observed live). A pending same-step redirect wins over pre-drain turnTaskNow.
+	if redir := strings.TrimSpace(a.pendingRedirectTask(sid)); redir != "" {
+		task = redir
+	} else if live := strings.TrimSpace(a.turnTaskNow(sid)); live != "" {
 		task = live
 	}
 	if q := strings.TrimSpace(question); q != "" {
