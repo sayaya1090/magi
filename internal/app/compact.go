@@ -215,7 +215,7 @@ func (a *App) elideResultsToTarget(ctx context.Context, s session.Session, actor
 			}
 		}
 	}
-<<<<<<< HEAD
+	referenced := dedupReferencedCalls(msgs)
 	analysis := analyzeElisionCandidates(evs, activeResults)
 	already := analysis.already
 	results := analysis.results
@@ -224,49 +224,7 @@ func (a *App) elideResultsToTarget(ctx context.Context, s session.Session, actor
 	saved, n := 0, 0
 	for i := len(results) - 1; i >= 0; i-- {
 		c := results[i]
-		if c.protected(already, lastBatchID) || !c.evidenced || activeResults[c.callID] < elideMinBytes {
-=======
-	referenced := dedupReferencedCalls(msgs)
-	type cand struct {
-		callID string
-		bytes  int
-	}
-	var results []cand // every tool result, in order
-	digested := map[string]bool{}
-	toolOf := map[string]string{} // callID → tool name, for the read-only tier
-	lastResult := ""              // callID of the newest result — exempt
-	for _, ev := range evs {
-		switch ev.Type {
-		case event.TypeResultElided:
-			var d event.ResultElidedData
-			if json.Unmarshal(ev.Data, &d) == nil {
-				already[d.CallID] = true
-			}
-		case event.TypePartAppended:
-			var d event.PartAppendedData
-			if json.Unmarshal(ev.Data, &d) != nil {
-				continue
-			}
-			for _, p := range []session.Part{d.Part} {
-				if p.ToolCall != nil {
-					toolOf[p.ToolCall.CallID] = p.ToolCall.Name
-				}
-				if p.ToolResult != nil && activeResults[p.ToolResult.CallID] > 0 {
-					results = append(results, cand{p.ToolResult.CallID, len(p.ToolResult.Content)})
-					lastResult = p.ToolResult.CallID
-				}
-				if p.Kind == session.PartText && d.Role == session.RoleAssistant && len(results) > 0 {
-					digested[results[len(results)-1].callID] = true
-				}
-			}
-		}
-	}
-	saved, n := 0, 0
-	for i := len(results) - 1; i >= 0; i-- {
-		c := results[i]
-		if c.callID == lastResult || c.callID == "" || already[c.callID] || referenced[c.callID] ||
-			!digested[c.callID] || activeResults[c.callID] < elideMinBytes {
->>>>>>> b4f6b42e5ea14e865fbcf8367255dbffdd53e22b
+		if c.protected(already, lastBatchID) || referenced[c.callID] || !c.evidenced || activeResults[c.callID] < elideMinBytes {
 			continue
 		}
 		d, _ := json.Marshal(event.ResultElidedData{CallID: c.callID, Bytes: c.bytes})
@@ -286,13 +244,8 @@ func (a *App) elideResultsToTarget(ctx context.Context, s session.Session, actor
 	if saved < target {
 		var reads []elisionCandidate
 		for _, c := range results {
-<<<<<<< HEAD
-			if c.protected(already, lastBatchID) ||
+			if c.protected(already, lastBatchID) || referenced[c.callID] ||
 				activeResults[c.callID] < elideLookMinBytes || !a.toolReadOnly(c.toolName) {
-=======
-			if c.callID == lastResult || c.callID == "" || already[c.callID] || referenced[c.callID] ||
-				activeResults[c.callID] < elideLookMinBytes || !a.toolReadOnly(toolOf[c.callID]) {
->>>>>>> b4f6b42e5ea14e865fbcf8367255dbffdd53e22b
 				continue
 			}
 			reads = append(reads, c)
