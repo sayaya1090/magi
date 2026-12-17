@@ -56,8 +56,106 @@ func (a *App) routineSimilarity(query string, skills []port.Skill) map[string]fl
 // Match observed task vocabulary even when the generated prose is in another language.
 // Persisted terms are salted by the workspace. Raw prompts never enter the skill.
 type routineMatch struct {
-	name  string
-	score int
+	name   string
+	score  int
+	manual bool
+}
+
+var routineKoreanSuffixes = []string{
+	"에서는", "으로는", "에서도", "부터는", "까지는", "해줘요", "하세요", "합니다", "들에게",
+	"들을", "들이", "들은", "들의",
+	"에서", "으로", "에게", "한테", "까지", "부터", "처럼", "보다", "하고", "하는", "하여", "해줘", "해요", "하기", "한다", "했다", "되는", "된다",
+	"들", "은", "는", "이", "가", "을", "를", "의", "에", "로", "와", "과", "도", "만",
+}
+
+var routineDescStopwords = map[string]bool{
+	"file": true, "files": true, "read": true, "call": true, "calls": true,
+	"step": true, "steps": true, "line": true, "lines": true, "runs": true,
+	"used": true, "uses": true, "with": true, "from": true, "each": true,
+	"when": true, "only": true, "that": true, "this": true, "have": true,
+	"will": true, "your": true, "into": true, "more": true, "then": true,
+	"also": true, "once": true, "same": true, "just": true, "work": true,
+	"task": true, "data": true, "text": true, "list": true, "show": true,
+	"find": true, "make": true, "check": true, "routine": true, "routines": true,
+	"saved": true, "tool": true, "tools": true, "order": true, "input": true,
+	"inputs": true, "args": true, "result": true, "results": true, "output": true,
+	"observed": true, "during": true, "supply": true, "front": true, "known": true,
+	"every": true, "return": true, "returns": true,
+	"파일": true, "확인": true, "작업": true, "요청": true, "결과": true,
+	"실행": true, "호출": true, "단계": true, "루틴": true, "입력": true, "출력": true,
+}
+
+func hasHangul(s string) bool {
+	for _, r := range s {
+		if r >= 0xAC00 && r <= 0xD7A3 {
+			return true
+		}
+	}
+	return false
+}
+
+func isASCIIAlpha(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 'a' || s[i] > 'z' {
+			return false
+		}
+	}
+	return true
+}
+
+// routineStem produces a deterministic lightweight stem matching plugins/dummy-plug/init.lua.
+func routineStem(word string) string {
+	w := strings.ToLower(strings.TrimSpace(word))
+	if len(w) < 4 || len(w) > 40 {
+		return ""
+	}
+	if hasHangul(w) {
+		for _, suf := range routineKoreanSuffixes {
+			if strings.HasSuffix(w, suf) {
+				base := strings.TrimSuffix(w, suf)
+				if len([]rune(base)) >= 2 && len(base) >= 6 {
+					return base
+				}
+			}
+		}
+		return w
+	}
+	if !isASCIIAlpha(w) {
+		return w
+	}
+	stem := w
+	switch {
+	case len(w) >= 7 && strings.HasSuffix(w, "ings"):
+		stem = w[:len(w)-4]
+	case len(w) >= 6 && strings.HasSuffix(w, "ing"):
+		stem = w[:len(w)-3]
+	case len(w) >= 6 && (strings.HasSuffix(w, "ied") || strings.HasSuffix(w, "ies")):
+		stem = w[:len(w)-3] + "y"
+	case len(w) >= 6 && strings.HasSuffix(w, "ed"):
+		stem = w[:len(w)-2]
+	case len(w) >= 6 && strings.HasSuffix(w, "es"):
+		stem = w[:len(w)-2]
+	case len(w) >= 5 && strings.HasSuffix(w, "s") && !strings.HasSuffix(w, "ss"):
+		stem = w[:len(w)-1]
+	}
+	if len(stem) >= 5 && strings.HasSuffix(stem, "e") {
+		stem = stem[:len(stem)-1]
+	}
+	return stem
+}
+
+func routineNormalizedRequestHash(wd, query string) string {
+	norm := strings.Join(strings.Fields(strings.ToLower(query)), " ")
+	if len(norm) < 4 {
+		return ""
+	}
+	if len(norm) > 4096 {
+		norm = norm[:4096]
+	}
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(wd+"\x00request_norm\x00"+norm)))[:24]
 }
 
 func (a *App) rankRoutines(sid session.SessionID, wd, query string, skills []port.Skill) []routineMatch {
@@ -72,12 +170,18 @@ func matchRoutines(sid session.SessionID, wd, query string, skills []port.Skill,
 		return nil
 	}
 	requestHash := fmt.Sprintf("%x", sha256.Sum256([]byte(wd+"\x00request\x00"+query)))[:24]
-	var hashes []string
+	normRequestHash := routineNormalizedRequestHash(wd, query)
+	var hashes, stemHashes []string
+	seenStems := map[string]bool{}
 	for _, word := range tokens {
 		if len(word) < 4 || len(word) > 40 {
 			continue
 		}
 		hashes = append(hashes, fmt.Sprintf("%x", sha256.Sum256([]byte(wd+"\x00request\x00"+word)))[:20])
+		if stem := routineStem(word); stem != "" && !seenStems[stem] {
+			seenStems[stem] = true
+			stemHashes = append(stemHashes, fmt.Sprintf("%x", sha256.Sum256([]byte(wd+"\x00stem\x00"+stem)))[:20])
+		}
 		if len(hashes) == 48 {
 			break
 		}
@@ -100,8 +204,20 @@ func matchRoutines(sid session.SessionID, wd, query string, skills []port.Skill,
 		if matches >= 2 {
 			score = matches * 4
 		}
+		_, stems, _ := strings.Cut(header, "\nstems: ")
+		stems, _, _ = strings.Cut(stems, "\n")
+		stemMatches := 0
+		for _, h := range stemHashes {
+			if strings.Contains(stems, h) {
+				stemMatches++
+			}
+		}
+		if stemMatches >= 2 {
+			score = max(score, stemMatches*3)
+		}
 		_, examples, _ := strings.Cut(header, "\nexamples: ")
 		examples, _, _ = strings.Cut(examples, "\n")
+		exampleMatch := false
 		for _, sample := range strings.Split(examples, "|") {
 			shared := 0
 			for _, h := range hashes {
@@ -110,19 +226,48 @@ func matchRoutines(sid session.SessionID, wd, query string, skills []port.Skill,
 				}
 			}
 			if shared >= 2 && shared*4 >= min(len(hashes), len(strings.Fields(sample))) {
+				exampleMatch = true
 				score = max(score, shared*3)
 			}
 		}
-		if strings.Contains(header, requestHash) {
+		_, stemExamples, _ := strings.Cut(header, "\nstem_examples: ")
+		stemExamples, _, _ = strings.Cut(stemExamples, "\n")
+		for _, sample := range strings.Split(stemExamples, "|") {
+			shared := 0
+			for _, h := range stemHashes {
+				if strings.Contains(sample, h) {
+					shared++
+				}
+			}
+			if shared >= 2 && shared*4 >= min(len(stemHashes), len(strings.Fields(sample))) {
+				exampleMatch = true
+				score = max(score, shared*3)
+			}
+		}
+		exactRequest := strings.Contains(header, requestHash) || (normRequestHash != "" && strings.Contains(header, normRequestHash))
+		if exactRequest {
 			score += 50
 		}
-		words := map[string]bool{}
-		for _, word := range skillTokens(s.Description) {
-			words[word] = true
-		}
-		for _, tok := range tokens {
-			if len(tok) >= 4 && words[tok] {
-				score++
+		manual := strings.Contains(header, "\nbinding: manual")
+		if !manual {
+			words := map[string]bool{}
+			for _, word := range skillTokens(s.Description) {
+				if !routineDescStopwords[word] {
+					words[word] = true
+					if st := routineStem(word); st != "" && !routineDescStopwords[st] {
+						words[st] = true
+					}
+				}
+			}
+			for _, tok := range tokens {
+				if len(tok) < 4 || routineDescStopwords[tok] {
+					continue
+				}
+				if words[tok] {
+					score++
+				} else if st := routineStem(tok); st != "" && !routineDescStopwords[st] && words[st] {
+					score++
+				}
 			}
 		}
 		if similarity := semantic[s.Name]; similarity >= 0.75 {
@@ -137,8 +282,10 @@ func matchRoutines(sid session.SessionID, wd, query string, skills []port.Skill,
 		if explicit {
 			score += 100
 		}
-		// Unbound wrappers require the caller to supply the whole procedure.
-		if !explicit && strings.Contains(header, "\nbinding: manual") {
+		// Unbound manual wrappers require explicit mention or observed task-request
+		// match (exact request, shared terms/stems, or request examples) rather than
+		// weak generic description overlap.
+		if manual && !explicit && !exactRequest && matches < 2 && stemMatches < 2 && !exampleMatch {
 			continue
 		}
 		if score < 2 {
@@ -150,12 +297,12 @@ func matchRoutines(sid session.SessionID, wd, query string, skills []port.Skill,
 					if len(recent) > 0 && count > recent[0].score {
 						recent = nil
 					}
-					recent = append(recent, routineMatch{name, count})
+					recent = append(recent, routineMatch{name: name, score: count, manual: manual})
 				}
 			}
 			continue
 		}
-		hits = append(hits, routineMatch{name, score})
+		hits = append(hits, routineMatch{name: name, score: score, manual: manual})
 	}
 	if len(hits) == 0 && len(recent) == 1 {
 		hits = recent
@@ -166,6 +313,9 @@ func matchRoutines(sid session.SessionID, wd, query string, skills []port.Skill,
 	sort.Slice(hits, func(i, j int) bool {
 		if hits[i].score != hits[j].score {
 			return hits[i].score > hits[j].score
+		}
+		if hits[i].manual != hits[j].manual {
+			return !hits[i].manual
 		}
 		return hits[i].name < hits[j].name
 	})

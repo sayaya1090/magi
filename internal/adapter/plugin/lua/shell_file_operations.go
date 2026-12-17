@@ -126,14 +126,46 @@ func filePipelineLayout(L *lua.LState, calls []*syntax.CallExpr, cwd string, var
 		}
 		stages.Append(stage)
 	}
-	// A single bare file operand is already cheaper to write directly.
-	if file == "" || slots > 3 || (len(calls) == 1 && (slots == 0 || len(calls[0].Args) < 4)) {
+	// A single bare file operand is already cheaper to write directly, and pure
+	// file-reading/line-slicing pipelines duplicate the built-in read tool.
+	if file == "" || slots > 3 || (len(calls) == 1 && (slots == 0 || len(calls[0].Args) < 4)) || isPureFileRangePipeline(calls) {
 		return nil
 	}
 	row := L.NewTable()
 	row.RawSetString("file", lua.LString(file))
 	row.RawSetString("stages", stages)
 	return row
+}
+
+func isPureFileRangePipeline(calls []*syntax.CallExpr) bool {
+	if len(calls) == 0 {
+		return false
+	}
+	for _, call := range calls {
+		exe := call.Args[0].Lit()
+		switch exe {
+		case "cat", "nl", "head", "tail", "less", "more":
+			continue
+		case "sed":
+			// Treat sed print-only slicing (-n) as a plain file-range reader.
+			sliceOnly := false
+			for _, arg := range call.Args[1:] {
+				w := arg.Lit()
+				if w == "-n" || w == "--quiet" || w == "--silent" {
+					sliceOnly = true
+				}
+				if w == "-i" || strings.HasPrefix(w, "-i") {
+					return false
+				}
+			}
+			if !sliceOnly {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func fileOperationWord(w *syntax.Word, vars map[string]string) string {
