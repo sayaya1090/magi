@@ -3,6 +3,7 @@ package lua
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -459,4 +460,204 @@ esac
 	}
 	assertNoSecrets("auth_eof_body", body8)
 	assertNoSecrets("plugin_logs", getLogs())
+}
+
+// TestAntigravityShimUsageNormalizationAndLifecycle verifies that the Antigravity shim turns
+// agy's cumulative conversation usage (with separated uncached input_tokens and cache_read_tokens)
+// into per-request OpenAI-compatible usage deltas across:
+//   - multi-turn same conversation (issue #277 exact mock: (100,0,10) -> (120,80,15))
+//   - counter reset on the same child
+//   - conversation_id switch on the same child
+//   - child restart after exit
+//   - interleaved parallel conversations
+//   - unreported cache vs explicit 0 cache_read_tokens
+//   - /v1/prefill and subsequent /v1/chat/completions sharing normalized rules & spend store
+func TestAntigravityShimUsageNormalizationAndLifecycle(t *testing.T) {
+	testenv.NeedSymlink(t)
+	root := os.Getenv("MAGI_ANTIGRAVITY_PLUGIN_DIR")
+	if root == "" {
+		var err error
+		root, err = filepath.Abs(filepath.Join("..", "..", "..", "..", "plugins", "antigravity"))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	manifest, err := os.ReadFile(filepath.Join(root, "plugin.toml"))
+	if err != nil {
+		t.Skipf("plugins/antigravity is not checked out here: %v", err)
+	}
+	initLua, err := os.ReadFile(filepath.Join(root, "init.lua"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake, _ := filepath.Abs(filepath.Join("testdata", "fake-agy.sh"))
+	bin := t.TempDir()
+	if err := os.Symlink(fake, filepath.Join(bin, "agy")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	dataDir := t.TempDir()
+	reg := &stubBaseReg{}
+	h, out := loadHost(t, HostConfig{
+		BaseReg: reg,
+		DataDir: dataDir,
+		PluginConfigs: map[string]map[string]any{
+			"antigravity": {"defer_to_claude": false, "model": "Gemini 3.8 Flash (High)"},
+		},
+	}, string(manifest), string(initLua))
+	defer func() { _ = h.Unload("antigravity") }()
+
+	var port int
+	for _, line := range strings.Split(out, "\n") {
+		if i := strings.Index(line, "shim on 127.0.0.1:"); i >= 0 {
+			fmt.Sscanf(line[i:], "shim on 127.0.0.1:%d", &port)
+		}
+	}
+	if port == 0 {
+		t.Fatalf("the shim did not start; logs:\n%s", out)
+	}
+	compURL := fmt.Sprintf("http://127.0.0.1:%d/v1/chat/completions", port)
+	prefillURL := fmt.Sprintf("http://127.0.0.1:%d/v1/prefill", port)
+
+	type sseUsage struct {
+		Prompt     int `json:"prompt_tokens"`
+		Completion int `json:"completion_tokens"`
+		Details    *struct {
+			Cached int `json:"cached_tokens"`
+		} `json:"prompt_tokens_details"`
+	}
+	parseUsage := func(body string) *sseUsage {
+		t.Helper()
+		var got *sseUsage
+		sc := bufio.NewScanner(strings.NewReader(body))
+		for sc.Scan() {
+			line := sc.Text()
+			if !strings.HasPrefix(line, "data: ") || line == "data: [DONE]" {
+				continue
+			}
+			var chunk struct {
+				Usage *sseUsage `json:"usage"`
+			}
+			if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &chunk); err == nil && chunk.Usage != nil {
+				got = chunk.Usage
+			}
+		}
+		return got
+	}
+	ask := func(reqBody string) (string, *sseUsage) {
+		t.Helper()
+		resp, err := http.Post(compURL, "application/json", strings.NewReader(reqBody))
+		if err != nil {
+			t.Fatalf("POST completions: %v", err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != 200 {
+			t.Fatalf("POST completions status=%d body=%s", resp.StatusCode, string(raw))
+		}
+		return string(raw), parseUsage(string(raw))
+	}
+	checkUsage := func(label string, u *sseUsage, wantIn, wantOut int, wantReported bool, wantCached int) {
+		t.Helper()
+		if u == nil {
+			t.Fatalf("%s: missing usage frame", label)
+		}
+		reported := u.Details != nil
+		cached := 0
+		if reported {
+			cached = u.Details.Cached
+		}
+		if u.Prompt != wantIn || u.Completion != wantOut || reported != wantReported || cached != wantCached {
+			t.Errorf("%s: got in=%d out=%d cached=%d reported=%v, want %d/%d/%d/%v",
+				label, u.Prompt, u.Completion, cached, reported, wantIn, wantOut, wantCached, wantReported)
+		}
+	}
+	readSpend := func() (in, out, cached int) {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(dataDir, "plugin-data", "antigravity.json"))
+		if err != nil {
+			t.Fatalf("read plugin store: %v", err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatalf("decode plugin store: %v", err)
+		}
+		toInt := func(k string) int {
+			if v, ok := m[k].(float64); ok {
+				return int(v)
+			}
+			return 0
+		}
+		return toInt("spend_in"), toInt("spend_out"), toInt("spend_cache_read")
+	}
+
+	// 1. Issue #277 exact two-call cumulative scenario on one conversation:
+	//    Call 1: (100, 0, 10)  -> In=100, Cached=0 (reported), Out=10
+	//    Call 2: (120, 80, 15) -> In=100 (20+80), Cached=80, Out=5
+	//    Turn sum: In=200, Cached=80, Out=15 (40% hit rate)
+	_, u1 := ask(`{"model":"Gemini 3.8 Flash (High)","messages":[{"role":"user","content":"USAGE_TWO_CALL first"}]}`)
+	checkUsage("two_call_1", u1, 100, 10, true, 0)
+	_, u2 := ask(`{"model":"Gemini 3.8 Flash (High)","messages":[{"role":"user","content":"USAGE_TWO_CALL first"},{"role":"assistant","content":"usage_step1"},{"role":"user","content":"second"}]}`)
+	checkUsage("two_call_2", u2, 100, 5, true, 80)
+	if sumIn, sumCached, sumOut := u1.Prompt+u2.Prompt, u1.Details.Cached+u2.Details.Cached, u1.Completion+u2.Completion; sumIn != 200 || sumCached != 80 || sumOut != 15 {
+		t.Fatalf("two_call sum = (%d,%d,%d), want (200,80,15)", sumIn, sumCached, sumOut)
+	}
+
+	// 2. Counter reset on same child & conversation_id: (50, 10, 4) < prev (120, 80, 15) -> fresh In=60, Cached=10, Out=4.
+	_, uReset := ask(`{"model":"Gemini 3.8 Flash (High)","messages":[{"role":"user","content":"USAGE_TWO_CALL first"},{"role":"assistant","content":"usage_step1"},{"role":"user","content":"second"},{"role":"assistant","content":"usage_step2"},{"role":"user","content":"USAGE_RESET"}]}`)
+	checkUsage("counter_reset", uReset, 60, 4, true, 10)
+
+	// 3. Conversation switch on same child (conversation_id c1 -> c2) with higher counts (150, 90, 20)
+	//    must NOT subtract c1's baseline (50, 10, 4): want In=240, Cached=90, Out=20.
+	_, uSwitch := ask(`{"model":"Gemini 3.8 Flash (High)","messages":[{"role":"user","content":"USAGE_TWO_CALL first"},{"role":"assistant","content":"usage_step1"},{"role":"user","content":"second"},{"role":"assistant","content":"usage_step2"},{"role":"user","content":"USAGE_RESET"},{"role":"assistant","content":"usage_after_reset"},{"role":"user","content":"USAGE_SWITCH_CONV"}]}`)
+	checkUsage("conversation_switch", uSwitch, 240, 20, true, 90)
+
+	// 4. Child restart after exit: first child exits after (100,0,10); fresh child returns (130,30,12)
+	//    and must start from zero baseline -> In=160, Cached=30, Out=12.
+	_, uDie := ask(`{"model":"Gemini 3.8 Flash (High)","messages":[{"role":"user","content":"USAGE_DIE_AFTER_TURN1"}]}`)
+	checkUsage("before_restart", uDie, 100, 10, true, 0)
+	_, uRestart := ask(`{"model":"Gemini 3.8 Flash (High)","messages":[{"role":"user","content":"USAGE_DIE_AFTER_TURN1"},{"role":"assistant","content":"die_turn1"},{"role":"user","content":"USAGE_RESTART_TURN2"}]}`)
+	checkUsage("after_restart", uRestart, 160, 12, true, 30)
+
+	// 5. Parallel / interleaved conversations A and B keep independent baselines.
+	_, uA1 := ask(`{"model":"Gemini 3.8 Flash (High)","messages":[{"role":"user","content":"USAGE_PARALLEL_A"}]}`)
+	checkUsage("parallel_A1", uA1, 100, 10, true, 0)
+	_, uB1 := ask(`{"model":"Gemini 3.8 Flash (High)","messages":[{"role":"user","content":"USAGE_PARALLEL_B"}]}`)
+	checkUsage("parallel_B1", uB1, 350, 20, true, 50)
+	_, uA2 := ask(`{"model":"Gemini 3.8 Flash (High)","messages":[{"role":"user","content":"USAGE_PARALLEL_A"},{"role":"assistant","content":"parallel_a_1"},{"role":"user","content":"next A"}]}`)
+	checkUsage("parallel_A2", uA2, 100, 5, true, 80)
+	_, uB2 := ask(`{"model":"Gemini 3.8 Flash (High)","messages":[{"role":"user","content":"USAGE_PARALLEL_B"},{"role":"assistant","content":"parallel_b_1"},{"role":"user","content":"next B"}]}`)
+	checkUsage("parallel_B2", uB2, 240, 15, true, 200)
+
+	// 6. Unreported cache vs explicit 0 cache_read_tokens.
+	_, uNoCache := ask(`{"model":"Gemini 3.8 Flash (High)","messages":[{"role":"user","content":"USAGE_NO_CACHE"}]}`)
+	checkUsage("unreported_cache", uNoCache, 60, 6, false, 0)
+	_, uZeroCache := ask(`{"model":"Gemini 3.8 Flash (High)","messages":[{"role":"user","content":"USAGE_EXPLICIT_ZERO_CACHE"}]}`)
+	checkUsage("explicit_zero_cache", uZeroCache, 60, 6, true, 0)
+
+	// 7. Prefill and subsequent completion on the same session share the same delta/total rules.
+	spendInBefore, spendOutBefore, spendCacheBefore := readSpend()
+	pResp, err := http.Post(prefillURL, "application/json", strings.NewReader(`{"model":"Gemini 3.8 Flash (High)","messages":[{"role":"user","content":"USAGE_PREFILL prefix"}]}`))
+	if err != nil {
+		t.Fatalf("POST prefill: %v", err)
+	}
+	pBody, _ := io.ReadAll(pResp.Body)
+	pResp.Body.Close()
+	if pResp.StatusCode != 200 {
+		t.Fatalf("POST prefill status=%d body=%s", pResp.StatusCode, string(pBody))
+	}
+	spendInMid, spendOutMid, spendCacheMid := readSpend()
+	if spendInMid-spendInBefore != 100 || spendOutMid-spendOutBefore != 10 || spendCacheMid-spendCacheBefore != 0 {
+		t.Errorf("prefill spend delta = (%d,%d,%d), want (100,10,0)",
+			spendInMid-spendInBefore, spendOutMid-spendOutBefore, spendCacheMid-spendCacheBefore)
+	}
+	// Follow-up completion on the same prefilled child must emit only the post-prefill delta.
+	_, uAfterPrefill := ask(`{"model":"Gemini 3.8 Flash (High)","messages":[{"role":"user","content":"USAGE_PREFILL prefix"},{"role":"user","content":"judge now"}]}`)
+	checkUsage("after_prefill", uAfterPrefill, 100, 5, true, 80)
+	spendInAfter, spendOutAfter, spendCacheAfter := readSpend()
+	if spendInAfter-spendInBefore != 200 || spendOutAfter-spendOutBefore != 15 || spendCacheAfter-spendCacheBefore != 80 {
+		t.Errorf("prefill+completion spend total delta = (%d,%d,%d), want (200,15,80)",
+			spendInAfter-spendInBefore, spendOutAfter-spendOutBefore, spendCacheAfter-spendCacheBefore)
+	}
 }

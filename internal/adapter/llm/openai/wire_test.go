@@ -36,3 +36,68 @@ func TestUsageSeparatesACacheMissFromABackendThatSaysNothing(t *testing.T) {
 		}
 	}
 }
+
+// OpenAI-compatible backends already include cached_tokens inside prompt_tokens, and wireUsage
+// must keep that contract intact without double-adding cached_tokens OR clamping anomalous
+// cached_tokens > prompt_tokens values (clamping would silently mask upstream accounting bugs).
+func TestUsagePreservesOpenAICacheIncludedInputAndDoesNotClampAnomaly(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		body         string
+		wantIn       int
+		wantOut      int
+		wantCached   int
+		wantReported bool
+	}{
+		{
+			name:         "openai cache-included input is not double-added",
+			body:         `{"prompt_tokens":200,"completion_tokens":15,"prompt_tokens_details":{"cached_tokens":80}}`,
+			wantIn:       200,
+			wantOut:      15,
+			wantCached:   80,
+			wantReported: true,
+		},
+		{
+			name:         "normalized agy second-call delta (20 new + 80 cached)",
+			body:         `{"prompt_tokens":100,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":80}}`,
+			wantIn:       100,
+			wantOut:      5,
+			wantCached:   80,
+			wantReported: true,
+		},
+		{
+			name:         "explicit zero cached_tokens stays reported",
+			body:         `{"prompt_tokens":100,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":0}}`,
+			wantIn:       100,
+			wantOut:      10,
+			wantCached:   0,
+			wantReported: true,
+		},
+		{
+			name:         "omitted details stays unreported",
+			body:         `{"prompt_tokens":100,"completion_tokens":10}`,
+			wantIn:       100,
+			wantOut:      10,
+			wantCached:   0,
+			wantReported: false,
+		},
+		{
+			name:         "cached exceeding prompt is preserved unclamped",
+			body:         `{"prompt_tokens":100,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":275}}`,
+			wantIn:       100,
+			wantOut:      10,
+			wantCached:   275,
+			wantReported: true,
+		},
+	} {
+		var u wireUsage
+		if err := json.Unmarshal([]byte(tc.body), &u); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		cached, reported := u.Cached()
+		if u.In() != tc.wantIn || u.Out() != tc.wantOut || cached != tc.wantCached || reported != tc.wantReported {
+			t.Errorf("%s: got in=%d out=%d cached=%d reported=%v, want %d/%d/%d/%v",
+				tc.name, u.In(), u.Out(), cached, reported, tc.wantIn, tc.wantOut, tc.wantCached, tc.wantReported)
+		}
+	}
+}

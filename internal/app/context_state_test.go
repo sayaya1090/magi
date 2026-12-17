@@ -169,3 +169,65 @@ func TestTheCacheReadingSeparatesZeroFromSilence(t *testing.T) {
 		}
 	}
 }
+
+// Context occupancy (Used = Held.In + Held.Out) and the prompt cache hit-rate denominator
+// (PromptIn = Held.In) are separate quantities. A turn's total Usage (including council) must not
+// bleed into either one, compaction must reset both, and anomalous Cached > PromptIn must not be
+// silently clamped.
+func TestContextStateSeparatesOccupancyFromCacheDenominatorAndDoesNotClamp(t *testing.T) {
+	a := newTestApp(t)
+	ctx := context.Background()
+	sid, err := a.CreateSession(ctx, command.CreateSession{Workdir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range []event.Event{
+		ctxEvent(t, event.TypePromptSubmitted, event.PromptSubmittedData{MessageID: "m1",
+			Parts: []session.Part{{Kind: session.PartText, Text: "check cache denominator"}}}),
+		ctxEvent(t, event.TypeTurnFinished, event.TurnFinishedData{
+			Usage: event.Usage{In: 300, Out: 20, Cached: 140, CacheReported: true},
+			Held:  &event.Usage{In: 100, Out: 5, Cached: 80, CacheReported: true},
+		}),
+	} {
+		if _, err := a.store.Append(ctx, sid, e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := a.ContextStateOf(ctx, sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Used != 105 || got.PromptIn != 100 || got.Cached != 80 || !got.CacheReported {
+		t.Fatalf("got used=%d promptIn=%d cached=%d reported=%v, want 105/100/80/true",
+			got.Used, got.PromptIn, got.Cached, got.CacheReported)
+	}
+
+	// Compaction clears both occupancy and prompt cache denominator.
+	if _, err := a.store.Append(ctx, sid, ctxEvent(t, event.TypeCompaction, event.CompactionData{
+		Summary: "folded", TokensBefore: 105, TokensAfter: 20,
+	})); err != nil {
+		t.Fatal(err)
+	}
+	got, err = a.ContextStateOf(ctx, sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.PromptIn != 0 || got.Cached != 0 || got.CacheReported {
+		t.Fatalf("compaction did not clear promptIn/cache: %+v", got)
+	}
+
+	// Anomalous cached > promptIn is preserved verbatim (never clamped to 100%).
+	if _, err := a.store.Append(ctx, sid, ctxEvent(t, event.TypeTurnFinished, event.TurnFinishedData{
+		Held: &event.Usage{In: 100, Out: 10, Cached: 275, CacheReported: true},
+	})); err != nil {
+		t.Fatal(err)
+	}
+	got, err = a.ContextStateOf(ctx, sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Used != 110 || got.PromptIn != 100 || got.Cached != 275 || !got.CacheReported {
+		t.Fatalf("anomalous cache was altered or clamped: used=%d promptIn=%d cached=%d reported=%v",
+			got.Used, got.PromptIn, got.Cached, got.CacheReported)
+	}
+}

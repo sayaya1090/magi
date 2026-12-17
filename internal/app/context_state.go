@@ -40,7 +40,11 @@ type ContextState struct {
 	// finished turn when the log has one, else a ~4-chars-per-token estimate over the rebuilt
 	// transcript. Estimated says which, because a person deciding whether to compact should know
 	// whether they are looking at a measurement or arithmetic.
-	Used      int  `json:"used"`
+	Used int `json:"used"`
+	// PromptIn is the last measured request's total prompt input tokens (new input + cached).
+	// Kept separate from Used (which is In + Out, i.e. context occupancy after the answer) so
+	// cache hit rate uses PromptIn as its denominator while occupancy uses Used.
+	PromptIn  int  `json:"promptIn,omitempty"`
 	Estimated bool `json:"estimated"`
 	Messages  int  `json:"messages"`
 
@@ -211,7 +215,7 @@ func (a *App) ContextStateOf(ctx context.Context, sid session.SessionID) (Contex
 			// most is the one this breakdown exists to show. Keeping it would draw the pre-fold
 			// bar under a post-fold total — the fold's whole effect, rendered as if it had not
 			// happened.
-			out.Used, out.Cached, out.CacheReported = 0, 0, false
+			out.Used, out.PromptIn, out.Cached, out.CacheReported = 0, 0, 0, false
 			out.Parts = ContextParts{}
 			out.Topics = out.Topics[:0]
 			for _, sh := range d.Shards {
@@ -251,6 +255,7 @@ func (a *App) ContextStateOf(ctx context.Context, sid session.SessionID) (Contex
 			// stands in only for turns recorded before Held was.
 			if d.Held != nil && d.Held.In > 0 {
 				out.Used = d.Held.In + d.Held.Out
+				out.PromptIn = d.Held.In
 				out.Cached, out.CacheReported = d.Held.Cached, d.Held.CacheReported
 				if fixed == 0 && d.Prompt != nil {
 					if f := d.Held.In - (d.Prompt.Talk + d.Prompt.Calls + d.Prompt.Results); f > 0 {
@@ -259,6 +264,7 @@ func (a *App) ContextStateOf(ctx context.Context, sid session.SessionID) (Contex
 				}
 			} else if d.Usage.In > 0 {
 				out.Used = d.Usage.In + d.Usage.Out
+				out.PromptIn = d.Usage.In
 				out.Cached, out.CacheReported = d.Usage.Cached, d.Usage.CacheReported
 			}
 		}
