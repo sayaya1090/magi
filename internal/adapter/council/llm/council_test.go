@@ -1126,8 +1126,9 @@ func TestBlockedIsAWayOutOnlyUnderEveryCondition(t *testing.T) {
 			"SATISFIED|UNSATISFIED|BLOCKED",                                   // the reply shape carries the mark
 			"every requirement SATISFIED or BLOCKED → done",                   // and the decision follows it
 			"if any one fails, it is UNSATISFIED",                             // all-or-nothing
-			"TASK PRESUPPOSES",                                                // (a) only what the task assumed exists
-			"MAKE, FIX, INSTALL or RUN is never",                              // (a) never what it asked for
+			"no legitimate means to produce or obtain here",                   // (a) decided by the means left, not the verb (#253)
+			"is not BLOCKED while the agent has the means to do it",           // (a) what it asked for, while it can
+			"BLOCKED whatever the task verb",                                  // (a) a shown refusal outranks the verb
 			"a TOOL RESULT in the record shows the absence",                   // (b) shown, not said
 			"the WHOLE workspace, not only the folder",                        // (c) the search that was missing live
 			"reasonable variants of the name",                                 // (c)
