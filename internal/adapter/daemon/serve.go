@@ -172,6 +172,13 @@ func (d *Daemon) Serve(ctx context.Context, eng Engine) error {
 	}
 
 	var wg sync.WaitGroup
+	spawn := func(fn func()) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			fn()
+		}()
+	}
 	go func() {
 		select {
 		case <-ctx.Done():
@@ -214,7 +221,7 @@ func (d *Daemon) Serve(ctx context.Context, eng Engine) error {
 			defer wg.Done()
 			defer d.untrack(conn)
 			defer conn.Close()
-			serveConn(ctx, eng, conn, homeOf(d.path), d.Stop, d.Restart)
+			serveConn(ctx, eng, conn, homeOf(d.path), d.Stop, d.Restart, d.stop, spawn)
 		}()
 	}
 }
@@ -306,7 +313,7 @@ func (d *Daemon) stopped() bool {
 
 // serveConn reads requests until the peer hangs up. One bad request answers with an error and the
 // connection stays open: a UI that mistypes a method should get told, not disconnected.
-func serveConn(ctx context.Context, eng Engine, conn net.Conn, home string, stop, restart func()) {
+func serveConn(ctx context.Context, eng Engine, conn net.Conn, home string, stop, restart func(), stopped <-chan struct{}, spawn func(func())) {
 	sc := bufio.NewScanner(conn)
 	sc.Buffer(make([]byte, 0, 64<<10), 4<<20) // a steer can be long; the default 64K is not enough
 	enc := json.NewEncoder(conn)
@@ -342,7 +349,7 @@ func serveConn(ctx context.Context, eng Engine, conn net.Conn, home string, stop
 			return
 		}
 		if st, ok := streams[req.Method]; ok {
-			if st.run(ctx, eng, req, wire{enc: enc, sc: sc, home: home, stop: stop, restart: restart}) == done {
+			if st.run(ctx, eng, req, wire{enc: enc, sc: sc, home: home, stop: stop, restart: restart, stopped: stopped, spawn: spawn}) == done {
 				return
 			}
 			continue

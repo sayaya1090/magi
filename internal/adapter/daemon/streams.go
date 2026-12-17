@@ -30,6 +30,12 @@ type wire struct {
 	sc            *bufio.Scanner
 	home          string
 	stop, restart func()
+	// stopped closes when the daemon begins draining (Stop or ctx cancellation). A goroutine that
+	// outlives its connection watches it so an external Stop unwinds the poller instead of leaking it.
+	stopped <-chan struct{}
+	// spawn starts a goroutine tracked by Serve's WaitGroup so Serve waits for it before returning.
+	// Callers outside Serve leave it nil and fall back to a plain goroutine.
+	spawn func(func())
 }
 
 // after says what serveConn does with the connection next.
@@ -193,9 +199,22 @@ func streamUpdate(ctx context.Context, eng Engine, req Request, w wire) after {
 			release()
 		} else {
 			// Outlives this connection on purpose: the person who asked has their answer, and the
-			// thing they asked for happens when it can. The same shape the auto-update loop uses.
-			go func() {
+			// thing they asked for happens when it can. Tracked by Serve's WaitGroup (w.spawn) and
+			// bound to the daemon's stop signal (w.stopped) so Serve cannot return before r() runs
+			// and an external Stop ends the poll without stranding the goroutine.
+			run := w.spawn
+			if run == nil {
+				run = func(fn func()) { go fn() }
+			}
+			run(func() {
 				for {
+					select {
+					case <-w.stopped:
+						return
+					case <-ctx.Done():
+						return
+					default:
+					}
 					if q, ok := eng.(Quiescer); ok {
 						if r, held := q.HoldForUpdate(); held {
 							w.restart()
@@ -206,9 +225,18 @@ func streamUpdate(ctx context.Context, eng Engine, req Request, w wire) after {
 						w.restart()
 						return
 					}
-					time.Sleep(idlePoll)
+					timer := time.NewTimer(idlePoll)
+					select {
+					case <-w.stopped:
+						timer.Stop()
+						return
+					case <-ctx.Done():
+						timer.Stop()
+						return
+					case <-timer.C:
+					}
 				}
-			}()
+			})
 		}
 		if !wrote {
 			return done
