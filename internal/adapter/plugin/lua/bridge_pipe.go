@@ -494,7 +494,7 @@ func (c *child) luaExitInfo(L *lua.LState) int {
 			}
 		}
 	}
-	if tail := stderrTail(c.stderr.String(), 400); tail != "" {
+	if tail := stderrTail(c.stderr.String(), 2048); tail != "" {
 		L.SetField(t, "stderr", lua.LString(tail))
 	}
 	L.Push(t)
