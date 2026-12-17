@@ -305,13 +305,20 @@ type Config struct {
 	// Models supplies model metadata for cost, routing, and context-aware
 	// compaction (M6). Defaulted if nil.
 	Models *model.Registry
-	// CompactRatio triggers auto-compaction when estimated context tokens exceed
-	// ContextWindow * ratio. Defaulted to 0.8.
+	// CompactRatio sets the full-compaction share of the usable input budget
+	// (effectiveWindow - outputReserve). Defaulted to 0.8; tool-result elision runs
+	// earlier at the proportional soft threshold (0.75 * CompactRatio, i.e. 0.60 at default).
 	CompactRatio float64
-	// CompactMaxTokens caps the auto-compaction budget (min(window * CompactRatio, CompactMaxTokens))
-	// so 1M-window models trigger result elision and topic-sharded compaction before burning
-	// hundreds of thousands of tokens per step. Defaulted to 120000; <0 disables the absolute cap.
+	// CompactMaxTokens optionally caps the auto-compaction budget in absolute tokens.
+	// 0 (default) uses the window-proportional budget without a fixed token cap;
+	// >0 applies an explicit ceiling; <0 explicitly disables any absolute cap.
 	CompactMaxTokens int
+	// ProviderInputLimit optionally reports the provider's real per-request input token
+	// limit when lower than the model's trained context window.
+	ProviderInputLimit func(model string) (int, bool)
+	// OnCompactDecision optionally receives sanitized auto-compaction budget decisions
+	// (numeric budgets, counts, and reason codes only — never raw message/prompt text).
+	OnCompactDecision func(CompactDecision)
 	// CompactKeep is the share of the compaction budget (window × CompactRatio) kept verbatim as
 	// the recent tail when older history is folded. Defaulted to 0.25; outside (0,1) falls back.
 	CompactKeep float64
@@ -457,9 +464,8 @@ func (c Config) withDefaults() Config {
 	if c.CompactRatio <= 0 || c.CompactRatio > 1 {
 		c.CompactRatio = 0.8
 	}
-	if c.CompactMaxTokens == 0 {
-		c.CompactMaxTokens = 120000
-	}
+	// CompactMaxTokens == 0 means auto (proportional to the model's usable input budget);
+	// keep 0 distinct from an explicit positive cap and from <0 (explicitly disabled).
 	if c.CompactKeep <= 0 || c.CompactKeep >= 1 {
 		c.CompactKeep = 0.25
 	}
