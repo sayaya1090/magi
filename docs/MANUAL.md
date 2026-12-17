@@ -790,11 +790,16 @@ embed_model = "nomic-embed-text"   # model that turns text into vectors. It buys
                            # (same as `/context <model> <tokens>`, but persisted). Set it when magi's
                            # guess for a model's window is wrong.
 # max_parallel_children = 4  # subagent calls of one step that run at once; the rest wait for a slot.
-# compact_ratio    = 0.8   # share of the window that may fill before auto-compaction runs (§7).
-                           # Lower it to compact earlier (safer headroom); raise it to keep more raw
-                           # history live before summarizing.
-# compact_keep     = 0.25  # how much recent conversation a fold keeps VERBATIM — a share of the
-                           # compaction budget (window × compact_ratio). It used to be a fixed six
+# compact_ratio      = 0.8   # share of the usable input budget (effective window minus output reserve)
+                             # that may fill before full auto-compaction runs (§7). Tool-result elision
+                             # starts earlier at 0.75 × compact_ratio (60% by default).
+                             # Lower it to compact earlier (safer headroom); raise it to keep more raw
+                             # history live before summarizing.
+# compact_max_tokens = 0     # optional absolute token cap on the auto-compaction budget (§7).
+                             # 0 (default) = window-proportional auto budget; >0 = explicit token cap
+                             # (hot KV cache defers full folds up to 2× cap); <0 = disable absolute cap.
+# compact_keep       = 0.25  # how much recent conversation a fold keeps VERBATIM — a share of the
+                             # full-compaction budget. It used to be a fixed six
                            # events: half the window after bulky results, almost nothing after short turns.
 # compact_model    = ""    # the model that writes the fold brief. Empty = the session's model. A small
                            # model on the same backend makes folding cheap enough to lower compact_ratio
@@ -1582,7 +1587,7 @@ Compaction's before/after token values estimate conversation history, excluding 
 Older Claude connections could save `Prompt is too long … A single-exchange conversation cannot be compacted` as an ordinary summary. Model-context reconstruction ignores these failed folds and reads the original events, allowing compaction to be retried. IDE clients label the old record as a failed compaction. The original log is neither deleted nor rewritten to claim success.
 
 
-The live context gauge uses the current provider/model window, including metadata learned after the previous turn. A reader without a provider uses the window recorded in that turn instead. For example, 369k tokens in a 1M-token window is about 37%, even if the previous request recorded a 200k-token window. Automatic compaction defaults to 80%; its message budget reserves space for the system prompt and tool catalog. Bulky-result elision can happen before a summary fold and is recorded separately.
+The live context gauge uses the current provider/model window, including metadata learned after the previous turn. A reader without a provider uses the window recorded in that turn instead. For example, 369k tokens in a 1M-token window is about 37%, even if the previous request recorded a 200k-token window. Automatic compaction scales proportionally to the usable input budget (effective model/provider input window minus reserved output tokens): by default (`compact_ratio = 0.8`, `compact_max_tokens = 0`), cheap tool-result elision runs at 60% (`0.75 × compact_ratio`) and full summarization runs only when post-elision context still exceeds 80% (`compact_ratio`). Setting `compact_max_tokens > 0` applies an explicit absolute token cap (negative values disable any absolute cap), and the message budget subtracts the system prompt and tool catalog once without double-counting. Bulky-result elision can happen before a summary fold and is recorded separately.
 
 A turn's context is assembled, not accumulated. Some of it is written by you and never leaves;
 some is what the agent has learned and is pulled in when it looks relevant; most of it is the
@@ -1603,7 +1608,7 @@ flowchart TD
     fixed --> W{{"the model's window<br/>(probed, or seeded per family)"}}
     learned --> W
     live --> W
-    W -->|"past 80%"| C["older turns summarised,<br/>recent ones kept whole"]
+    W -->|"60% elide · 80% fold"| C["bulky results elided first,<br/>older turns summarised past hard cap"]
     C --> live
 
     style W fill:#e8f4ff,stroke:#2c7fb8
@@ -1646,7 +1651,7 @@ down.
 
 - **AGENTS.md**: the contents of the working directory's (+ `.magi/AGENTS.md`, global `<config>/AGENTS.md`)
   are injected into the system prompt and **preserved even through compaction**. Auto-generate with `/init`.
-- **Auto-compaction**: when token count (the larger of the backend's real count and the live estimate) exceeds 80% of the model window, older turns are summarized (recent ones preserved). The window is **per model** (different agents can run different models, each with its own window), resolved from the model registry; for an unseeded model magi **probes the backend** for its real context length (vLLM `max_model_len`, LiteLLM `/model/info`, Ollama `/api/show`) — at startup for the initial model, and **lazily the first time any other model is used** (e.g. after a runtime `/route` switch). Claude/Gemini expose no such endpoint, so they rely on the seeded table. A `:tag` variant with no exact seed **inherits its base model's window** (e.g. `qwen3-coder:480b-cloud` → the `qwen3-coder` family's largest seeded window), used immediately — including while an exact-window probe runs in the background — so a known family isn't mis-treated as unlimited. A model with no usable window (no exact seed, no family match, no probe result) is treated as **unlimited** (no % gauge, no ratio compaction) rather than mis-sized to a tiny fallback; override any model's window with `/context <model> <tokens>`. A window is a fact about a **(backend, model) pair**, not about a model name: when the backend is redirected (a plugin's loopback proxy, a `/route` to another base URL), windows that a *backend* answered are forgotten and re-probed against the new one, while a window a *person* set with `/context` survives the redirect — the same name can mean a different build with a different window on the other side, but your override was about the name.
+- **Auto-compaction**: when token count (the larger of the backend's real count and the live estimate) exceeds 60% (`0.75 × compact_ratio`) of the usable input budget (effective model/provider window minus output reserve), bulky tool results are elided first; older turns are summarized (recent ones preserved) only when post-elision context still exceeds 80% (`compact_ratio`, default `compact_max_tokens = 0`). The window is **per model** (different agents can run different models, each with its own window), resolved from the model registry; for an unseeded model magi **probes the backend** for its real context length (vLLM `max_model_len`, LiteLLM `/model/info`, Ollama `/api/show`) — at startup for the initial model, and **lazily the first time any other model is used** (e.g. after a runtime `/route` switch). Claude/Gemini expose no such endpoint, so they rely on the seeded table. A `:tag` variant with no exact seed **inherits its base model's window** (e.g. `qwen3-coder:480b-cloud` → the `qwen3-coder` family's largest seeded window), used immediately — including while an exact-window probe runs in the background — so a known family isn't mis-treated as unlimited. A model with no usable window (no exact seed, no family match, no probe result) is treated as **unlimited** (no % gauge, no ratio compaction) rather than mis-sized to a tiny fallback; override any model's window with `/context <model> <tokens>`. A window is a fact about a **(backend, model) pair**, not about a model name: when the backend is redirected (a plugin's loopback proxy, a `/route` to another base URL), windows that a *backend* answered are forgotten and re-probed against the new one, while a window a *person* set with `/context` survives the redirect — the same name can mean a different build with a different window on the other side, but your override was about the name.
 - **Tool-result cap**: a single tool result is capped (~64KB) before it enters the context, so one huge output (e.g. reading a 500KB file) can't blow the window past what compaction can recover — the agent is told to narrow its read/command.
 - **Shared brain (D13)**: three tiers, most specific first — `<workspace>/.magi/experience` (that
   workspace and its repo), `<config>/teams/<name>/experience` (every companion on this machine that
