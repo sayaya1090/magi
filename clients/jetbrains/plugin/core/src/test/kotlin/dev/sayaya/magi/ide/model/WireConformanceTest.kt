@@ -172,7 +172,7 @@ class WireConformanceTest {
                 "shed", "lastAt", "lastBefore", "lastAfter",
                 // 백엔드 캐시. 코어가 침묵과 0 을 갈라 싣는데(이 기본 백엔드는 침묵한다) 이 판에
                 // 그 셋을 정직하게 그릴 자리가 아직 없다 — 자리를 만드는 날 같이 읽는다.
-                "cached", "cacheReported",
+                "promptIn", "cached", "cacheReported",
             ),
             // 회의(meet/meet-join)를 이 클라이언트는 아직 안 한다. 붙이는 날 이 줄이 지워진다.
             "Request" to setOf("minutes", "room", "keep", "owner"),

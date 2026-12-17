@@ -130,3 +130,32 @@ func TestBothFinishPathsUseTheSameAccounting(t *testing.T) {
 		t.Errorf("every finish path must go through turnUsage, found %d call(s) (want 4)", n)
 	}
 }
+
+// A turn's bill (turn.finished.usage) includes council polls alongside the main agent's requests,
+// while Held (turn.finished.held) captures ONLY the main agent's last request. Cached counts and
+// CacheReported must survive both paths without clamping.
+func TestTurnUsageSeparatesBillWithCouncilFromMainHeld(t *testing.T) {
+	a := newShellApp(t, &shellPlatform{})
+	wd := t.TempDir()
+	a.mu.Lock()
+	a.stateLocked("s_root").meta = session.Session{ID: "s_root", Workdir: wd}
+	a.mu.Unlock()
+
+	start := a.UsageFor("s_root")
+	step1 := event.Usage{In: 100, Cached: 0, Out: 10, CacheReported: true}
+	step2 := event.Usage{In: 100, Cached: 80, Out: 5, CacheReported: true}
+	councilPoll := event.Usage{In: 100, Cached: 60, Out: 5, CacheReported: true}
+
+	a.recordUsage("s_root", "m", step1)
+	a.recordUsage("s_root", "m", step2)
+	a.recordUsage("s_root", "m", councilPoll)
+
+	bill := turnUsage(a, "s_root", start, step2.In, step1.Out+step2.Out, 0)
+	held := heldOf(step2)
+	if bill.In != 300 || bill.Cached != 140 || bill.Out != 20 || !bill.CacheReported {
+		t.Fatalf("bill = %+v, want In=300 Cached=140 Out=20 CacheReported=true", bill)
+	}
+	if held == nil || held.In != 100 || held.Cached != 80 || held.Out != 5 || !held.CacheReported {
+		t.Fatalf("held = %+v, want In=100 Cached=80 Out=5 CacheReported=true", held)
+	}
+}

@@ -1047,14 +1047,18 @@ public class DetailElement {
             put(field("field.cache", tr("context.no_cache_report"), null));
         }
         double used = num(c, "used"), window = num(c, "window");
+        double promptIn = num(c, "promptIn");
         HTMLElement size = cell("v", (estimated ? "~" : "") + fmt(used)
                 + (window > 0 ? " / " + fmt(window) : "") + " tokens");
         HTMLElement note = el("small");
         String words = " " + tr(estimated ? "context.estimated" : "context.measured");
         if (num(c, "messages") > 0) words += " · " + tr("context.messages", "n", fmt(num(c, "messages")));
-        if (cacheReported && used > 0) {
+        // Cache hit rate uses prompt input tokens (promptIn), not context occupancy (used = in + out),
+        // and is intentionally not clamped to 100% so accounting bugs remain visible.
+        double cacheBase = promptIn > 0 ? promptIn : used;
+        if (cacheReported && cacheBase > 0) {
             words += " · " + tr("context.cached_share", "pct",
-                    String.valueOf(Math.round(num(c, "cached") * 100 / used)));
+                    String.valueOf(Math.round(num(c, "cached") * 100 / cacheBase)));
         }
         note.textContent = words;
         size.append(note);

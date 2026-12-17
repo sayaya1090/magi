@@ -316,7 +316,7 @@ export interface Response {
     command?: string; timeout?: string; prompt?: string;
   }[];
   context?: {
-    model?: string; window?: number; used?: number; estimated?: boolean; messages?: number;
+    model?: string; window?: number; used?: number; promptIn?: number; estimated?: boolean; messages?: number;
     cached?: number; cacheReported?: boolean; compactions?: number; shed?: number;
     lastAt?: string; lastBefore?: number; lastAfter?: number;
     /**
