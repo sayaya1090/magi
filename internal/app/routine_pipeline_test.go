@@ -157,7 +157,11 @@ func TestPipelineRecommendationBeforeHeldOutCall(t *testing.T) {
 	}
 	name := invocation.Name
 	// The inventory edge saves its own routine: the consumer it replaces is a model response of its own.
-	learned, _ := filepath.Glob(filepath.Join(r.s.Workdir, ".magi/routines/write-*/routine.md"))
+	repoDir := port.RoutineRepoDir(r.dataDir, r.s.Workdir)
+	if repoDir == "" {
+		t.Fatal("expected git repository storage directory")
+	}
+	learned, _ := filepath.Glob(filepath.Join(repoDir, "routines/write-*/routine.md"))
 	if len(learned) != len(files)+1 {
 		t.Fatalf("expected one inventory routine: %v -> %v", files, learned)
 	}
@@ -197,7 +201,7 @@ func TestPipelineRecommendationBeforeHeldOutCall(t *testing.T) {
 			t.Logf("provider requests=%d estimated input tokens=%d generated argument/text bytes=%d", model.calls, model.inputEstimate, model.outputBytes)
 		})
 	}
-	after, _ := filepath.Glob(filepath.Join(r.s.Workdir, ".magi/routines/write-*/routine.md"))
+	after, _ := filepath.Glob(filepath.Join(repoDir, "routines/write-*/routine.md"))
 	if len(after) != len(learned) {
 		t.Fatalf("saved a duplicate inventory routine: %v -> %v", learned, after)
 	}

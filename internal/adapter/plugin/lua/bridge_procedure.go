@@ -1,56 +1,17 @@
 package lua
 
 import (
-	"crypto/sha256"
-	"fmt"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 
+	"github.com/sayaya1090/magi/internal/port"
 	lua "github.com/yuin/gopher-lua"
 	"github.com/yuin/gopher-lua/parse"
 )
 
 // Only share structural evidence. Require the reverse pointer of a linked worktree.
 func repositoryID(wd string) string {
-	root, err := filepath.EvalSymlinks(wd)
-	if err != nil || root == "" {
-		return ""
-	}
-	git := filepath.Join(root, ".git")
-	info, err := os.Lstat(git)
-	if err != nil {
-		return ""
-	}
-	if info.Mode().IsRegular() {
-		data, err := os.ReadFile(git)
-		if err != nil {
-			return ""
-		}
-		dir, ok := strings.CutPrefix(strings.TrimSpace(string(data)), "gitdir: ")
-		if !ok {
-			return ""
-		}
-		if !filepath.IsAbs(dir) {
-			dir = filepath.Join(root, dir)
-		}
-		dir, err = filepath.EvalSymlinks(dir)
-		if err != nil || filepath.Base(filepath.Dir(dir)) != "worktrees" {
-			return ""
-		}
-		back, err := os.ReadFile(filepath.Join(dir, "gitdir"))
-		if err != nil || filepath.Clean(strings.TrimSpace(string(back))) != git {
-			return ""
-		}
-		git = filepath.Dir(filepath.Dir(dir))
-	} else if !info.IsDir() {
-		return ""
-	}
-	if _, err := os.Stat(filepath.Join(git, "HEAD")); err != nil {
-		return ""
-	}
-	return fmt.Sprintf("%x", sha256.Sum256([]byte(git)))
+	return port.RepositoryID(wd)
 }
 
 func (p *plugin) bridgeRepositoryID(L *lua.LState) int {

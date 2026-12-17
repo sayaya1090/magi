@@ -23,12 +23,27 @@ import (
 // Results are cached per workdir, keyed by the source dirs' mtime signature: a
 // skill saved mid-session (engram writes one after a verified turn) appears at
 // the next load instead of after a restart. (skill capability)
+func (a *App) routineDataDir() string {
+	if a.cfg.PluginDataDir != "" {
+		return a.cfg.PluginDataDir
+	}
+	if a.plat != nil {
+		return a.plat.ConfigDir()
+	}
+	return ""
+}
+
 func (a *App) loadSkills(workdir string) []port.Skill {
 	var dirs []string
 	if a.plat != nil {
 		dirs = append(dirs, filepath.Join(a.plat.ConfigDir(), "skills"))
 	}
 	dirs = append(dirs, filepath.Join(workdir, ".magi", "skills"))
+	repoSkillsDir := ""
+	if repoDir := port.RoutineRepoDir(a.routineDataDir(), workdir); repoDir != "" {
+		repoSkillsDir = filepath.Join(repoDir, "skills")
+		dirs = append(dirs, repoSkillsDir)
+	}
 	claudeDir := filepath.Join(workdir, ".claude", "skills")
 	experienceDir := filepath.Join(workdir, ".magi", "experience", "skills")
 	learnedDir := filepath.Join(workdir, ".magi", "skills", "learned")
@@ -59,6 +74,9 @@ func (a *App) loadSkills(workdir string) []port.Skill {
 			if seen[name] {
 				continue
 			}
+			if repoSkillsDir != "" && dir == repoSkillsDir && !strings.HasSuffix(name, ".routine") {
+				continue
+			}
 			data, err := os.ReadFile(filepath.Join(dir, e.Name()))
 			if err != nil {
 				continue
@@ -69,6 +87,9 @@ func (a *App) loadSkills(workdir string) []port.Skill {
 			}
 			if isAutomaticRoutine(text) {
 				continue // The routine catalog owns discovery and lifecycle visibility.
+			}
+			if repoSkillsDir != "" && dir == repoSkillsDir && !routineSkillFile(port.Skill{Name: name, Body: text}) {
+				continue
 			}
 			// Frontmatter if it has any, first line otherwise.
 			//

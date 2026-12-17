@@ -77,11 +77,67 @@ func (p *plugin) writePartition(key string, value any) error {
 	if path == "" {
 		return fmt.Errorf("store_set: no data dir configured")
 	}
+	pluginStoreMu.Lock()
+	defer pluginStoreMu.Unlock()
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	release, err := filelock.Acquire(ctx, path+".lock")
+	if err != nil {
+		return err
+	}
+	defer release()
 	raw, err := json.Marshal(value)
 	if err != nil {
 		return err
 	}
-	if err = os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+	return atomicfile.Write(path, raw, 0600)
+}
+
+func (p *plugin) updatePartition(key string, update func(any, bool) (any, bool, error)) error {
+	path := p.partitionPath(key)
+	if path == "" {
+		return fmt.Errorf("store_update: no data dir configured")
+	}
+	pluginStoreMu.Lock()
+	defer pluginStoreMu.Unlock()
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	release, err := filelock.Acquire(ctx, path+".lock")
+	if err != nil {
+		return err
+	}
+	defer release()
+	var cur any
+	var found bool
+	if b, err := atomicfile.ReadFile(path); err == nil {
+		if err := json.Unmarshal(b, &cur); err != nil {
+			return fmt.Errorf("plugin partition is invalid; refusing overwrite")
+		}
+		found = true
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	} else if sp := p.storePath(); sp != "" {
+		if sb, serr := atomicfile.ReadFile(sp); serr == nil {
+			var legacy map[string]any
+			if json.Unmarshal(sb, &legacy) == nil && legacy != nil {
+				if v, ok := legacy[key]; ok {
+					cur, found = v, true
+				}
+			}
+		}
+	}
+	next, changed, err := update(cur, found)
+	if err != nil || !changed {
+		return err
+	}
+	raw, err := json.Marshal(next)
+	if err != nil {
 		return err
 	}
 	return atomicfile.Write(path, raw, 0600)
@@ -91,6 +147,9 @@ func (p *plugin) writePartition(key string, value any) error {
 // Reads from the persisted store, then the config.toml [plugins.<name>] section,
 // then returns the caller's default (or nil).
 func (p *plugin) bridgeStoreGet(L *lua.LState) int {
+	if p.inStoreUpdate {
+		L.RaiseError("store_get cannot be called inside store_update")
+	}
 	key := L.CheckString(1)
 	def := L.Get(2) // may be LNil
 
@@ -127,6 +186,9 @@ func (p *plugin) bridgeStoreGet(L *lua.LState) int {
 
 // magi.store_prune_fields(prefix, paths) drops fields from persisted keys with that prefix.
 func (p *plugin) bridgeStorePruneFields(L *lua.LState) int {
+	if p.inStoreUpdate {
+		return fail(L, "store_prune_fields cannot be called inside store_update")
+	}
 	prefix := L.CheckString(1)
 	spec := L.CheckTable(2)
 	if prefix == "" {
@@ -195,6 +257,9 @@ func pruneStoreField(value any, path []string) bool {
 // Persists a value to the plugin's store so it survives restarts. Used to save a
 // per-user config downloaded from a backend service.
 func (p *plugin) bridgeStoreSet(L *lua.LState) int {
+	if p.inStoreUpdate {
+		return fail(L, "store_set cannot be called inside store_update")
+	}
 	key := L.CheckString(1)
 	val := luaToGo(L.Get(2))
 	var err error
@@ -210,9 +275,64 @@ func (p *plugin) bridgeStoreSet(L *lua.LState) int {
 	return 1
 }
 
+// magi.store_update(key, fn[, partitioned]) -> true | (nil, err)
+// Performs a cross-process locked read-modify-write for one key so concurrent
+// worktrees sharing repository state cannot overwrite each other's updates.
+func (p *plugin) bridgeStoreUpdate(L *lua.LState) int {
+	if p.inStoreUpdate {
+		return fail(L, "store_update cannot be nested")
+	}
+	key := L.CheckString(1)
+	fn := L.CheckFunction(2)
+	partitioned := L.OptBool(3, false)
+	apply := func(cur any, found bool) (any, bool, error) {
+		p.inStoreUpdate = true
+		defer func() { p.inStoreUpdate = false }()
+		var arg lua.LValue = lua.LNil
+		if found {
+			arg = goToLua(L, cur)
+		}
+		if err := L.CallByParam(lua.P{Fn: fn, NRet: 2, Protect: true}, arg); err != nil {
+			return nil, false, err
+		}
+		nextVal := L.Get(-2)
+		changedVal := L.Get(-1)
+		L.Pop(2)
+		if changedVal == lua.LFalse {
+			return nil, false, nil
+		}
+		if nextVal == lua.LNil && changedVal == lua.LNil {
+			return nil, false, nil
+		}
+		return luaToGo(nextVal), true, nil
+	}
+	var err error
+	if partitioned {
+		err = p.updatePartition(key, apply)
+	} else {
+		err = p.updateStore(func(m map[string]any) (bool, error) {
+			cur, ok := m[key]
+			next, changed, err := apply(cur, ok)
+			if err != nil || !changed {
+				return false, err
+			}
+			m[key] = next
+			return true, nil
+		})
+	}
+	if err != nil {
+		return fail(L, err.Error())
+	}
+	L.Push(lua.LTrue)
+	return 1
+}
+
 // Compare and replace one serialized state under the same cross-process lock as
 // ordinary store_set. A stale Lua read cannot overwrite another writer's queue.
 func (p *plugin) bridgeStoreCompareExchange(L *lua.LState) int {
+	if p.inStoreUpdate {
+		return fail(L, "store_compare_exchange cannot be called inside store_update")
+	}
 	key := L.CheckString(1)
 	expected := L.CheckString(2)
 	value := L.CheckString(3)
@@ -284,5 +404,6 @@ func (p *plugin) updateStore(update func(map[string]any) (bool, error)) error {
 	if err := atomicfile.Write(path, b, 0o600); err != nil {
 		return err
 	}
+	p.storeInfo = nil
 	return nil
 }

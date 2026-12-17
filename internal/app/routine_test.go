@@ -31,11 +31,12 @@ Reads the named file.
 // routineRig is an app with the shipped dummy plug loaded over a plugin data dir that outlives it,
 // so a second rig over the same dir is the daemon after a restart.
 type routineRig struct {
-	a    *App
-	sid  session.SessionID
-	s    session.Session
-	host *luaplugin.Host
-	logs *logBuf
+	a       *App
+	sid     session.SessionID
+	s       session.Session
+	host    *luaplugin.Host
+	logs    *logBuf
+	dataDir string
 }
 
 func newRoutineRig(t *testing.T, dataDir, routine string, settings ...string) *routineRig {
@@ -51,6 +52,9 @@ func newRoutineRigWith(t *testing.T, dataDir, routine string, cfg Config, settin
 // newRoutineRigAnalyzing is newRoutineRigWith with a sidecar analyzer for magi.analyze (nil: none).
 func newRoutineRigAnalyzing(t *testing.T, dataDir, routine string, cfg Config, an luaplugin.Analyzer, settings ...string) *routineRig {
 	t.Helper()
+	if cfg.PluginDataDir == "" {
+		cfg.PluginDataDir = dataDir
+	}
 	a, sid, _ := newWorkflowApp(t, nil, &scriptPlatform{}, cfg)
 	ctx := context.Background()
 	s := a.sessionInfo(ctx, sid)
@@ -64,7 +68,7 @@ func newRoutineRigAnalyzing(t *testing.T, dataDir, routine string, cfg Config, a
 	if _, err := host.Load(ctx, filepath.Join("..", "..", "plugins", "dummy-plug")); err != nil {
 		t.Fatal(err)
 	}
-	r := &routineRig{a: a, sid: sid, s: s, host: host, logs: logs}
+	r := &routineRig{a: a, sid: sid, s: s, host: host, logs: logs, dataDir: dataDir}
 	r.write(t, routine)
 	if err := os.WriteFile(filepath.Join(s.Workdir, "notes.txt"), []byte("hello\n"), 0o600); err != nil {
 		t.Fatal(err)

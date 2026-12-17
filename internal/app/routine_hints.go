@@ -71,16 +71,35 @@ func matchRoutines(sid session.SessionID, wd, query string, skills []port.Skill,
 	if len(tokens) == 0 {
 		return nil
 	}
-	requestHash := fmt.Sprintf("%x", sha256.Sum256([]byte(wd+"\x00request\x00"+query)))[:24]
-	var hashes []string
-	for _, word := range tokens {
-		if len(word) < 4 || len(word) > 40 {
-			continue
+	requestHashes := func(salt string) (string, []string) {
+		req := fmt.Sprintf("%x", sha256.Sum256([]byte(salt+"\x00request\x00"+query)))[:24]
+		var hs []string
+		for _, word := range tokens {
+			if len(word) < 4 || len(word) > 40 {
+				continue
+			}
+			hs = append(hs, fmt.Sprintf("%x", sha256.Sum256([]byte(salt+"\x00request\x00"+word)))[:20])
+			if len(hs) == 48 {
+				break
+			}
 		}
-		hashes = append(hashes, fmt.Sprintf("%x", sha256.Sum256([]byte(wd+"\x00request\x00"+word)))[:20])
-		if len(hashes) == 48 {
-			break
+		return req, hs
+	}
+	salt := port.RoutineScopeSalt(wd)
+	requestHash, hashes := requestHashes(salt)
+	var legacyRequestHash string
+	var legacyHashes []string
+	if salt != wd {
+		legacyRequestHash, legacyHashes = requestHashes(wd)
+	}
+	countHits := func(haystack string, hs []string) int {
+		n := 0
+		for _, h := range hs {
+			if strings.Contains(haystack, h) {
+				n++
+			}
 		}
+		return n
 	}
 	for _, s := range skills {
 		if !routineSkillFile(s) {
@@ -90,11 +109,9 @@ func matchRoutines(sid session.SessionID, wd, query string, skills []port.Skill,
 		header, _, _ := strings.Cut(s.Body, "\n---")
 		_, terms, _ := strings.Cut(header, "\nterms: ")
 		terms, _, _ = strings.Cut(terms, "\n")
-		matches := 0
-		for _, h := range hashes {
-			if strings.Contains(terms, h) {
-				matches++
-			}
+		matches := countHits(terms, hashes)
+		if len(legacyHashes) > 0 {
+			matches = max(matches, countHits(terms, legacyHashes))
 		}
 		score := 0
 		if matches >= 2 {
@@ -103,17 +120,19 @@ func matchRoutines(sid session.SessionID, wd, query string, skills []port.Skill,
 		_, examples, _ := strings.Cut(header, "\nexamples: ")
 		examples, _, _ = strings.Cut(examples, "\n")
 		for _, sample := range strings.Split(examples, "|") {
-			shared := 0
-			for _, h := range hashes {
-				if strings.Contains(sample, h) {
-					shared++
-				}
-			}
-			if shared >= 2 && shared*4 >= min(len(hashes), len(strings.Fields(sample))) {
+			sampleLen := len(strings.Fields(sample))
+			shared := countHits(sample, hashes)
+			if shared >= 2 && shared*4 >= min(len(hashes), sampleLen) {
 				score = max(score, shared*3)
 			}
+			if len(legacyHashes) > 0 {
+				lshared := countHits(sample, legacyHashes)
+				if lshared >= 2 && lshared*4 >= min(len(legacyHashes), sampleLen) {
+					score = max(score, lshared*3)
+				}
+			}
 		}
-		if strings.Contains(header, requestHash) {
+		if strings.Contains(header, requestHash) || (legacyRequestHash != "" && strings.Contains(header, legacyRequestHash)) {
 			score += 50
 		}
 		words := map[string]bool{}
