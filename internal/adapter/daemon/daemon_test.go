@@ -337,10 +337,13 @@ func TestOneDirectoryHasOneSocketHoweverYouReachedIt(t *testing.T) {
 	defer os.RemoveAll(real)
 	// /tmp is a symlink to /private/tmp on macOS; on Linux the two are the same path and this
 	// degenerates to comparing a path with itself, which still has to hold.
-	logical := "/tmp/" + filepath.Base(real)
+	resolved, err := filepath.EvalSymlinks(real)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	cfg := shortDir(t)
-	if a, b := SocketPath(cfg, logical), SocketPath(cfg, real); a != b {
+	if a, b := SocketPath(cfg, real), SocketPath(cfg, resolved); a != b {
 		t.Errorf("the same directory reached two ways gives two sockets:\n  %s\n  %s", a, b)
 	}
 }
@@ -728,15 +731,21 @@ func TestTheModelListCrossesAndAFailureSaysWhy(t *testing.T) {
 //
 // "/tmp" on unix, because t.TempDir() on macOS is about ninety bytes before the file name and a
 // sockaddr_un holds about a hundred — the tests would fail on the path length rather than on
-// anything they mean to check. On Windows there is no /tmp at all, and every test in this package
-// that reached for one FAILED THERE for that reason alone: the package was effectively unrun on the
-// platform whose socket handling turned out to be different (see listen_windows.go).
-func shortRoot() string {
+// anything they mean to check. When "/tmp" itself is not writable (for example under a sandbox that
+// provides a dedicated TMPDIR), fall back to os.TempDir(). On Windows there is no /tmp at all, and
+// every test in this package that reached for one FAILED THERE for that reason alone: the package
+// was effectively unrun on the platform whose socket handling turned out to be different (see
+// listen_windows.go).
+var shortRoot = sync.OnceValue(func() string {
 	if runtime.GOOS == "windows" {
 		return "" // os.TempDir(): C:\Users\<user>\AppData\Local\Temp — short enough
 	}
-	return "/tmp"
-}
+	if probe, err := os.MkdirTemp("/tmp", "magiprobe"); err == nil {
+		_ = os.Remove(probe)
+		return "/tmp"
+	}
+	return "" // os.TempDir(): e.g. sandbox TMPDIR when /tmp is read-only
+})
 
 // A screen draws a bar from numbers, not from a sentence. The count behind a progress note (a
 // compaction's summary parts, characters received, time elapsed) has to cross the socket beside

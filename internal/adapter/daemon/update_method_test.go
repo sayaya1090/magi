@@ -247,10 +247,11 @@ func TestUpdateWithoutWaitingRestartsEvenWhileBusy(t *testing.T) {
 // quiescingEngine can shut the door, and records whether it was asked to.
 type quiescingEngine struct {
 	updaterEngine
-	mu      sync.Mutex
-	working bool
-	held    bool
-	holds   int
+	mu        sync.Mutex
+	working   bool
+	held      bool
+	holds     int
+	onRelease func()
 }
 
 func (q *quiescingEngine) HoldForUpdate() (func(), bool) {
@@ -260,7 +261,15 @@ func (q *quiescingEngine) HoldForUpdate() (func(), bool) {
 		return nil, false
 	}
 	q.held, q.holds = true, q.holds+1
-	return func() { q.mu.Lock(); q.held = false; q.mu.Unlock() }, true
+	onRelease := q.onRelease
+	return func() {
+		if onRelease != nil {
+			onRelease()
+		}
+		q.mu.Lock()
+		q.held = false
+		q.mu.Unlock()
+	}, true
 }
 
 // start reports whether a turn could begin — which is the question the hold exists to answer.
@@ -355,4 +364,176 @@ func TestAHeldEngineRefusesToStartWork(t *testing.T) {
 	if !eng.start() {
 		t.Error("the door never reopened")
 	}
+}
+
+// Serve must wait for the deferred update goroutine to finish releasing HoldForUpdate after
+// triggering Restart; otherwise a caller observing Serve return can still see the hold engaged.
+func TestADeferredUpdateReleasesHoldBeforeServeReturns(t *testing.T) {
+	was := idlePoll
+	idlePoll = 5 * time.Millisecond
+	defer func() { idlePoll = was }()
+
+	eng := &quiescingEngine{
+		updaterEngine: updaterEngine{fakeEngine: &fakeEngine{}, res: UpdateResult{Updated: true, From: "v1", To: "v2"}},
+		working:       true,
+		onRelease:     func() { time.Sleep(40 * time.Millisecond) },
+	}
+	sock := filepath.Join(shortDir(t), "daemon-u.sock")
+	d, err := Listen(sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted := make(chan error, 1)
+	go func() { restarted <- d.Serve(context.Background(), eng) }()
+	var cl *Client
+	for i := 0; i < 100; i++ {
+		if c, derr := Dial(sock); derr == nil {
+			cl = c
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if cl == nil {
+		t.Fatal("daemon never came up")
+	}
+	defer cl.Close()
+
+	if _, uerr := cl.UpdateWhen("idle"); uerr != nil {
+		t.Fatal(uerr)
+	}
+	eng.stop()
+	select {
+	case serr := <-restarted:
+		if serr != nil {
+			t.Fatalf("Serve returned error: %v", serr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("it never restarted after the work finished")
+	}
+	eng.mu.Lock()
+	stillHeld := eng.held
+	holds := eng.holds
+	eng.mu.Unlock()
+	if holds == 0 {
+		t.Fatal("it restarted without taking the hold")
+	}
+	if stillHeld {
+		t.Error("Serve returned while HoldForUpdate was still held")
+	}
+	if !d.Restarting() {
+		t.Error("it ended as a stop rather than a relaunch")
+	}
+}
+
+// An external Stop while a deferred update is polling must unwind the polling goroutine promptly
+// without blocking Serve on idlePoll and without leaving a leaked poller to take HoldForUpdate
+// after the daemon has stopped.
+func TestADeferredUpdateExitsPromptlyOnExternalStop(t *testing.T) {
+	t.Run("unblocks long idlePoll immediately", func(t *testing.T) {
+		was := idlePoll
+		idlePoll = 5 * time.Second
+		defer func() { idlePoll = was }()
+
+		eng := &quiescingEngine{
+			updaterEngine: updaterEngine{fakeEngine: &fakeEngine{}, res: UpdateResult{Updated: true, From: "v1", To: "v2"}},
+			working:       true,
+		}
+		sock := filepath.Join(shortDir(t), "daemon-u.sock")
+		d, err := Listen(sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- d.Serve(context.Background(), eng) }()
+		var cl *Client
+		for i := 0; i < 100; i++ {
+			if c, derr := Dial(sock); derr == nil {
+				cl = c
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if cl == nil {
+			t.Fatal("daemon never came up")
+		}
+		defer cl.Close()
+
+		if _, uerr := cl.UpdateWhen("idle"); uerr != nil {
+			t.Fatal(uerr)
+		}
+		// Stop the daemon externally while the deferred poller is waiting on a 5s idlePoll.
+		d.Stop()
+		select {
+		case serr := <-done:
+			if serr != nil {
+				t.Fatalf("Serve returned error: %v", serr)
+			}
+		case <-time.After(1 * time.Second):
+			t.Fatal("Serve hung waiting on deferred update poller after external Stop")
+		}
+		if d.Restarting() {
+			t.Error("external Stop flagged a relaunch")
+		}
+		eng.mu.Lock()
+		stillHeld, holds := eng.held, eng.holds
+		eng.mu.Unlock()
+		if stillHeld || holds != 0 {
+			t.Errorf("unexpected hold state after external Stop: held=%v holds=%d", stillHeld, holds)
+		}
+	})
+
+	t.Run("no leaked poller acquires hold after Stop", func(t *testing.T) {
+		was := idlePoll
+		idlePoll = 5 * time.Millisecond
+		defer func() { idlePoll = was }()
+
+		eng := &quiescingEngine{
+			updaterEngine: updaterEngine{fakeEngine: &fakeEngine{}, res: UpdateResult{Updated: true, From: "v1", To: "v2"}},
+			working:       true,
+		}
+		sock := filepath.Join(shortDir(t), "daemon-u.sock")
+		d, err := Listen(sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- d.Serve(context.Background(), eng) }()
+		var cl *Client
+		for i := 0; i < 100; i++ {
+			if c, derr := Dial(sock); derr == nil {
+				cl = c
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if cl == nil {
+			t.Fatal("daemon never came up")
+		}
+		defer cl.Close()
+
+		if _, uerr := cl.UpdateWhen("idle"); uerr != nil {
+			t.Fatal(uerr)
+		}
+		d.Stop()
+		select {
+		case serr := <-done:
+			if serr != nil {
+				t.Fatalf("Serve returned error: %v", serr)
+			}
+		case <-time.After(1 * time.Second):
+			t.Fatal("Serve did not return after external Stop")
+		}
+		// Once Serve has returned, becoming idle must NOT trigger a leaked polling goroutine.
+		eng.stop()
+		time.Sleep(40 * time.Millisecond)
+		eng.mu.Lock()
+		stillHeld, holds := eng.held, eng.holds
+		eng.mu.Unlock()
+		if stillHeld || holds != 0 {
+			t.Errorf("leaked deferred poller touched HoldForUpdate after Stop: held=%v holds=%d", stillHeld, holds)
+		}
+		if d.Restarting() {
+			t.Error("external Stop flagged a relaunch")
+		}
+	})
 }

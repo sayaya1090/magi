@@ -53,7 +53,7 @@ func TestKnowledgeControlOverConnectionRejectsStaleArchive(t *testing.T) {
 	if err := client.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	go serveConn(ctx, &storedKnowledgeEngine{fakeEngine: &fakeEngine{}, KnowledgeManager: store}, server, "", func() {}, func() {})
+	go serveConn(ctx, &storedKnowledgeEngine{fakeEngine: &fakeEngine{}, KnowledgeManager: store}, server, "", func() {}, func() {}, nil, nil)
 	encoder, decoder := json.NewEncoder(client), json.NewDecoder(client)
 	exchange := func(args json.RawMessage) Response {
 		t.Helper()
