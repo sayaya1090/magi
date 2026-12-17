@@ -153,7 +153,11 @@ type ToolResult struct {
 	BackgroundJobID string          `json:"-"` // issued by the local job registry, used only by the live observer
 	CallID          string          `json:"callId"`
 	Content         json.RawMessage `json:"content"`
-	IsError         bool            `json:"isError,omitempty"`
+	// ContentSHA256 records the hex SHA-256 digest of the full pre-cap tool output
+	// when capToolResult truncated Content before persisting it. Empty when Content
+	// already holds the complete output.
+	ContentSHA256 string `json:"contentSha256,omitempty"`
+	IsError       bool   `json:"isError,omitempty"`
 	// Advisory marks a call that DID what it was asked and has something attached the agent must
 	// read: a post-edit hook's output, or a language server's complaint about the file it just
 	// wrote. Those set IsError, deliberately — that is what makes the model stop and act on them

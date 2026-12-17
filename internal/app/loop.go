@@ -1127,6 +1127,7 @@ func (a *App) buildStepRequest(ctx context.Context, tc turnCtx, evs []event.Even
 	// Context-aware auto-compaction (M6): if the assembled context exceeds the model's
 	// window budget, summarize older turns and re-read. Measure against sys+vol so the
 	// trigger still accounts for the volatile block (it's only used for sizing here).
+	a.dedupToolResults(raw)
 	var previews resultPreviews
 	if !agent.preserveContext && canPreview(specs, available) {
 		previews = make(resultPreviews)
@@ -1142,6 +1143,7 @@ func (a *App) buildStepRequest(ctx context.Context, tc turnCtx, evs []event.Even
 	}
 
 	msgs := reconstruct(a.liveEvents(sid, evs))
+	a.dedupToolResults(msgs)
 	if previews != nil {
 		previews.apply(msgs)
 	}

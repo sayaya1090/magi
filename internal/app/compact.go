@@ -213,6 +213,7 @@ func (a *App) elideResultsToTarget(ctx context.Context, s session.Session, actor
 			}
 		}
 	}
+	referenced := dedupReferencedCalls(msgs)
 	type cand struct {
 		callID string
 		bytes  int
@@ -250,7 +251,7 @@ func (a *App) elideResultsToTarget(ctx context.Context, s session.Session, actor
 	saved, n := 0, 0
 	for i := len(results) - 1; i >= 0; i-- {
 		c := results[i]
-		if c.callID == lastResult || c.callID == "" || already[c.callID] ||
+		if c.callID == lastResult || c.callID == "" || already[c.callID] || referenced[c.callID] ||
 			!digested[c.callID] || activeResults[c.callID] < elideMinBytes {
 			continue
 		}
@@ -270,7 +271,7 @@ func (a *App) elideResultsToTarget(ctx context.Context, s session.Session, actor
 	if saved < target {
 		var reads []cand
 		for _, c := range results {
-			if c.callID == lastResult || c.callID == "" || already[c.callID] ||
+			if c.callID == lastResult || c.callID == "" || already[c.callID] || referenced[c.callID] ||
 				activeResults[c.callID] < elideLookMinBytes || !a.toolReadOnly(toolOf[c.callID]) {
 				continue
 			}
