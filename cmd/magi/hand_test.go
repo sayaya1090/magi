@@ -512,6 +512,7 @@ func TestAnEarlierAnswerIsNotMistakenForThisOne(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	until(t, "the handed work to start before recording its answer", func() bool { return len(ar.prompts()) == 1 })
 	got, err := cl.Handed(receipt)
 	if err != nil {
 		t.Fatal(err)
@@ -747,6 +748,7 @@ func TestAWatchEndsWhenThePeerHangsUp(t *testing.T) {
 
 	// And the work is unaffected: it is the companion's own, and its answer is in its own
 	// transcript whether or not anybody was watching.
+	until(t, "the handed work to start before recording its answer", func() bool { return len(ar.prompts()) == 1 })
 	ar.finishes(ar.side("s_design"), "done anyway")
 	if got, err := cl.Handed(receipt); err != nil || !got.Done || got.Answer != "done anyway" {
 		t.Fatalf("the work was affected by nobody listening: %+v %v", got, err)
