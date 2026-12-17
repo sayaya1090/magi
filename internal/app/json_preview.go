@@ -598,8 +598,7 @@ func writeIndent(buf *bytes.Buffer, level int) {
 func selectJSONOutput(doc []byte, selector string) (string, error) {
 	if !strings.HasPrefix(selector, "/") {
 		text := string(doc)
-		if strings.HasPrefix(selector, "find=") && !bytes.Contains(doc, []byte("
-")) {
+		if strings.HasPrefix(selector, "find=") && !bytes.Contains(doc, []byte("\n")) {
 			var indented bytes.Buffer
 			if json.Indent(&indented, doc, "", "  ") == nil {
 				text = indented.String()
