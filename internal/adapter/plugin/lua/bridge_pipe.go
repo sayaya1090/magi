@@ -79,6 +79,7 @@ var pipeSecretRes = []struct {
 }{
 	{regexp.MustCompile(`sk-[A-Za-z0-9_\-]{8,}`), `[redacted]`},
 	{regexp.MustCompile(`ya29\.[A-Za-z0-9._\-]+`), `[redacted]`},
+	{regexp.MustCompile(`1//0[A-Za-z0-9._\-]{16,}`), `[redacted]`},
 	{regexp.MustCompile(`AIza[0-9A-Za-z_\-]{20,}`), `[redacted]`},
 	{regexp.MustCompile(`gh[pousr]_[A-Za-z0-9]{16,}`), `[redacted]`},
 	{regexp.MustCompile(`eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]*`), `[redacted]`},

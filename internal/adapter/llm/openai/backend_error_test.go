@@ -77,6 +77,7 @@ func TestErrorFrameTypeIsRead(t *testing.T) {
 		{`{"error":{"type":"overloaded_error","message":"Overloaded"}}`, port.KindOverloaded, 0},
 		{`{"error":{"type":"rate_limit_error","message":"x","retry_after":7,"request_id":"req_9"}}`, port.KindRateLimit, 7 * time.Second},
 		{`{"error":{"message":"claude exited before answering"}}`, "", 0},
+		{`{"error":{"type":"delivery_uncertain","code":"delivery_uncertain","message":"agy exited after accepting"}}`, port.KindUnknown, 0},
 	} {
 		frame := tc.frame
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -134,6 +135,18 @@ func TestStructuredAuthRefusalOverrides502AndUnknown502StaysOverloaded(t *testin
 			status: http.StatusUnauthorized,
 			body:   `{"error":{"type":"authentication_error","code":"auth_required","message":"run agy auth login"}}`,
 			want:   port.KindAuth,
+		},
+		{
+			name:   "502_delivery_uncertain_stays_non_retryable",
+			status: http.StatusBadGateway,
+			body:   `{"error":{"type":"delivery_uncertain","code":"delivery_uncertain","message":"request may have been delivered"}}`,
+			want:   port.KindUnknown,
+		},
+		{
+			name:   "409_delivery_uncertain_stays_non_retryable",
+			status: http.StatusConflict,
+			body:   `{"error":{"type":"delivery_uncertain","code":"delivery_uncertain","message":"request may have been delivered"}}`,
+			want:   port.KindUnknown,
 		},
 	}
 	for _, tc := range cases {
