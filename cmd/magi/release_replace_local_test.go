@@ -11,11 +11,13 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // nervScriptReceipt mirrors the detached script receipt fields read by NERV's
 // internal/app/release_scripts.go (ReconcileScriptReceipt / recordScriptMilestoneState).
-// NERV reads candidate_sha (never legacy sha) and treats only status == "passed" as passing.
+// NERV reads candidate_sha (never legacy sha), completed_at (never legacy finished_at),
+// and treats only status == "passed" as passing.
 type nervScriptReceipt struct {
 	ReleaseID    string `json:"release_id"`
 	MilestoneID  string `json:"milestone_id"`
@@ -26,8 +28,64 @@ type nervScriptReceipt struct {
 	RolledBack   bool   `json:"rolled_back"`
 	Error        string `json:"error"`
 	StartedAt    string `json:"started_at"`
+	CompletedAt  string `json:"completed_at"`
 	FinishedAt   string `json:"finished_at"`
 	LogTail      string `json:"log_tail"`
+}
+
+// assertReceiptContractFields verifies that the receipt JSON written by
+// scripts/release-replace-local.sh contains all required NERV ScriptMilestoneReceipt
+// fields (release_id, milestone_id, candidate_sha, status, completed_at) with valid
+// values, while keeping legacy sha/finished_at aligned for backward compatibility.
+func assertReceiptContractFields(t *testing.T, path, wantReleaseID, wantMilestoneID, wantSHA, wantStatus string) {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read receipt %s: %v", path, err)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		t.Fatalf("parse receipt JSON %s: %v", path, err)
+	}
+	requireString := func(key string) string {
+		v, ok := fields[key]
+		if !ok {
+			t.Errorf("receipt %s missing required JSON field %q", path, key)
+			return ""
+		}
+		s, ok := v.(string)
+		if !ok {
+			t.Errorf("receipt %s field %q has type %T, want string", path, key, v)
+			return ""
+		}
+		return s
+	}
+	if got := requireString("release_id"); got != wantReleaseID {
+		t.Errorf("release_id = %q, want %q", got, wantReleaseID)
+	}
+	if got := requireString("milestone_id"); got != wantMilestoneID {
+		t.Errorf("milestone_id = %q, want %q", got, wantMilestoneID)
+	}
+	if got := requireString("candidate_sha"); got != wantSHA {
+		t.Errorf("candidate_sha = %q, want %q", got, wantSHA)
+	}
+	if got := requireString("status"); got != wantStatus {
+		t.Errorf("status = %q, want %q", got, wantStatus)
+	} else if wantStatus != "dry-run" && got != "passed" && got != "failed" {
+		t.Errorf("NERV receipt status = %q, must be passed or failed", got)
+	}
+	completedAt := requireString("completed_at")
+	if completedAt == "" {
+		t.Errorf("completed_at must be non-empty")
+	} else if _, err := time.Parse(time.RFC3339, completedAt); err != nil {
+		t.Errorf("completed_at = %q is not valid RFC3339: %v", completedAt, err)
+	}
+	if got := requireString("sha"); got != wantSHA {
+		t.Errorf("legacy compat sha = %q, want %q", got, wantSHA)
+	}
+	if got := requireString("finished_at"); got != completedAt {
+		t.Errorf("legacy compat finished_at = %q, want completed_at %q", got, completedAt)
+	}
 }
 
 // reconcileNERVScriptReceipt evaluates a script receipt JSON using NERV's rules:
@@ -231,6 +289,7 @@ exit 0`
 		if !ok {
 			t.Fatalf("NERV reconciliation rejected successful receipt: %s (receipt=%+v)", reason, rcpt)
 		}
+		assertReceiptContractFields(t, env.receiptPath, releaseID, milestoneID, targetSHA, "passed")
 		if rcpt.CandidateSHA != targetSHA {
 			t.Errorf("candidate_sha = %q, want %q", rcpt.CandidateSHA, targetSHA)
 		}
@@ -258,6 +317,7 @@ exit 0`
 		if !ok {
 			t.Fatalf("NERV reconciliation rejected idempotent receipt: %s (receipt=%+v)", reason, rcpt)
 		}
+		assertReceiptContractFields(t, env.receiptPath, releaseID, milestoneID, targetSHA, "passed")
 	})
 
 	t.Run("update_failure_records_candidate_sha_and_failed_and_does_not_pass", func(t *testing.T) {
@@ -280,6 +340,7 @@ exit 0`
 		if !rcpt.RolledBack {
 			t.Errorf("failed receipt rolled_back = false, want true")
 		}
+		assertReceiptContractFields(t, env.receiptPath, releaseID, milestoneID, targetSHA, "failed")
 	})
 
 	t.Run("lock_contention_records_candidate_sha_and_failed_and_does_not_pass", func(t *testing.T) {
@@ -303,6 +364,7 @@ exit 0`
 		if rcpt.CandidateSHA != targetSHA || rcpt.Status != "failed" {
 			t.Errorf("lock failure receipt = {candidate_sha:%q status:%q}, want {%q failed}", rcpt.CandidateSHA, rcpt.Status, targetSHA)
 		}
+		assertReceiptContractFields(t, env.receiptPath, releaseID, milestoneID, targetSHA, "failed")
 	})
 
 	t.Run("dry_run_never_touches_nerv_receipt_and_dry_run_receipt_does_not_pass", func(t *testing.T) {
@@ -329,6 +391,23 @@ exit 0`
 		if rcpt.Status != "dry-run" {
 			t.Errorf("dry-run receipt status = %q, want dry-run (reason=%s)", rcpt.Status, reason)
 		}
+		assertReceiptContractFields(t, dryReceipt, releaseID, milestoneID, targetSHA, "dry-run")
+	})
+
+	t.Run("missing_binary_records_failed_and_required_fields", func(t *testing.T) {
+		env := newReplaceScriptEnv(t, "0.45.0", "03139c974", "exit 0")
+		if err := os.Remove(env.binPath); err != nil {
+			t.Fatal(err)
+		}
+
+		rc, out := env.run(t, releaseID, milestoneID, "v0.46.0", targetSHA)
+		if rc != 1 {
+			t.Fatalf("exit code = %d, want 1\noutput:\n%s", rc, out)
+		}
+		if rcpt, ok, _ := reconcileNERVScriptReceipt(env.receiptPath, releaseID, milestoneID, targetSHA); ok {
+			t.Fatalf("missing binary receipt must not pass NERV reconciliation (receipt=%+v)", rcpt)
+		}
+		assertReceiptContractFields(t, env.receiptPath, releaseID, milestoneID, targetSHA, "failed")
 	})
 }
 
@@ -396,12 +475,30 @@ func TestReleaseReplaceLocalRepairLegacyReceipt(t *testing.T) {
 		if rcpt.CandidateSHA != targetSHA || rcpt.Status != "passed" {
 			t.Errorf("repaired receipt = {candidate_sha:%q status:%q}, want {%q passed}", rcpt.CandidateSHA, rcpt.Status, targetSHA)
 		}
-		if rcpt.StartedAt != "2026-12-17T07:50:34Z" || rcpt.FinishedAt != "2026-12-17T07:50:51Z" {
-			t.Errorf("repaired receipt lost original timestamps: started=%q finished=%q", rcpt.StartedAt, rcpt.FinishedAt)
+		if rcpt.StartedAt != "2026-12-17T07:50:34Z" || rcpt.CompletedAt != "2026-12-17T07:50:51Z" || rcpt.FinishedAt != "2026-12-17T07:50:51Z" {
+			t.Errorf("repaired receipt lost original timestamps: started=%q completed=%q finished=%q", rcpt.StartedAt, rcpt.CompletedAt, rcpt.FinishedAt)
 		}
+		assertReceiptContractFields(t, env.receiptPath, releaseID, milestoneID, targetSHA, "passed")
 		if _, okOther, _ := reconcileNERVScriptReceipt(env.receiptPath, releaseID, milestoneID, otherSHA); okOther {
 			t.Fatalf("repaired receipt must still fail NERV SHA equality check for other SHA")
 		}
+	})
+
+	t.Run("repairs_legacy_receipt_without_timestamps_populates_completed_at", func(t *testing.T) {
+		env := newReplaceScriptEnv(t, "0.46.0", "8afccd642", "exit 99")
+		if err := os.MkdirAll(filepath.Dir(env.receiptPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		noTimestampReceipt := `{"release_id":"REL-v0.46.0","milestone_id":"replace-local","version":"0.46.0","sha":"8afccd642950c0addc91e8855425fad2460e7d95","status":"succeeded"}`
+		if err := os.WriteFile(env.receiptPath, []byte(noTimestampReceipt), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		rc, out := env.run(t, releaseID, milestoneID, "v0.46.0", targetSHA, "--repair-receipt")
+		if rc != 0 {
+			t.Fatalf("--repair-receipt exit = %d, want 0\noutput:\n%s", rc, out)
+		}
+		assertReceiptContractFields(t, env.receiptPath, releaseID, milestoneID, targetSHA, "passed")
 	})
 
 	rejectCases := []struct {
