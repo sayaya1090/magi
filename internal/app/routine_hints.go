@@ -85,7 +85,7 @@ var routineDescStopwords = map[string]bool{
 	"실행": true, "호출": true, "단계": true, "루틴": true, "입력": true, "출력": true,
 }
 
-func hasHangul(s string) bool {
+func routineHasHangul(s string) bool {
 	for _, r := range s {
 		if r >= 0xAC00 && r <= 0xD7A3 {
 			return true
@@ -112,7 +112,7 @@ func routineStem(word string) string {
 	if len(w) < 4 || len(w) > 40 {
 		return ""
 	}
-	if hasHangul(w) {
+	if routineHasHangul(w) {
 		for _, suf := range routineKoreanSuffixes {
 			if strings.HasSuffix(w, suf) {
 				base := strings.TrimSuffix(w, suf)
