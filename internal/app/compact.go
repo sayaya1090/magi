@@ -251,50 +251,12 @@ func (a *App) elideResultsToTarget(ctx context.Context, s session.Session, actor
 		}
 	}
 	referenced := dedupReferencedCalls(msgs)
-<<<<<<< HEAD
 	analysis := analyzeElisionCandidates(evs, activeResults)
 	already := analysis.already
 	results := analysis.results
 	lastBatchID := analysis.lastBatchID
 
-	saved, n := 0, 0
-=======
-	type cand struct {
-		callID string
-		bytes  int
-	}
-	var results []cand // every tool result, in order
-	digested := map[string]bool{}
-	toolOf := map[string]string{} // callID → tool name, for the read-only tier
-	lastResult := ""              // callID of the newest result — exempt
-	for _, ev := range evs {
-		switch ev.Type {
-		case event.TypeResultElided:
-			var d event.ResultElidedData
-			if json.Unmarshal(ev.Data, &d) == nil {
-				already[d.CallID] = true
-			}
-		case event.TypePartAppended:
-			var d event.PartAppendedData
-			if json.Unmarshal(ev.Data, &d) != nil {
-				continue
-			}
-			for _, p := range []session.Part{d.Part} {
-				if p.ToolCall != nil {
-					toolOf[p.ToolCall.CallID] = p.ToolCall.Name
-				}
-				if p.ToolResult != nil && activeResults[p.ToolResult.CallID] > 0 {
-					results = append(results, cand{p.ToolResult.CallID, len(p.ToolResult.Content)})
-					lastResult = p.ToolResult.CallID
-				}
-				if p.Kind == session.PartText && d.Role == session.RoleAssistant && len(results) > 0 {
-					digested[results[len(results)-1].callID] = true
-				}
-			}
-		}
-	}
 	savedBytes, n := 0, 0
->>>>>>> 22d68a1863779254284650e4ae8952bc4a36de4c
 	for i := len(results) - 1; i >= 0; i-- {
 		c := results[i]
 		if c.protected(already, lastBatchID) || referenced[c.callID] || !c.evidenced || activeResults[c.callID] < elideMinBytes {
@@ -318,13 +280,8 @@ func (a *App) elideResultsToTarget(ctx context.Context, s session.Session, actor
 	// Second tier: old read-only looks that have already been delivered to a committed
 	// response, oldest first, with unresolved errors and the newest keepFreshLooks spared.
 	looks := 0
-<<<<<<< HEAD
-	if saved < target {
-		var reads []elisionCandidate
-=======
 	if savedBytes/4 < target {
-		var reads []cand
->>>>>>> 22d68a1863779254284650e4ae8952bc4a36de4c
+		var reads []elisionCandidate
 		for _, c := range results {
 			if c.protected(already, lastBatchID) || referenced[c.callID] ||
 				activeResults[c.callID] < elideLookMinBytes || !a.toolReadOnly(c.toolName) {
