@@ -15,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sayaya1090/magi/internal/adapter/platform"
 	luaplugin "github.com/sayaya1090/magi/internal/adapter/plugin/lua"
 	"github.com/sayaya1090/magi/internal/adapter/store/jsonl"
 	"github.com/sayaya1090/magi/internal/adapter/tool/builtin"
@@ -197,25 +196,32 @@ print("total", total)`, target)
 		t.Fatalf("expected 1 shared code routine from A+B, got %v", codeFiles)
 	}
 
-	// 4) Dependency graph recall (git log | grep | head): once in A, once in B.
+	// 4) Cross-tool dependency graph recall (list -> collect -> reduce): once in A, once in B.
 	if runtime.GOOS != "windows" {
-		a.a.plat = platform.OS{}
-		b.a.plat = platform.OS{}
-		rawA, _ := json.Marshal(map[string]string{"command": "git log --oneline -n 5 | grep -v merge | head -n 3"})
-		a.fire("user_message", "text", "inspect recent commits")
-		a.fire("tool_finished", "tool", "bash", "args", string(rawA), "ok", "true", "order_known", "true")
-		a.fire("turn_finished")
-
-		rawB, _ := json.Marshal(map[string]string{"command": "git log --oneline -n 10 | grep -v chore | head -n 5"})
-		b.fire("user_message", "text", "inspect recent commits")
-		b.fire("tool_finished", "tool", "bash", "args", string(rawB), "ok", "true", "order_known", "true")
-		b.fire("turn_finished")
+		const graphPrompt = "inspect selected artifacts"
+		observeGraph := func(r *routineRig, item, tail string) {
+			inventory := fmt.Sprintf(`{"items":[%q,"unused"]}`, item)
+			id := inventoryIdentity(r.s.Workdir, inventory)
+			r.fire("user_message", "text", graphPrompt)
+			r.fire("tool_finished", "tool", "list", "args", "{}", "ok", "true", "order_known", "true", "inventory_produced", id)
+			args, _ := json.Marshal(map[string]string{"command": "collect -- " + item + " | reduce -- " + item + " | " + tail})
+			r.fire("tool_finished", "tool", "bash", "args", string(args), "ok", "true", "order_known", "true",
+				"inventory_read", id, "inventory_items", inventoryItemDigests(r.s.Workdir, inventory))
+			r.fire("turn_finished")
+		}
+		observeGraph(a, "private-a", "summarize")
+		observeGraph(b, "private-b", "archive")
 
 		hints, err := b.a.contextProviders[0].Provide(context.Background(), port.ContextQuery{
-			SessionID: b.sid, Workdir: b.s.Workdir, Prompt: "inspect recent commits",
+			SessionID: b.sid, Workdir: b.s.Workdir, Prompt: graphPrompt,
 		})
-		if err != nil || len(hints) == 0 || !strings.Contains(hints[0].Text, "git → grep → head") {
+		if err != nil || len(hints) == 0 || !strings.Contains(hints[0].Text, "list → collect → reduce") {
 			t.Fatalf("expected cross-worktree graph recall in B, got %+v (%v)", hints, err)
+		}
+		for _, leak := range []string{"private-a", "private-b", "summarize", "archive"} {
+			if strings.Contains(hints[0].Text, leak) {
+				t.Fatalf("graph recall leaked %q: %s", leak, hints[0].Text)
+			}
 		}
 	}
 }
@@ -414,7 +420,7 @@ print("total", total)`, secretFile)
 			"2222222", []string{"notes.txt"},
 		}} {
 			inv := fmt.Sprintf(`{"source":"inv-src","items":%s,"fields":{"revision":%q}}`, mustWorktreeJSON(t, pair.paths), pair.rev)
-			cons := fmt.Sprintf(`{"command":"git show --format= %s -- %s%s"}`, pair.rev, strings.Join(pair.paths, " "), inc)
+			cons := mustWorktreeJSON(t, map[string]string{"command": fmt.Sprintf("git show --format= %s -- %s%s", pair.rev, strings.Join(pair.paths, " "), inc)})
 			a.host.InventoryRoutine(a.s.Workdir, inv, cons)
 		}
 		if plan := a.host.InventoryRoutine(a.s.Workdir, `{"source":"inv-src","items":["a.txt"],"fields":{"revision":"3333333"}}`, ""); plan == "" {
@@ -627,13 +633,13 @@ func TestWorktreeLegacyPerPathIndexCompatibility(t *testing.T) {
 	}
 	// Compute fingerprint matching init.lua's canonical fingerprint for legacyDoc.
 	script := `print(call_tool("read", {path="notes.txt"}))`
-	canon := script + "\n\x00inputs\x00{\"properties\":{},\"type\":\"object\"}\x00tools\x00read"
+	canon := script + "\n\x00inputs\x00{\"properties\":[],\"type\":\"object\"}\x00tools\x00read"
 	legacyFP := fmt.Sprintf("%x", sha256.Sum256([]byte(canon)))
 
 	// Seed a legacy write routine in wtA.
 	writeID := "11223344556677889900"
 	writeName := "write-" + writeID
-	writeDoc := []byte("---\nkind: routine\nstatus: learned-write\ndescription: Writing sequence: write > read\ntools: read, write\ninputs: {\"type\":\"object\",\"properties\":{\"step1\":{\"type\":\"object\"}},\"required\":[\"step1\"]}\nsource: repeated stretch " + writeID + "\ndry_check: passed\n---\n\n```lua\ncall_tool(\"write\", input.step1)\nprint(call_tool(\"read\", {path=input.step1.path}))\n```\n")
+	writeDoc := []byte("---\nkind: routine\nstatus: learned-write\ndescription: Writing sequence: write > read\ntools: read, write\ninputs: {\"type\":\"object\",\"properties\":{\"step1\":{\"type\":\"object\"}},\"required\":[\"step1\"]}\nsource: repeated stretch " + writeID + "\ndry_check: passed\n---\n\n```lua\nassert(call_tool(\"write\", input.step1))\nprint(call_tool(\"read\", {path=input.step1.path}))\n```\n")
 	if err := os.MkdirAll(filepath.Join(wtA, ".magi", "routines", writeName), 0o700); err != nil {
 		t.Fatal(err)
 	}

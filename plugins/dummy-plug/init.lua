@@ -395,7 +395,6 @@ local function is_partitioned_key(key)
     or key:match("^routine_loop:") ~= nil
     or key:match("^routine_loop_shape:") ~= nil
     or key:match("^routine_index:") ~= nil
-    or key:match("^routine_lifecycle:") ~= nil
     or key:match("^routine_saving:") ~= nil
     or key:match("^routine_graph_index_v1:") ~= nil
     or key:match("^routine_shapes:") ~= nil
@@ -1518,23 +1517,40 @@ local function save_pipeline_family(id, core, evidence)
   end
 end
 
+local function pipeline_family_id(core, salt)
+  return magi.sha256("variable pipeline v1\n"..(salt or scope_salt()).."\n"..magi.json_encode(core)):sub(1,20)
+end
+
+local function lookup_pipeline_family(core)
+  local families=stored_scoped("routine_pipeline_families:")
+  local id=pipeline_family_id(core)
+  local family=families[id]
+  if not family and repo_id() then
+    local lid=pipeline_family_id(core, magi.workdir())
+    if lid~=id and families[lid] then return families[lid], lid end
+  end
+  return family, id
+end
+
 local function observe_pipeline_families(rows, ev, trace)
   if not rows or #rows == 0 or magi.platform()=="windows" then return end
   local occurrence=scoped_session_id(ev.session)..":"..(ev.call_id ~= "" and ev.call_id or tostring(trace.next))
   local salt=scope_salt()
+  local has_repo=repo_id() ~= nil
   local prepared={}
   for _,row in ipairs(rows or {}) do
     local core,tail,patterns,width,label=pipeline_layout(row)
     if #core >= 3 then
-      local id=magi.sha256("variable pipeline v1\n"..salt.."\n"..magi.json_encode(core)):sub(1,20)
-      prepared[#prepared+1]={row=row,core=core,tail=tail,patterns=patterns,width=width,label=label,id=id}
+      local id=pipeline_family_id(core, salt)
+      local lid=has_repo and pipeline_family_id(core, magi.workdir()) or nil
+      prepared[#prepared+1]={row=row,core=core,tail=tail,patterns=patterns,width=width,label=label,id=id,legacy_id=lid}
     end
   end
   if #prepared == 0 then return {} end
   local existing_files={}
   local cur_view=stored_scoped("routine_pipeline_families:")
   for _,p in ipairs(prepared) do
-    local e=cur_view[p.id]
+    local e=cur_view[p.id] or (p.legacy_id and cur_view[p.legacy_id])
     if e and e.name then existing_files[e.name]=has_routine_file(e.name) end
   end
   local covered={}
@@ -1542,6 +1558,10 @@ local function observe_pipeline_families(rows, ev, trace)
     local changed=false
     for _,p in ipairs(prepared) do
       local e=state[p.id]
+      if not e and p.legacy_id and p.legacy_id ~= p.id and state[p.legacy_id] then
+        e = state[p.legacy_id]
+        state[p.id], changed = e, true
+      end
       if e and e.name and existing_files[e.name]==false then
         state[p.id], e, changed = nil, nil, true
       end
@@ -1626,8 +1646,7 @@ end
 -- Compare its fixed patterns and bind any remaining pattern inputs explicitly.
 local function existing_inventory_family(core,patterns)
   if #core~=3 then return end
-  local id=magi.sha256("variable pipeline v1\n"..scope_salt().."\n"..magi.json_encode(core)):sub(1,20)
-  local family=stored_scoped("routine_pipeline_families:")[id]
+  local family, id=lookup_pipeline_family(core)
   if not family or not family.name then return end
   local r=load_routine(family.name)
   local receipt=learned_write_receipt(id)
@@ -1697,8 +1716,7 @@ magi.on("inventory_routine",function(ev)
         if r and receipt.workspace==magi.workdir() and receipt.digest==r.file_sha256 then edge.name=name
         else
           -- Output pipelines observed for the same three stages (one-call runs are observed, not saved).
-          local family=#core==3 and stored_scoped("routine_pipeline_families:")[
-            magi.sha256("variable pipeline v1\n"..salt.."\n"..magi.json_encode(core)):sub(1,20)]
+          local family=#core==3 and lookup_pipeline_family(core)
           edge.name=save_pipeline_family(id,core,{patterns=patterns,tails=type(family)=="table" and family.tails or {}})
         end
       end
