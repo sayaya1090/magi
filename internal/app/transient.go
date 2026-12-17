@@ -111,8 +111,12 @@ func kindFromText(err error) port.BackendErrorKind {
 	switch {
 	case containsAny(m, "quota", "billing", "usage limit"):
 		return port.KindQuota
-	case status == 401 || containsAny(m, "unauthorized", "invalid api key", "authentication_error"):
+	case status == 401 || containsAny(m, "unauthorized", "unauthenticated", "invalid api key",
+		"authentication_error", "auth_required", "authentication failed", "authentication expired",
+		"not authenticated", "not signed in", "login required", "please log back in", "non-interactive login"):
 		return port.KindAuth
+	case containsAny(m, "delivery_uncertain", "request may have been delivered"):
+		return port.KindUnknown
 	case status == 403 || containsAny(m, "forbidden", "permission_error"):
 		return port.KindPermission
 	case status == 429 || containsAny(m, "rate limit", "rate_limit", "too many requests"):
@@ -216,18 +220,28 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 
 // secretRes match what a backend may echo back in a refusal that must not reach a progress note
 // or the session log: API keys (sk-...), bearer tokens, and key=value / key: value credentials.
-var secretRes = []*regexp.Regexp{
-	regexp.MustCompile(`sk-[A-Za-z0-9_\-]{8,}`),
-	regexp.MustCompile(`(?i)(bearer)\s+[A-Za-z0-9._~+/=\-]{8,}`),
-	regexp.MustCompile(`(?i)((?:api[_-]?key|access[_-]?token|token|secret|password)\s*[=:]\s*)[^\s,;"']+`),
+var secretRes = []struct {
+	re   *regexp.Regexp
+	repl string
+}{
+	{regexp.MustCompile(`sk-[A-Za-z0-9_\-]{8,}`), `[redacted]`},
+	{regexp.MustCompile(`ya29\.[A-Za-z0-9._\-]+`), `[redacted]`},
+	{regexp.MustCompile(`1//0[A-Za-z0-9._\-]{16,}`), `[redacted]`},
+	{regexp.MustCompile(`AIza[0-9A-Za-z_\-]{20,}`), `[redacted]`},
+	{regexp.MustCompile(`gh[pousr]_[A-Za-z0-9]{16,}`), `[redacted]`},
+	{regexp.MustCompile(`eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]*`), `[redacted]`},
+	{regexp.MustCompile(`(?i)(bearer|basic)\s+[A-Za-z0-9._~+/=\-]{8,}`), `$1 [redacted]`},
+	{regexp.MustCompile(`(?i)((?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|client[_-]?secret|session[_-]?token|cookie|authorization|token|secret|password|passwd|credential)\s*[=:]\s*["']?)[^\s,;"']+`), `${1}[redacted]`},
+	{regexp.MustCompile(`(?i)("(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|client[_-]?secret|session[_-]?token|cookie|authorization|token|secret|password|passwd|credential)"\s*:\s*")[^"]+(")`), `${1}[redacted]${2}`},
 }
 
 // redactSecrets replaces credentials in a backend message with [redacted]. The error value itself is
 // left as it is (classification reads it); only what is shown or recorded goes through here.
 func redactSecrets(s string) string {
-	s = secretRes[0].ReplaceAllString(s, "[redacted]")
-	s = secretRes[1].ReplaceAllString(s, "$1 [redacted]")
-	return secretRes[2].ReplaceAllString(s, "${1}[redacted]")
+	for _, r := range secretRes {
+		s = r.re.ReplaceAllString(s, r.repl)
+	}
+	return s
 }
 
 // shortCause is the first line of err, credentials redacted, clipped, for a progress note.
@@ -266,9 +280,19 @@ func (a *App) stopOnBackend(ctx context.Context, sid session.SessionID, actor ev
 		out = fmt.Errorf("%w — %s. Nothing was lost: the conversation and every finished tool result are kept, "+
 			"and no unfinished tool call was run. To carry on from here, send a follow-up such as \"continue\"%s", err, why, when)
 	}
-	d, _ := json.Marshal(event.ErrorData{Message: redactSecrets(out.Error()), Code: "provider", Kind: string(cls.Kind), Resumable: resumable,
+	redacted := redactSecrets(out.Error())
+	d, _ := json.Marshal(event.ErrorData{Message: redacted, Code: "provider", Kind: string(cls.Kind), Resumable: resumable,
 		Attempts: attempts, WaitedMs: waited.Milliseconds(), RetryAfterMs: cls.RetryAfter.Milliseconds(), RequestID: cls.RequestID})
 	a.appendFact(ctx, sid, event.TypeError, actor, d)
+	if redacted != out.Error() {
+		return &port.BackendError{
+			Kind:       cls.Kind,
+			Status:     cls.Status,
+			RetryAfter: cls.RetryAfter,
+			RequestID:  cls.RequestID,
+			Cause:      errors.New(redacted),
+		}
+	}
 	return out
 }
 

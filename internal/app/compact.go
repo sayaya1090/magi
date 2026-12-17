@@ -253,9 +253,14 @@ func kvCacheLikelyHot(evs []event.Event, now time.Time) bool {
 // are included in total input tokens and subtracted at most once when sizing message space.
 func (a *App) maybeCompact(ctx context.Context, s session.Session, agent AgentSpec, actor event.Actor, evs []event.Event, msgs []session.Message, sys string) bool {
 	var previews resultPreviews
+	var allowText, allowMCP bool
 	if !agent.preserveContext {
 		specs := a.sessionToolSpecs(s.ID, agent)
-		if canPreview(specs, contextToolNames(specs)) {
+		available := contextToolNames(specs)
+		recallOK := a.recallAllowed(specs, available)
+		allowText = recallOK && available["dummy_plug"]
+		allowMCP = recallOK
+		if allowText || allowMCP {
 			previews = make(resultPreviews)
 			projected := make([]session.Message, len(msgs))
 			for i, m := range msgs {
@@ -264,14 +269,14 @@ func (a *App) maybeCompact(ctx context.Context, s session.Session, agent AgentSp
 				m.Parts = parts
 				projected[i] = m
 			}
-			previews.apply(projected)
+			previews.applyAllowed(projected, allowText, allowMCP)
 			msgs = projected
 		}
 	}
-	return a.maybeCompactWithPreviews(ctx, s, agent, actor, evs, msgs, sys, previews)
+	return a.maybeCompactWithPreviews(ctx, s, agent, actor, evs, msgs, sys, previews, allowText, allowMCP)
 }
 
-func (a *App) maybeCompactWithPreviews(ctx context.Context, s session.Session, agent AgentSpec, actor event.Actor, evs []event.Event, msgs []session.Message, sys string, previews resultPreviews) bool {
+func (a *App) maybeCompactWithPreviews(ctx context.Context, s session.Session, agent AgentSpec, actor event.Actor, evs []event.Event, msgs []session.Message, sys string, previews resultPreviews, allowText, allowMCP bool) bool {
 	if agent.preserveContext {
 		return false
 	}
@@ -354,7 +359,7 @@ func (a *App) maybeCompactWithPreviews(ctx context.Context, s session.Session, a
 			postMsgs := reconstruct(a.liveEvents(s.ID, evs))
 			a.dedupToolResults(postMsgs)
 			if previews != nil {
-				previews.apply(postMsgs)
+				previews.applyAllowed(postMsgs, allowText, allowMCP)
 			}
 			msgTokensAfter = estimateTokens("", postMsgs)
 			tokensAfterElide = scaleEstimate(fixed+msgTokensAfter, scale)

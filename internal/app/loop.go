@@ -1138,13 +1138,9 @@ func (a *App) buildStepRequest(ctx context.Context, tc turnCtx, evs []event.Even
 	allowMCP := recallOK
 	if allowText || allowMCP {
 		previews = make(resultPreviews)
-<<<<<<< HEAD
-		previews.applyAllowed(raw, allowText, allowMCP)
-=======
-		previews.apply(compactMsgs)
->>>>>>> 8afccd642950c0addc91e8855425fad2460e7d95
+		previews.applyAllowed(compactMsgs, allowText, allowMCP)
 	}
-	if a.maybeCompactWithPreviews(ctx, s, agent, agentActor, evs, compactMsgs, sys+"\n\n"+vol, previews) {
+	if a.maybeCompactWithPreviews(ctx, s, agent, agentActor, evs, compactMsgs, sys+"\n\n"+vol, previews, allowText, allowMCP) {
 		// What a recall re-hydrated may have just been shed again, so "already recalled this topic
 		// this turn — use what was returned earlier" would point at content that is no longer here.
 		tc.guard.forgetRecalledTopics()
@@ -1287,7 +1283,19 @@ func (a *App) emitError(ctx context.Context, sid session.SessionID, actor event.
 // holds; `recovered` is the separate question of whether the turn is over, which a reader must
 // not infer from the presence of an error event alone.
 func (a *App) emitErrorKind(ctx context.Context, sid session.SessionID, actor event.Actor, msg string, recovered bool) {
-	d, _ := json.Marshal(event.ErrorData{Message: msg, Code: "provider", Recovered: recovered})
+	d, _ := json.Marshal(event.ErrorData{Message: redactSecrets(msg), Code: "provider", Recovered: recovered})
+	a.appendFact(ctx, sid, event.TypeError, actor, d)
+}
+
+func (a *App) emitProviderError(ctx context.Context, sid session.SessionID, actor event.Actor, err error, recovered bool) {
+	cls := classifyBackend(err)
+	d, _ := json.Marshal(event.ErrorData{
+		Message:   redactSecrets(err.Error()),
+		Code:      "provider",
+		Kind:      string(cls.Kind),
+		Recovered: recovered,
+		RequestID: cls.RequestID,
+	})
 	a.appendFact(ctx, sid, event.TypeError, actor, d)
 }
 

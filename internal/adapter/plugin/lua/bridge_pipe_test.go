@@ -2,6 +2,7 @@ package lua
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -196,4 +197,150 @@ func itoa(n int) string {
 		n /= 10
 	}
 	return string(b)
+}
+
+// A child that exits with auth stderr while Lua writes to stdin must surface its exit status and
+// reason through both write() and exit_info(), while redacting credentials from stderr.
+func TestPipeWriteFailureReportsExitAndRedactsSecrets(t *testing.T) {
+	if _, err := os.Stat("/bin/sh"); err != nil {
+		t.Skip("no /bin/sh")
+	}
+	secrets := []string{
+		"sk-pipetestsecret123456",
+		"ya29.a0FakePipeOAuthTokenValue",
+		"refresh_secret_pipe_999",
+		"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJwaXBlIn0.pipeSigSecret",
+	}
+	shCmd := fmt.Sprintf("echo %q 1>&2; exit 41",
+		"keychain lookup timed out; authentication failed; token="+secrets[0]+" Bearer "+secrets[1]+" refresh_token=\""+secrets[2]+"\" jwt='"+secrets[3]+"' password='"+secrets[0]+"'")
+	luaSrc := fmt.Sprintf("local ch = magi.pipe(\"sh\", {\"-c\", %q})\n"+
+		"magi.sleep(0.05)\n"+
+		"local ok, werr = ch:write(\"hello\")\n"+
+		"local info = ch:exit_info()\n"+
+		"magi.log(\"ok=\" .. tostring(ok) .. \" werr=\" .. tostring(werr) .. \" code=\" .. tostring(info.exit_code) .. \" exited=\" .. tostring(info.exited) .. \" stderr=\" .. tostring(info.stderr))",
+		shCmd)
+	out, err := loadOut(t, "name=\"x\"\npermissions=[\"exec:sh\"]", luaSrc)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !strings.Contains(out, "ok=nil") {
+		t.Fatalf("expected write failure on dead child, got: %q", out)
+	}
+	if !strings.Contains(out, "exit status 41") || !strings.Contains(out, "code=41") || !strings.Contains(out, "exited=true") {
+		t.Errorf("expected exit status 41 in write error and exit_info, got: %q", out)
+	}
+	if !strings.Contains(out, "authentication failed") {
+		t.Errorf("expected auth failure clue in stderr/write error, got: %q", out)
+	}
+	for _, sec := range secrets {
+		if strings.Contains(out, sec) {
+			t.Fatalf("secret %q leaked into pipe error/exit_info: %q", sec, out)
+		}
+	}
+}
+
+// A child that accepts stdin and exits before sending any response (EOF) reports its exit code
+// and redacted stderr on read() and exit_info(), without misclassifying unknown exits as auth.
+func TestPipeReadEOFBeforeResponseReportsExitAndRedactsSecrets(t *testing.T) {
+	if _, err := os.Stat("/bin/sh"); err != nil {
+		t.Skip("no /bin/sh")
+	}
+	secret := "sk-eofsecretvalue987654"
+	t.Run("auth_eof_redacted", func(t *testing.T) {
+		shCmd := fmt.Sprintf("IFS= read -r _; echo %q 1>&2; exit 2", "not signed in api_key="+secret)
+		luaSrc := fmt.Sprintf("local ch = magi.pipe(\"sh\", {\"-c\", %q})\n"+
+			"local ok, werr = ch:write(\"turn1\")\n"+
+			"local line, rerr = ch:read({timeout=\"5s\"})\n"+
+			"local info = ch:exit_info()\n"+
+			"magi.log(\"ok=\" .. tostring(ok) .. \" werr=\" .. tostring(werr) .. \" line=\" .. tostring(line) .. \" rerr=\" .. tostring(rerr) .. \" code=\" .. tostring(info.exit_code))",
+			shCmd)
+		out, err := loadOut(t, "name=\"x\"\npermissions=[\"exec:sh\"]", luaSrc)
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if !strings.Contains(out, "line=nil") || !strings.Contains(out, "exit status 2") || !strings.Contains(out, "code=2") {
+			t.Errorf("expected EOF with exit status 2, got: %q", out)
+		}
+		if !strings.Contains(out, "not signed in") {
+			t.Errorf("expected auth reason on EOF, got: %q", out)
+		}
+		if strings.Contains(out, secret) {
+			t.Fatalf("secret leaked in EOF stderr: %q", out)
+		}
+	})
+	t.Run("unknown_exit_not_labeled_auth", func(t *testing.T) {
+		shCmd := "IFS= read -r _; echo connection reset by peer 1>&2; exit 7"
+		luaSrc := fmt.Sprintf("local ch = magi.pipe(\"sh\", {\"-c\", %q})\n"+
+			"local ok = ch:write(\"turn1\")\n"+
+			"local line, rerr = ch:read({timeout=\"5s\"})\n"+
+			"local info = ch:exit_info()\n"+
+			"magi.log(\"ok=\" .. tostring(ok) .. \" line=\" .. tostring(line) .. \" rerr=\" .. tostring(rerr) .. \" code=\" .. tostring(info.exit_code))",
+			shCmd)
+		out, err := loadOut(t, "name=\"x\"\npermissions=[\"exec:sh\"]", luaSrc)
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if !strings.Contains(out, "exit status 7") || !strings.Contains(out, "code=7") {
+			t.Errorf("expected exit status 7, got: %q", out)
+		}
+		if strings.Contains(strings.ToLower(out), "auth") {
+			t.Errorf("unknown exit should not be labeled as auth: %q", out)
+		}
+	})
+}
+
+// After a transient child exit before answering, spawning a replacement child succeeds cleanly.
+func TestPipeTransientFailureRecoversOnNextChild(t *testing.T) {
+	if _, err := os.Stat("/bin/sh"); err != nil {
+		t.Skip("no /bin/sh")
+	}
+	luaSrc := "local c1 = magi.pipe(\"sh\", {\"-c\", \"IFS= read -r _; exit 9\"})\n" +
+		"c1:write(\"req1\")\n" +
+		"local l1, e1 = c1:read({timeout=\"5s\"})\n" +
+		"local i1 = c1:exit_info()\n" +
+		"c1:close()\n" +
+		"local c2 = magi.pipe(\"sh\", {\"-c\", \"IFS= read -r line; echo ok:$line\"})\n" +
+		"local ok2 = c2:write(\"req2\")\n" +
+		"local l2, e2 = c2:read({timeout=\"5s\"})\n" +
+		"c2:close()\n" +
+		"magi.log(\"l1=\" .. tostring(l1) .. \" code1=\" .. tostring(i1.exit_code) .. \" ok2=\" .. tostring(ok2) .. \" l2=\" .. tostring(l2) .. \" e2=\" .. tostring(e2))"
+	out, err := loadOut(t, "name=\"x\"\npermissions=[\"exec:sh\"]", luaSrc)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !strings.Contains(out, "l1=nil code1=9 ok2=true l2=ok:req2") {
+		t.Fatalf("expected transient failure followed by clean recovery, got: %q", out)
+	}
+}
+
+// A child that exits while Lua is writing a large payload (EPIPE) must enrich the write error
+// with the child exit status and redacted stderr instead of returning a bare broken pipe.
+func TestPipeMidWriteBrokenPipeEnrichesExitReason(t *testing.T) {
+	if _, err := os.Stat("/bin/sh"); err != nil {
+		t.Skip("no /bin/sh")
+	}
+	secret := "ya29.a0MidWriteSecretTokenValue"
+	shCmd := fmt.Sprintf("exec 0<&-; echo %q 1>&2; exit 42", "oauth login required token="+secret)
+	luaSrc := fmt.Sprintf("local ch = magi.pipe(\"sh\", {\"-c\", %q})\n"+
+		"local big = string.rep(\"x\", 262144)\n"+
+		"local ok, werr = ch:write(big)\n"+
+		"local info = ch:exit_info()\n"+
+		"magi.log(\"ok=\" .. tostring(ok) .. \" werr=\" .. tostring(werr) .. \" code=\" .. tostring(info.exit_code))",
+		shCmd)
+	out, err := loadOut(t, "name=\"x\"\npermissions=[\"exec:sh\"]", luaSrc)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !strings.Contains(out, "ok=nil") {
+		t.Fatalf("expected broken pipe write failure, got: %q", out)
+	}
+	if !strings.Contains(out, "exit status 42") || !strings.Contains(out, "code=42") {
+		t.Errorf("expected exit status 42 in mid-write error and exit_info, got: %q", out)
+	}
+	if !strings.Contains(out, "oauth login required") {
+		t.Errorf("expected stderr reason in mid-write error, got: %q", out)
+	}
+	if strings.Contains(out, secret) {
+		t.Fatalf("secret leaked in mid-write error: %q", out)
+	}
 }
