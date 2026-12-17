@@ -3,13 +3,16 @@ package lua
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	lua "github.com/yuin/gopher-lua"
 )
@@ -58,14 +61,50 @@ import (
 // would be the opposite of what a backend needs — a registered server's tools are offered TO the
 // model, while a shim needs to call INTO the child from behind it.
 const (
-	pipeLineMax      = 1 << 20 // one line; a longer one is truncated rather than buffered forever
-	pipeQueueMax     = 64      // lines held before the drain applies backpressure to the child
-	pipeMaxPerPlugin = 8
-	pipeIdleDefault  = 10 * time.Minute
-	pipeReadDefault  = 60 * time.Second
-	pipeStderrMax    = 64 << 10        // kept only to put a reason in the error when a child dies
-	pipeReapGrace    = 2 * time.Second // how long deadReason waits for the stderr copy to land
+	pipeLineMax        = 1 << 20 // one line; a longer one is truncated rather than buffered forever
+	pipeQueueMax       = 64      // lines held before the drain applies backpressure to the child
+	pipeMaxPerPlugin   = 8
+	pipeIdleDefault    = 10 * time.Minute
+	pipeReadDefault    = 60 * time.Second
+	pipeStderrMax      = 64 << 10               // kept only to put a reason in the error when a child dies
+	pipeReapGrace      = 2 * time.Second        // how long deadReason waits for the stderr copy to land
+	pipeWriteReapGrace = 500 * time.Millisecond // how long luaWrite waits for child exit after a pipe write error
 )
+
+// pipeSecretRes matches credentials that a child process may print to stderr on auth failures.
+// Redacting here keeps tokens/passwords out of plugin error strings, logs, and HTTP responses.
+var pipeSecretRes = []struct {
+	re   *regexp.Regexp
+	repl string
+}{
+	{regexp.MustCompile(`sk-[A-Za-z0-9_\-]{8,}`), `[redacted]`},
+	{regexp.MustCompile(`ya29\.[A-Za-z0-9._\-]+`), `[redacted]`},
+	{regexp.MustCompile(`AIza[0-9A-Za-z_\-]{20,}`), `[redacted]`},
+	{regexp.MustCompile(`gh[pousr]_[A-Za-z0-9]{16,}`), `[redacted]`},
+	{regexp.MustCompile(`eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]*`), `[redacted]`},
+	{regexp.MustCompile(`(?i)(bearer|basic)\s+[A-Za-z0-9._~+/=\-]{8,}`), `$1 [redacted]`},
+	{regexp.MustCompile(`(?i)((?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|client[_-]?secret|session[_-]?token|cookie|authorization|token|secret|password|passwd|credential)\s*[=:]\s*)[^\s,;"']+`), `${1}[redacted]`},
+	{regexp.MustCompile(`(?i)("(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|client[_-]?secret|session[_-]?token|cookie|authorization|token|secret|password|passwd|credential)"\s*:\s*")[^"]+(")`), `${1}[redacted]${2}`},
+}
+
+func redactPipeSecrets(s string) string {
+	for _, r := range pipeSecretRes {
+		s = r.re.ReplaceAllString(s, r.repl)
+	}
+	return s
+}
+
+func stderrTail(raw string, maxBytes int) string {
+	tail := redactPipeSecrets(strings.TrimSpace(raw))
+	if len(tail) > maxBytes {
+		start := len(tail) - maxBytes
+		for start < len(tail) && !utf8.RuneStart(tail[start]) {
+			start++
+		}
+		tail = tail[start:]
+	}
+	return tail
+}
 
 // child is one live subprocess plus the goroutine draining its stdout.
 type child struct {
@@ -184,10 +223,7 @@ func (c *child) deadReason() string {
 	case <-c.reaped:
 	case <-time.After(pipeReapGrace):
 	}
-	tail := strings.TrimSpace(c.stderr.String())
-	if len(tail) > 400 {
-		tail = tail[len(tail)-400:]
-	}
+	tail := stderrTail(c.stderr.String(), 400)
 	// The exit status, when the reaper has it. A child that fails silently — a bad flag, a missing
 	// interpreter — leaves an empty buffer, and "child exited" alone is the shrug this function
 	// exists to avoid.
@@ -333,6 +369,7 @@ func (c *child) handle(L *lua.LState) *lua.LTable {
 	L.SetField(t, "write", L.NewFunction(c.luaWrite))
 	L.SetField(t, "read", L.NewFunction(c.luaRead))
 	L.SetField(t, "alive", L.NewFunction(c.luaAlive))
+	L.SetField(t, "exit_info", L.NewFunction(c.luaExitInfo))
 	L.SetField(t, "close", L.NewFunction(c.luaClose))
 	return t
 }
@@ -364,7 +401,7 @@ func (c *child) luaWrite(L *lua.LState) int {
 		line += "\n"
 	}
 	if _, err := io.WriteString(c.stdin, line); err != nil {
-		return fail(L, "write: "+err.Error())
+		return fail(L, c.writeFailureReason(err))
 	}
 	c.touch()
 	L.Push(lua.LTrue)
@@ -404,6 +441,63 @@ func (c *child) luaRead(L *lua.LState) int {
 		L.Push(lua.LNil)
 		return 1
 	}
+}
+
+// writeFailureReason enriches a stdin write error (such as EPIPE when the child died mid-write)
+// with the child's exit status and redacted stderr when the process has exited or exits shortly.
+func (c *child) writeFailureReason(writeErr error) string {
+	exited := !c.alive()
+	if !exited {
+		timer := time.NewTimer(pipeWriteReapGrace)
+		defer timer.Stop()
+		select {
+		case <-c.reaped:
+			exited = true
+		case <-c.done:
+			exited = true
+		case <-timer.C:
+		}
+	}
+	if exited {
+		return "write: " + writeErr.Error() + "; " + c.deadReason()
+	}
+	return "write: " + writeErr.Error()
+}
+
+func (c *child) luaExitInfo(L *lua.LState) int {
+	if !c.alive() {
+		select {
+		case <-c.reaped:
+		case <-time.After(pipeReapGrace):
+		}
+	}
+	t := L.NewTable()
+	L.SetField(t, "alive", lua.LBool(c.alive()))
+	reaped := false
+	select {
+	case <-c.reaped:
+		reaped = true
+	default:
+	}
+	L.SetField(t, "exited", lua.LBool(reaped))
+	if reaped {
+		if c.waitErr == nil {
+			L.SetField(t, "exit_code", lua.LNumber(0))
+		} else {
+			L.SetField(t, "error", lua.LString(c.waitErr.Error()))
+			var ee *exec.ExitError
+			if errors.As(c.waitErr, &ee) {
+				L.SetField(t, "exit_code", lua.LNumber(ee.ExitCode()))
+			} else {
+				L.SetField(t, "exit_code", lua.LNumber(-1))
+			}
+		}
+	}
+	if tail := stderrTail(c.stderr.String(), 400); tail != "" {
+		L.SetField(t, "stderr", lua.LString(tail))
+	}
+	L.Push(t)
+	return 1
 }
 
 func (c *child) luaAlive(L *lua.LState) int {

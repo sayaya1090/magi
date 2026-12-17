@@ -1274,7 +1274,19 @@ func (a *App) emitError(ctx context.Context, sid session.SessionID, actor event.
 // holds; `recovered` is the separate question of whether the turn is over, which a reader must
 // not infer from the presence of an error event alone.
 func (a *App) emitErrorKind(ctx context.Context, sid session.SessionID, actor event.Actor, msg string, recovered bool) {
-	d, _ := json.Marshal(event.ErrorData{Message: msg, Code: "provider", Recovered: recovered})
+	d, _ := json.Marshal(event.ErrorData{Message: redactSecrets(msg), Code: "provider", Recovered: recovered})
+	a.appendFact(ctx, sid, event.TypeError, actor, d)
+}
+
+func (a *App) emitProviderError(ctx context.Context, sid session.SessionID, actor event.Actor, err error, recovered bool) {
+	cls := classifyBackend(err)
+	d, _ := json.Marshal(event.ErrorData{
+		Message:   redactSecrets(err.Error()),
+		Code:      "provider",
+		Kind:      string(cls.Kind),
+		Recovered: recovered,
+		RequestID: cls.RequestID,
+	})
 	a.appendFact(ctx, sid, event.TypeError, actor, d)
 }
 

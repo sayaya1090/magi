@@ -793,9 +793,28 @@ func parseRetryAfterRaw(v string) time.Duration {
 	return 0
 }
 
+// structuredErrorKind reads only explicit JSON error.type/error.code fields so free-form
+// prose in a 5xx response body cannot be misclassified as a permanent auth refusal.
+func structuredErrorKind(body string) port.BackendErrorKind {
+	var env struct {
+		Error *struct {
+			Type string          `json:"type"`
+			Code json.RawMessage `json:"code"`
+		} `json:"error"`
+	}
+	if json.Unmarshal([]byte(body), &env) != nil || env.Error == nil {
+		return ""
+	}
+	code := strings.Trim(string(env.Error.Code), "\"")
+	return kindForType(env.Error.Type + " " + code)
+}
+
 // kindForStatus reads an HTTP refusal into the common kinds. 429 is two things — a rate window
 // that clears in seconds, an exhausted quota that does not — and only the body tells them apart.
 func kindForStatus(status int, body string) port.BackendErrorKind {
+	if k := structuredErrorKind(body); k == port.KindQuota || k == port.KindContextOverflow || k == port.KindAuth {
+		return k
+	}
 	if k := kindForType(body); k == port.KindQuota || k == port.KindContextOverflow {
 		return k
 	}
@@ -831,7 +850,7 @@ func kindForType(t string) port.BackendErrorKind {
 		return port.KindRateLimit
 	case strings.Contains(t, "overloaded"):
 		return port.KindOverloaded
-	case strings.Contains(t, "authentication") || strings.Contains(t, "invalid_api_key"):
+	case strings.Contains(t, "authentication") || strings.Contains(t, "invalid_api_key") || strings.Contains(t, "auth_required") || strings.Contains(t, "unauthenticated"):
 		return port.KindAuth
 	case strings.Contains(t, "permission"):
 		return port.KindPermission
