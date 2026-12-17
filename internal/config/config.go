@@ -130,8 +130,9 @@ type Config struct {
 // MaxOutputTokens sets the per-request output cap sent to the LLM (0 = provider default).
 // ContextTokens overrides each model's context-window budget used for compaction sizing
 // (0 = use the model's probed/registered window).
-// CompactRatio is the share of that window that may be used before auto-compaction runs
-// (0 = the built-in default of 0.8; anything outside (0,1] falls back to it).
+// CompactRatio is the full-compaction share of the usable input budget (effective window
+// minus output reserve) (0 = the built-in default of 0.8; anything outside (0,1] falls back
+// to it). Cheap tool-result elision runs earlier at 0.75 * CompactRatio (60% at default).
 //
 // The ratio decides a real trade, which is why it is settable rather than fixed: compacting
 // EARLIER makes every later step cheaper to prefill (measured on fix-ocaml-gc, 2026-07-31: 91k

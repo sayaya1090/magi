@@ -4,13 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"log"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/sayaya1090/magi/internal/core/bus"
 	"github.com/sayaya1090/magi/internal/adapter/store/jsonl"
 	"github.com/sayaya1090/magi/internal/adapter/tool/builtin"
+	"github.com/sayaya1090/magi/internal/core/bus"
 	"github.com/sayaya1090/magi/internal/core/command"
 	"github.com/sayaya1090/magi/internal/core/event"
 	"github.com/sayaya1090/magi/internal/core/model"
@@ -637,14 +639,21 @@ func TestCompactBudgetDoesNotDoubleSubtractSystemAndTools(t *testing.T) {
 //   - measured: full compaction count, elision count, preserved verbatim messages, retained early milestones
 //   - estimated: prefix KV cache rebuild tokens triggered by head-rewriting full folds.
 func TestLongSessionReplayLegacyVsProportionalPolicy(t *testing.T) {
+	prevLogOut := log.Writer()
+	log.SetOutput(io.Discard)
+	defer log.SetOutput(prevLogOut)
+
 	type replayStats struct {
 		fullCompactions         int
 		elisions                int
 		finalVerbatimMessages   int
 		earlyMilestonesRetained int
+		allMilestonesRetained   int
 		estimatedCacheRebuild   int
 		maxTokensObserved       int
+		minSessionHeadroom      int
 		minHeadroomAtFold       int
+		hasFoldHeadroom         bool
 	}
 
 	const (
@@ -662,7 +671,6 @@ func TestLongSessionReplayLegacyVsProportionalPolicy(t *testing.T) {
 			t.Fatal(err)
 		}
 		var stats replayStats
-		stats.minHeadroomAtFold = window1M
 		cfg := Config{
 			Permission:       "allow",
 			Models:           reg,
@@ -670,8 +678,9 @@ func TestLongSessionReplayLegacyVsProportionalPolicy(t *testing.T) {
 			OnCompactDecision: func(d CompactDecision) {
 				if d.Action == "full_compact" {
 					headroom := window1M - d.TokensAfterElide
-					if headroom < stats.minHeadroomAtFold {
+					if !stats.hasFoldHeadroom || headroom < stats.minHeadroomAtFold {
 						stats.minHeadroomAtFold = headroom
+						stats.hasFoldHeadroom = true
 					}
 				}
 			},
@@ -770,24 +779,37 @@ func TestLongSessionReplayLegacyVsProportionalPolicy(t *testing.T) {
 			}
 		}
 		fullText := joined.String()
-		for turn := 1; turn <= 12; turn++ {
+		for turn := 1; turn <= totalTurns; turn++ {
 			if strings.Contains(fullText, fmt.Sprintf("MILESTONE_SPEC_%02d", turn)) {
-				stats.earlyMilestonesRetained++
+				stats.allMilestonesRetained++
+				if turn <= 12 {
+					stats.earlyMilestonesRetained++
+				}
 			}
 		}
+		stats.minSessionHeadroom = window1M - stats.maxTokensObserved
 		return stats
+	}
+
+	formatFoldHeadroom := func(s replayStats) string {
+		if !s.hasFoldHeadroom {
+			return "N/A (0 folds)"
+		}
+		return fmt.Sprintf("%d", s.minHeadroomAtFold)
 	}
 
 	legacy := runReplay(t, 120_000)
 	proportional := runReplay(t, 0)
 
 	t.Logf("replay comparison (24 turns on 1M window, cold cache every 4th turn):")
-	t.Logf("  legacy (120K cap)   [measured] full_folds=%d elisions=%d final_msgs=%d early_milestones=%d/12 | [estimated] cache_rebuild_tokens=%d peak_tokens=%d min_fold_headroom=%d",
+	t.Logf("  legacy (120K cap)   [measured] full_folds=%d elisions=%d final_msgs=%d early_milestones=%d/12 all_milestones=%d/%d long_task_complete=%t | [estimated] cache_rebuild_tokens=%d peak_tokens=%d min_session_headroom=%d min_fold_headroom=%s",
 		legacy.fullCompactions, legacy.elisions, legacy.finalVerbatimMessages, legacy.earlyMilestonesRetained,
-		legacy.estimatedCacheRebuild, legacy.maxTokensObserved, legacy.minHeadroomAtFold)
-	t.Logf("  proportional (auto) [measured] full_folds=%d elisions=%d final_msgs=%d early_milestones=%d/12 | [estimated] cache_rebuild_tokens=%d peak_tokens=%d min_fold_headroom=%d",
+		legacy.allMilestonesRetained, totalTurns, legacy.allMilestonesRetained == totalTurns,
+		legacy.estimatedCacheRebuild, legacy.maxTokensObserved, legacy.minSessionHeadroom, formatFoldHeadroom(legacy))
+	t.Logf("  proportional (auto) [measured] full_folds=%d elisions=%d final_msgs=%d early_milestones=%d/12 all_milestones=%d/%d long_task_complete=%t | [estimated] cache_rebuild_tokens=%d peak_tokens=%d min_session_headroom=%d min_fold_headroom=%s",
 		proportional.fullCompactions, proportional.elisions, proportional.finalVerbatimMessages, proportional.earlyMilestonesRetained,
-		proportional.estimatedCacheRebuild, proportional.maxTokensObserved, proportional.minHeadroomAtFold)
+		proportional.allMilestonesRetained, totalTurns, proportional.allMilestonesRetained == totalTurns,
+		proportional.estimatedCacheRebuild, proportional.maxTokensObserved, proportional.minSessionHeadroom, formatFoldHeadroom(proportional))
 
 	if proportional.fullCompactions >= legacy.fullCompactions {
 		t.Errorf("expected fewer full compactions with proportional policy: proportional=%d legacy=%d", proportional.fullCompactions, legacy.fullCompactions)
@@ -798,10 +820,16 @@ func TestLongSessionReplayLegacyVsProportionalPolicy(t *testing.T) {
 	if proportional.earlyMilestonesRetained <= legacy.earlyMilestonesRetained {
 		t.Errorf("expected better long-horizon milestone retention: proportional=%d legacy=%d", proportional.earlyMilestonesRetained, legacy.earlyMilestonesRetained)
 	}
+	if proportional.allMilestonesRetained != totalTurns {
+		t.Errorf("expected complete retention of all %d long-task milestones under proportional policy, got %d", totalTurns, proportional.allMilestonesRetained)
+	}
+	if proportional.minSessionHeadroom < maxOut {
+		t.Errorf("proportional session left insufficient output headroom: %d < %d", proportional.minSessionHeadroom, maxOut)
+	}
 	if proportional.estimatedCacheRebuild >= legacy.estimatedCacheRebuild {
 		t.Errorf("expected lower estimated cache rebuild cost: proportional=%d legacy=%d", proportional.estimatedCacheRebuild, legacy.estimatedCacheRebuild)
 	}
-	if proportional.fullCompactions > 0 && proportional.minHeadroomAtFold < maxOut {
+	if proportional.hasFoldHeadroom && proportional.minHeadroomAtFold < maxOut {
 		t.Errorf("proportional fold left insufficient output headroom: %d < %d", proportional.minHeadroomAtFold, maxOut)
 	}
 }

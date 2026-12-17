@@ -319,8 +319,9 @@ type Config struct {
 	// OnCompactDecision optionally receives sanitized auto-compaction budget decisions
 	// (numeric budgets, counts, and reason codes only — never raw message/prompt text).
 	OnCompactDecision func(CompactDecision)
-	// CompactKeep is the share of the compaction budget (window × CompactRatio) kept verbatim as
-	// the recent tail when older history is folded. Defaulted to 0.25; outside (0,1) falls back.
+	// CompactKeep is the share of the full-compaction budget (usable input × CompactRatio, or
+	// explicit CompactMaxTokens) kept verbatim as the recent tail when older history is folded.
+	// Defaulted to 0.25; outside (0,1) falls back.
 	CompactKeep float64
 	// CompactModel, when set, is the model the fold summaries are written with (same provider).
 	CompactModel string
