@@ -66,6 +66,14 @@ func (a *App) ContextView(ctx context.Context, sid session.SessionID) (string, e
 	if st.Compactions > 0 {
 		fmt.Fprintf(&b, "  compactions: %d (last replaced ≤ seq %d, %s→%s tok)\n",
 			st.Compactions, lastReplaces, commas(st.LastBefore), commas(st.LastAfter))
+		if bd := st.LastBreakdown; bd != nil {
+			fmt.Fprintf(&b, "    last breakdown: %s summary · %s recall · %s recent · %s fixed",
+				commas(bd.Summary), commas(bd.RecallHint), commas(bd.Recent), commas(bd.Fixed))
+			if bd.BriefCap > 0 {
+				fmt.Fprintf(&b, " (brief %s/%s tok)", commas(bd.BriefTokens), commas(bd.BriefCap))
+			}
+			b.WriteByte('\n')
+		}
 	} else {
 		b.WriteString("  compactions: none\n")
 	}

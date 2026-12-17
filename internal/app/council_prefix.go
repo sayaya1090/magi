@@ -175,7 +175,7 @@ func (a *App) startCouncilPreparation(ctx context.Context, s session.Session) *c
 			if err != nil {
 				continue
 			}
-			prefix := councilPrefix(a.taskEvents(s.ID, evs), a.councilHistoryCap(ctx, s.ID))
+			prefix := councilPrefix(filterDeferredEvents(a.taskEvents(s.ID, evs), abandonedPromptIDs(evs)), a.councilHistoryCap(ctx, s.ID))
 			if prefix == last {
 				continue
 			}

@@ -39,8 +39,11 @@ func appAnswerable(t *testing.T, llm port.LLMProvider, cfg Config, answerable bo
 func needsPersonRound(n int) council.Deliberation {
 	d := council.Deliberation{Round: 1, Decision: council.Continue}
 	for i, m := range []string{"Melchior", "Balthasar", "Casper"} {
-		v := council.Verdict{Member: m, Decision: council.Continue, Feedback: "please provide invoices.csv"}
+		// The rest accept: the shape of #253, done votes beside continues that only the person can
+		// close. A continue naming agent work is a different round (see the test that adds one).
+		v := council.Verdict{Member: m, Decision: council.Done}
 		if i < n {
+			v.Decision, v.Feedback = council.Continue, "please provide invoices.csv"
 			v.NeedsPerson = "invoices.csv is not in the workspace — where is it, or should the answer be that it does not exist?"
 		}
 		d.Verdicts = append(d.Verdicts, v)
@@ -78,8 +81,8 @@ func runOnce(t *testing.T, round council.Deliberation, answerable bool) (int, ev
 	return fc.calls, fin, said
 }
 
-// When most members say the gap is one only the person can fill, and a person can be asked, the
-// turn ends with the question instead of another rejection. Measured live (2026-09-27): members
+// When every member that continues says the gap is one only the person can fill, and a person can
+// be asked, the turn ends with the question instead of another rejection. Measured live (2026-09-27): members
 // wrote "please provide the file" three rounds running, words for the person delivered to the
 // agent, until the cap landed the turn.
 func TestWhatOnlyThePersonCanSupplyEndsTheTurnWithAQuestion(t *testing.T) {
@@ -136,10 +139,18 @@ func TestWithNobodyToAskTheRejectionStands(t *testing.T) {
 	}
 }
 
-// One member alone is not the council saying so.
+// A member that still names work the agent can do keeps the turn with the agent, however many
+// others say it needs the person: the rule is that no continuing voice is left to the agent, not a
+// majority (#253). One needs_person beside two done votes is the opposite case, and it does end
+// the turn (TestTheCouncilHandsThePersonOnlyWhatNoVoiceLeftToTheAgent).
 func TestOneMemberSayingItNeedsThePersonIsNotEnough(t *testing.T) {
-	if calls, _, _ := runOnce(t, needsPersonRound(1), true); calls != 2 {
-		t.Errorf("one member's needs_person ended the turn; council calls = %d", calls)
+	round := needsPersonRound(2)
+	round.Verdicts[2] = council.Verdict{Member: "Casper", Decision: council.Continue, Feedback: "run the row count again"}
+	if calls, _, _ := runOnce(t, round, true); calls != 2 {
+		t.Errorf("needs_person ended the turn while a member still named agent work; council calls = %d", calls)
+	}
+	if calls, _, _ := runOnce(t, needsPersonRound(1), true); calls != 1 {
+		t.Errorf("one needs_person beside two done votes did not end the turn; council calls = %d", calls)
 	}
 }
 
