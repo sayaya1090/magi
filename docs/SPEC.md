@@ -696,8 +696,11 @@ Rules:
 - R20 **BLOCKED: a requirement proven impossible** (`councilCore`, `panelCloseAsk`,
   `created_inputs.go`). The walk marks each requirement SATISFIED, UNSATISFIED or BLOCKED; every
   item SATISFIED or BLOCKED is done. BLOCKED requires all five: the requirement depends on something
-  the task **presupposes** (never something it asked the agent to make, fix, install or run); a tool
-  result shows the absence; the search covered the whole workspace, name variants and obvious
+  the agent has no means left to produce or obtain here — something the task **presupposes**, another
+  person's input or decision, a permission this run withholds (make, fix, install or run is not BLOCKED
+  while the agent has the means; a tool result showing those means refused — a sandbox, permission or
+  authentication denial of any kind — or the run waiting on another person makes it BLOCKED whatever the
+  task verb; examples, not a closed list); a tool result shows the absence or refusal; the search covered the whole workspace, name variants and obvious
   alternatives; the report says plainly it was not done; nothing was invented to fill the gap. The
   closing call re-checks every BLOCKED item against the same conditions. Members may not order the
   agent to create something the task presupposes, and when a file the task names was absent from

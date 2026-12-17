@@ -213,6 +213,7 @@ func rebuild(evs []event.Event, whole bool) []session.Message {
 				if n, ok := elided[d.Part.ToolResult.CallID]; ok {
 					r := *d.Part.ToolResult
 					r.Content = elideStub(n)
+					r.ContentSHA256 = ""
 					d.Part.ToolResult = &r
 				}
 			}

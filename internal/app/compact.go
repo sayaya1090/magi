@@ -252,6 +252,26 @@ func kvCacheLikelyHot(evs []event.Event, now time.Time) bool {
 // summarization between SoftBudget and HardBudget. System prompt and tool schema tokens
 // are included in total input tokens and subtracted at most once when sizing message space.
 func (a *App) maybeCompact(ctx context.Context, s session.Session, agent AgentSpec, actor event.Actor, evs []event.Event, msgs []session.Message, sys string) bool {
+	var previews resultPreviews
+	if !agent.preserveContext {
+		specs := a.sessionToolSpecs(s.ID, agent)
+		if canPreview(specs, contextToolNames(specs)) {
+			previews = make(resultPreviews)
+			projected := make([]session.Message, len(msgs))
+			for i, m := range msgs {
+				parts := make([]session.Part, len(m.Parts))
+				copy(parts, m.Parts)
+				m.Parts = parts
+				projected[i] = m
+			}
+			previews.apply(projected)
+			msgs = projected
+		}
+	}
+	return a.maybeCompactWithPreviews(ctx, s, agent, actor, evs, msgs, sys, previews)
+}
+
+func (a *App) maybeCompactWithPreviews(ctx context.Context, s session.Session, agent AgentSpec, actor event.Actor, evs []event.Event, msgs []session.Message, sys string, previews resultPreviews) bool {
 	if agent.preserveContext {
 		return false
 	}
@@ -318,30 +338,26 @@ func (a *App) maybeCompact(ctx context.Context, s session.Session, agent AgentSp
 	headroom := scaleKeep(min(plan.SoftBudget/3, elideMsgTarget/2), scale)
 	elidedCount := 0
 	elided := false
-	covered := false
-	if over > 0 {
-		if n, ok := a.elideResultsToTarget(ctx, s, actor, evs, msgs, over, over+headroom); n > 0 {
-			elidedCount = n
-			elided = true
-			covered = ok
-			evs, _ = a.store.Read(ctx, s.ID, 0)
-		}
-	}
-
-	// Re-estimate post-elision total input tokens before deciding on full compaction.
 	tokensAfterElide := tokens
 	msgTokensAfter := msgTokensBefore
-	if elided {
-		afterMsgs := reconstruct(evs)
-		msgTokensAfter = estimateTokens("", afterMsgs)
-		estAfter := scaleEstimate(fixed+msgTokensAfter, scale)
-		reclaimed := 0
-		if msgTokensBefore > msgTokensAfter {
-			reclaimed = scaleEstimate(msgTokensBefore-msgTokensAfter, scale)
-		}
-		tokensAfterElide = tokens - reclaimed
-		if estAfter > tokensAfterElide {
-			tokensAfterElide = estAfter
+	if over > 0 {
+		if n, _ := a.elideResultsToTarget(ctx, s, actor, evs, msgs, over, over+headroom); n > 0 {
+			elidedCount = n
+			elided = true
+			// The prior provider prompt_tokens measured the pre-elision request; clear it so the
+			// post-elision decision and live context meter reflect the reduced projection instead
+			// of being masked by stale usage.
+			a.setPromptTokens(s.ID, 0)
+			if fresh, err := a.store.Read(ctx, s.ID, 0); err == nil {
+				evs = fresh
+			}
+			postMsgs := reconstruct(a.liveEvents(s.ID, evs))
+			a.dedupToolResults(postMsgs)
+			if previews != nil {
+				previews.apply(postMsgs)
+			}
+			msgTokensAfter = estimateTokens("", postMsgs)
+			tokensAfterElide = scaleEstimate(fixed+msgTokensAfter, scale)
 		}
 	}
 
@@ -355,7 +371,7 @@ func (a *App) maybeCompact(ctx context.Context, s session.Session, agent AgentSp
 		fullReason = "exceeded_explicit_cap_cold_cache"
 	}
 
-	if covered && tokensAfterElide <= plan.SoftBudget {
+	if elided && (tokensAfterElide <= plan.SoftBudget || (scaledFixed >= plan.SoftBudget && scaleEstimate(msgTokensAfter, scale) <= elideMsgTarget)) {
 		a.recordCompactDecision(CompactDecision{
 			SessionID:         string(s.ID),
 			Model:             s.Model.Model,
@@ -416,7 +432,7 @@ func (a *App) maybeCompact(ctx context.Context, s session.Session, agent AgentSp
 		return elided
 	}
 
-	folded := a.compactNowHeld(ctx, s, agent, actor, evs)
+	folded := a.compactNowHeld(ctx, s, agent, actor, evs, fixed)
 	action := "full_compact"
 	if !folded {
 		action = "full_compact_noop"
@@ -499,6 +515,7 @@ func (a *App) elideResultsToTarget(ctx context.Context, s session.Session, actor
 			}
 		}
 	}
+	referenced := dedupReferencedCalls(msgs)
 	type cand struct {
 		callID string
 		bytes  int
@@ -533,11 +550,15 @@ func (a *App) elideResultsToTarget(ctx context.Context, s session.Session, actor
 			}
 		}
 	}
-	saved, n := 0, 0
+	savedBytes, n := 0, 0
 	for i := len(results) - 1; i >= 0; i-- {
 		c := results[i]
-		if c.callID == lastResult || c.callID == "" || already[c.callID] ||
+		if c.callID == lastResult || c.callID == "" || already[c.callID] || referenced[c.callID] ||
 			!digested[c.callID] || activeResults[c.callID] < elideMinBytes {
+			continue
+		}
+		netBytes := elideNetSavedBytes(activeResults[c.callID], c.bytes)
+		if netBytes <= 0 {
 			continue
 		}
 		d, _ := json.Marshal(event.ResultElidedData{CallID: c.callID, Bytes: c.bytes})
@@ -545,34 +566,38 @@ func (a *App) elideResultsToTarget(ctx context.Context, s session.Session, actor
 			break
 		}
 		already[c.callID] = true
-		saved += activeResults[c.callID] / 4
+		savedBytes += netBytes
 		n++
-		if saved >= target {
+		if savedBytes/4 >= target {
 			break
 		}
 	}
 	// Second tier: old read-only looks, oldest first, the newest keepFreshLooks spared.
 	looks := 0
-	if saved < target {
+	if savedBytes/4 < target {
 		var reads []cand
 		for _, c := range results {
-			if c.callID == lastResult || c.callID == "" || already[c.callID] ||
+			if c.callID == lastResult || c.callID == "" || already[c.callID] || referenced[c.callID] ||
 				activeResults[c.callID] < elideLookMinBytes || !a.toolReadOnly(toolOf[c.callID]) {
 				continue
 			}
 			reads = append(reads, c)
 		}
-		for i := 0; i < len(reads)-keepFreshLooks && saved < target; i++ {
+		for i := 0; i < len(reads)-keepFreshLooks && savedBytes/4 < target; i++ {
 			c := reads[i]
 			if already[c.callID] {
 				continue // taken by the first tier in this same pass
+			}
+			netBytes := elideNetSavedBytes(activeResults[c.callID], c.bytes)
+			if netBytes <= 0 {
+				continue
 			}
 			d, _ := json.Marshal(event.ResultElidedData{CallID: c.callID, Bytes: c.bytes})
 			if a.appendFact(ctx, s.ID, event.TypeResultElided, actor, d) != nil {
 				break
 			}
 			already[c.callID] = true
-			saved += activeResults[c.callID] / 4
+			savedBytes += netBytes
 			n++
 			looks++
 		}
@@ -585,7 +610,17 @@ func (a *App) elideResultsToTarget(ctx context.Context, s session.Session, actor
 		a.emitToolProgress(s.ID, actor, compactDoingCall, "compact",
 			fmt.Sprintf("freed the window by eliding %d bulky tool result(s) — %s", n, what))
 	}
-	return n, saved >= overTokens
+	return n, savedBytes/4 >= overTokens
+}
+
+// elideNetSavedBytes returns the net bytes reclaimed when a tool result currently
+// occupying visibleBytes in the model request is replaced by elideStub(origBytes).
+func elideNetSavedBytes(visibleBytes, origBytes int) int {
+	net := visibleBytes - len(elideStub(origBytes))
+	if net < 0 {
+		return 0
+	}
+	return net
 }
 
 // compactNow folds older context into a summary down to the last keepRecentEvents facts,
@@ -599,11 +634,11 @@ func (a *App) compactNow(ctx context.Context, s session.Session, agent AgentSpec
 		return false // another compaction is running for this session
 	}
 	defer a.endCompaction(s.ID)
-	return a.compactNowHeld(ctx, s, agent, actor, evs)
+	return a.compactNowHeld(ctx, s, agent, actor, evs, 0)
 }
 
 // compactNowHeld is the fold itself; the caller holds the session's compaction lock.
-func (a *App) compactNowHeld(ctx context.Context, s session.Session, agent AgentSpec, actor event.Actor, evs []event.Event) bool {
+func (a *App) compactNowHeld(ctx context.Context, s session.Session, agent AgentSpec, actor event.Actor, evs []event.Event, fixedTokens int) bool {
 	// Resolve copies across the entire log before cutting it at the fold boundary.
 	evs = dropResurfacedOrigins(evs)
 	// Find the boundary: keep the last keepRecentEvents fact events verbatim.
@@ -693,15 +728,34 @@ func (a *App) compactNowHeld(ctx context.Context, s session.Session, agent Agent
 	if prior != "" {
 		summary = prior + "\n\n" + summary
 	}
-	if cap := a.briefCapTokens(s); cap > 0 && briefTokens(summary) > cap {
-		summary = a.condenseIfItShrinks(ctx, agent, s, actor, summary, cap)
+	briefCap := a.briefCapTokens(s)
+	if briefCap > 0 && briefTokens(summary) > briefCap {
+		recallTopics := validRecallTopics(evs, shards)
+		if reduced, ok := reduceBriefForBudget(summary, briefCap, recallTopics); ok {
+			a.emitToolProgress(s.ID, actor, compactDoingCall, "compact",
+				fmt.Sprintf("trimmed repeated/completed brief history (%d → %d tokens, cap %d)",
+					briefTokens(summary), briefTokens(reduced), briefCap))
+			summary = reduced
+		}
+		if briefTokens(summary) > briefCap {
+			beforeCondense := summary
+			summary = a.condenseIfItShrinks(ctx, agent, s, actor, summary, briefCap)
+			if summary != beforeCondense && briefTokens(summary) > briefCap {
+				if reduced, ok := reduceBriefForBudget(summary, briefCap, recallTopics); ok {
+					summary = reduced
+				}
+			}
+		}
 	}
 
+	if fixedTokens <= 0 {
+		fixedTokens = a.fixedPromptTokens(s.ID, s, agent, evs)
+	}
 	compaction := event.CompactionData{
 		Summary: summary, ReplacesUpToSeq: boundary, Shards: shards,
 		TokensBefore: estimateTokens("", reconstruct(evs)),
 	}
-	compaction.TokensAfter = compactedHistoryTokens(evs, compaction)
+	compaction.TokensAfter, compaction.Breakdown = measureCompaction(evs, compaction, fixedTokens, briefCap)
 	d, _ := json.Marshal(compaction)
 	if err := a.appendFact(ctx, s.ID, event.TypeCompaction, actor, d); err != nil {
 		return false
@@ -715,9 +769,12 @@ func (a *App) compactNowHeld(ctx context.Context, s session.Session, agent Agent
 	// And say what it cost. The numbers are the ones the fact carries, so the line and the record
 	// cannot disagree — and "what did I just lose" is the question somebody has when they see the
 	// transcript fold underneath them.
-	a.emitToolProgress(s.ID, actor, compactDoingCall, "compact",
-		fmt.Sprintf("compacted — %d → %d tokens, %d messages summarised, %d topics recallable",
-			tokensBefore, tokensAfter, len(older), len(shards)))
+	progressMsg := fmt.Sprintf("compacted — %d → %d tokens, %d messages summarised, %d topics recallable",
+		tokensBefore, tokensAfter, len(older), len(shards))
+	if bd := compaction.Breakdown; bd != nil {
+		progressMsg += fmt.Sprintf(" (summary %d, recall %d, recent %d, fixed %d)", bd.Summary, bd.RecallHint, bd.Recent, bd.Fixed)
+	}
+	a.emitToolProgress(s.ID, actor, compactDoingCall, "compact", progressMsg)
 	// The real prompt count is now a measurement of a context that no longer exists — and it is
 	// the LARGER number, so the trigger (which takes max of the real count and the estimate) would
 	// keep firing on the emptied window. The log-derived reader already zeroes it after a fold for
@@ -1129,6 +1186,11 @@ func (a *App) condenseIfItShrinks(ctx context.Context, agent AgentSpec, s sessio
 		fmt.Sprintf("the running brief outgrew its share (%d tokens over %d) — condensing it", size, cap))
 	condensed := a.condenseBrief(ctx, agent, s, brief, cap)
 	if condensed == "" {
+		if ctx.Err() == nil {
+			a.emitToolProgress(s.ID, actor, compactDoingCall, "compact",
+				fmt.Sprintf("condensing the brief (%d tokens) returned empty — keeping the original until it grows", size))
+			a.setCondenseFailed(s.ID, size)
+		}
 		return brief
 	}
 	if got := briefTokens(condensed); float64(got) > float64(size)*condenseKeep {
@@ -1342,7 +1404,7 @@ func (a *App) condenseBrief(ctx context.Context, agent AgentSpec, s session.Sess
 	system := condensePrompt + a.compactionGuidance(ctx, s)
 	// A number, not just "shorter": told only to keep every identifier verbatim, the model kept
 	// nearly everything (measured 91–99% of the input written back).
-	system += fmt.Sprintf("\n\nThe brief is about %d tokens. Write at most %d tokens: merge and drop the detail of closed items first, and keep open items and the names in play.", briefTokens(brief), target)
+	system += fmt.Sprintf("\n\nThe brief is about %d tokens. Write at most %d tokens: merge or drop repeated details of completed work (Done) first, and preserve goals, user constraints, decision rationale, unresolved errors, remaining verification conditions (Open), and exact names.", briefTokens(brief), target)
 	if d := langDirective(brief); d != "" {
 		system += "\n\n" + d
 	}
@@ -1548,7 +1610,7 @@ func (a *App) compactForOverflow(ctx context.Context, s session.Session, agent A
 	for attempt := 0; attempt < 4; attempt++ {
 		if a.beginCompaction(s.ID) {
 			defer a.endCompaction(s.ID)
-			return a.compactNowHeld(ctx, s, agent, actor, evs)
+			return a.compactNowHeld(ctx, s, agent, actor, evs, 0)
 		}
 		before := lastCompactionBoundary(evs)
 		a.emitToolProgress(s.ID, actor, "", agent.Name, "context too large for the model — waiting for the compaction already running")
