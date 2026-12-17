@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/sayaya1090/magi/internal/core/council"
 	"github.com/sayaya1090/magi/internal/core/event"
@@ -393,7 +395,9 @@ func (a *App) councilAdviceWithQuestion(ctx context.Context, s session.Session, 
 	// twice in a row on a declaration whose evidence was complete (CASE-151 was filed from one).
 	// The retry is counted apart from councilUnjudged, which still counts what reaches the agent,
 	// so the landing cap and its message are exactly what they were when the retry is silent too.
-	if err == nil && complete && unjudged(delib) {
+	// A refusal no retry can clear (unrecoverableCause) is not asked again: the second ask fails the
+	// same way and only delays the landing (#253).
+	if err == nil && complete && unjudged(delib) && !unrecoverableCause(unjudgedCause(delib)) {
 		a.mu.Lock()
 		a.stateLocked(sid).councilUnjudgedRetries++
 		a.mu.Unlock()
@@ -451,9 +455,11 @@ func (a *App) councilAdviceWithQuestion(ctx context.Context, s session.Session, 
 	}
 	a.mu.Lock()
 	a.stateLocked(sid).councilUnjudged = 0
+	a.stateLocked(sid).councilUnjudgedCause = ""
 	a.mu.Unlock()
 	if need := a.onlyThePersonCan(delib); need != "" {
-		if ask != nil {
+		repeat := a.askedAgainUnchanged(sid, epoch)
+		if ask != nil && !repeat {
 			answer, err := ask(port.Question{Text: need, Index: 1, Total: 1})
 			if ctx.Err() != nil {
 				return "", ctx.Err()
@@ -467,6 +473,9 @@ func (a *App) councilAdviceWithQuestion(ctx context.Context, s session.Session, 
 			}
 		}
 		reason := "the council found that what is left can only come from the person: " + need
+		if repeat {
+			reason += " (asked already, and nothing in the workspace changed since: the reply did not move the work)"
+		}
 		a.signalTurnControl(sid, func(tc *turnControl) {
 			tc.finish = true
 			tc.unverifiedReason = reason
@@ -580,31 +589,159 @@ const councilUnjudgedCap = 3
 // was not judged; and the valve is kept, counted apart, so a council that cannot answer does not hold
 // a turn open forever.
 func (a *App) noteUnjudged(sid session.SessionID, d council.Deliberation) string {
+	cause := unjudgedCause(d)
 	a.mu.Lock()
 	st := a.stateLocked(sid)
 	st.councilUnjudged++
 	n := st.councilUnjudged
+	repeated := cause != "" && n > 1 && cause == st.councilUnjudgedCause
+	st.councilUnjudgedCause = cause
 	a.mu.Unlock()
 	silent := d.Breakdown.Silent
-	if n >= councilUnjudgedCap {
-		reason := fmt.Sprintf("the council could not judge %d declarations in a row (no member returned a vote) "+
-			"and the turn was landed UNVERIFIED as it stood", n)
+	if land, why := unjudgedLands(n, cause, repeated); land {
+		said := silentSaid(d)
+		reason := fmt.Sprintf("the council could not judge %d declarations in a row (no member returned a vote: %s) "+
+			"and the turn was landed UNVERIFIED as it stood", n, why)
+		if said != "" {
+			reason += "; the member backends said: " + said
+		}
 		a.signalTurnControl(sid, func(tc *turnControl) {
 			tc.finish = true
 			tc.unverifiedReason = reason
 		})
-		return fmt.Sprintf("The council could not judge this declaration either — %d in a row with no vote from any "+
-			"member. magi is landing the turn here, recorded as UNVERIFIED: nobody found anything wrong with the "+
+		msg := fmt.Sprintf("The council could not judge this declaration — %d in a row with no vote from any "+
+			"member, and %s. magi is landing the turn here, recorded as UNVERIFIED: nobody found anything wrong with the "+
 			"work, and nobody confirmed it. Write your final answer now, stating plainly what was done and that "+
-			"it was not verified.", n)
+			"it was not verified.", n, why)
+		if said != "" {
+			msg += " What the member backends said, for your account: " + said
+		}
+		return msg
 	}
 	return fmt.Sprintf("The council could not judge this declaration: no member returned a vote (%d gave no answer "+
 		"at all). This is NOT a rejection — nothing was found wrong with the work — but a turn cannot end on no "+
 		"verdict. Do not change the work on this account; declare completion again.", silent)
 }
 
-// onlyThePersonCan returns what the council says only the person can supply, when a majority of the
-// members who voted says so AND a person can be asked in this run. Empty otherwise.
+// unjudgedLands is the rule a silent council ends the turn by, the same rule as the rest of the
+// council landings (#253): when the evidence says the agent has no means left, or the same block
+// comes back with nothing changed, do not ask again. Three shapes of it, in order:
+//   - the member backends refused in a way the turn cannot fix (unrecoverableCause): first time;
+//   - the same recorded cause twice in a row, whatever it is. The list is examples, and a cause
+//     nobody listed is caught here on its second showing;
+//   - councilUnjudgedCap declarations in a row with no cause recorded at all.
+func unjudgedLands(n int, cause string, repeated bool) (bool, string) {
+	switch {
+	case unrecoverableCause(cause):
+		return true, "their backend refused in a way no retry in this turn can fix"
+	case repeated:
+		return true, "the same failure came back unchanged"
+	case n >= councilUnjudgedCap:
+		return true, "the cap on unjudged declarations in a row was reached"
+	}
+	return false, ""
+}
+
+// unrecoverableMarks are examples of backend refusals that no retry inside the turn clears: the
+// person has to log in, renew a key or wait out a quota. Not a closed list: a refusal missing
+// from it lands on its second unchanged showing instead (unjudgedLands).
+var unrecoverableMarks = []string{
+	"not logged in", "/login", "log in again", "unauthorized", "unauthenticated", "authentication",
+	"api key", "credential", "forbidden", "token expired", "session expired", "usage limit",
+	"hit your", "quota", "billing",
+}
+
+// unrecoverableCause reports whether a normalized cause (unjudgedCause) names a refusal no retry
+// inside the turn can clear.
+func unrecoverableCause(cause string) bool {
+	for _, m := range unrecoverableMarks {
+		if strings.Contains(cause, m) {
+			return true
+		}
+	}
+	return false
+}
+
+// unjudgedCause is the silent members reasons, normalized so that two rounds failing for the same
+// reason compare equal: lower case, each run of digits as one #, so a request id or a reset time
+// does not make the same refusal look new. Empty when no silent member said anything.
+func unjudgedCause(d council.Deliberation) string {
+	var parts []string
+	seen := map[string]bool{}
+	for _, v := range d.Verdicts {
+		if !v.Silent {
+			continue
+		}
+		if k := normalizeCause(v.Rationale); k != "" && !seen[k] {
+			seen[k] = true
+			parts = append(parts, k)
+		}
+	}
+	sort.Strings(parts)
+	return strings.Join(parts, " | ")
+}
+
+func normalizeCause(s string) string {
+	var b strings.Builder
+	inDigits := false
+	for _, r := range strings.ToLower(s) {
+		if unicode.IsDigit(r) {
+			if !inDigits {
+				b.WriteString("#")
+			}
+			inDigits = true
+			continue
+		}
+		inDigits = false
+		b.WriteRune(r)
+	}
+	return strings.Join(strings.Fields(b.String()), " ")
+}
+
+// silentSaid is what the silent members backends said, once each, cut to a line a person reads.
+func silentSaid(d council.Deliberation) string {
+	var parts []string
+	seen := map[string]bool{}
+	for _, v := range d.Verdicts {
+		r := strings.TrimSpace(v.Rationale)
+		if !v.Silent || r == "" || seen[normalizeCause(r)] {
+			continue
+		}
+		seen[normalizeCause(r)] = true
+		parts = append(parts, r)
+	}
+	s := strings.Join(parts, " | ")
+	if rs := []rune(s); len(rs) > 400 {
+		s = string(rs[:400]) + "…"
+	}
+	return s
+}
+
+// askedAgainUnchanged records that the council is about to put a question to the person at this
+// workspace epoch, and reports whether it already did with nothing changed since. The test is the
+// workspace, not the wording: a reply that was not an answer leaves the workspace where it was,
+// and the council asks again in other words. Observed (#253): with nobody to put the question to,
+// NERV answers with a fixed line asking the agent to write the question up as text
+// (nerv internal/adapter/delegate/resident_magi.go, the live-question handler), and magi handed
+// that back as the reply three times. A second ask cannot get a different result, so the turn
+// lands with the question instead.
+func (a *App) askedAgainUnchanged(sid session.SessionID, epoch int) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	st := a.stateLocked(sid)
+	again := st.councilAsked && st.councilAskedEpoch == epoch
+	st.councilAsked, st.councilAskedEpoch = true, epoch
+	return again
+}
+
+// onlyThePersonCan returns what the council says only the person can supply, when no voice asking
+// to continue names work the agent can still do AND a person can be asked in this run. Empty
+// otherwise.
+//
+// The voices are the members that voted continue and the closing call when it said continue. A
+// majority was the wrong measure: two done and one continue that names only the person left
+// nothing for the agent, yet the turn was turned back as if there were (#253). One continue that
+// names agent work, from anyone, keeps the ordinary rejection.
 //
 // A rejection is a message to the agent, and when the gap is a file the workspace does not have or a
 // decision that belongs to somebody else, the agent cannot act on it: measured live (2026-09-27),
@@ -619,18 +756,8 @@ func (a *App) onlyThePersonCan(d council.Deliberation) string {
 	if _, ok := a.tools.Get("ask_user"); !ok {
 		return ""
 	}
-	voters := 0
-	var needs []string
-	for _, v := range d.Verdicts {
-		if v.Silent || v.Decision == council.Abstain {
-			continue
-		}
-		voters++
-		if n := strings.TrimSpace(v.NeedsPerson); n != "" {
-			needs = append(needs, n)
-		}
-	}
-	if voters == 0 || len(needs)*2 <= voters {
+	needs := personOnlyNeeds(d)
+	if len(needs) == 0 {
 		return ""
 	}
 	var questions []string
@@ -642,6 +769,36 @@ func (a *App) onlyThePersonCan(d council.Deliberation) string {
 		}
 	}
 	return strings.Join(questions, "\n")
+}
+
+// personOnlyNeeds is the rule behind onlyThePersonCan, apart from whether anyone can be asked: the
+// needs_person of every continue voice, or nil when there is no continue voice or any of them
+// leaves needs_person empty (it is pointing at work the agent can still do).
+func personOnlyNeeds(d council.Deliberation) []string {
+	var needs []string
+	continues := 0
+	agentWork := false
+	note := func(need string) {
+		continues++
+		if n := strings.TrimSpace(need); n != "" {
+			needs = append(needs, n)
+		} else {
+			agentWork = true
+		}
+	}
+	for _, v := range d.Verdicts {
+		if v.Silent || v.Decision != council.Continue {
+			continue
+		}
+		note(v.NeedsPerson)
+	}
+	if d.CloseDecision == council.Continue {
+		note(d.CloseNeedsPerson)
+	}
+	if continues == 0 || agentWork {
+		return nil
+	}
+	return needs
 }
 
 // The rejection cap: how many times one turn's completion declarations may be turned away before
@@ -712,6 +869,7 @@ func (a *App) resetCouncilRejections(sid session.SessionID) {
 	a.mu.Lock()
 	st := a.stateLocked(sid)
 	st.councilRejects, st.councilNoProgress, st.councilRejectEpoch, st.councilUnjudged = 0, 0, 0, 0
+	st.councilUnjudgedCause, st.councilAsked, st.councilAskedEpoch = "", false, 0
 	a.mu.Unlock()
 }
 

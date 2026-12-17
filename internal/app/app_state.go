@@ -186,8 +186,15 @@ type sessionState struct {
 	// councilUnjudgedRetries counts the silent rounds that were asked again before the agent heard
 	// of them (one retry per declaration). Separate from councilUnjudged on purpose.
 	councilUnjudgedRetries int
-	perms                  map[string]chan string // pending permission decisions by call id
-	questions              map[string]chan string // pending ask_user picks by call id
+	// councilUnjudgedCause is the normalized reason the silent members gave the last time a
+	// declaration went unjudged (unjudgedCause); the same reason twice in a row lands the turn (#253).
+	councilUnjudgedCause string
+	// councilAsked and councilAskedEpoch: the council put a question to the person this turn, at
+	// that workspace epoch (askedAgainUnchanged).
+	councilAsked      bool
+	councilAskedEpoch int
+	perms             map[string]chan string // pending permission decisions by call id
+	questions         map[string]chan string // pending ask_user picks by call id
 	// asking is what those two are waiting FOR, so another process can be told. The channels
 	// above are enough to deliver an answer and say nothing about the question; a viewer in a
 	// different process cannot see the transient event that announced it, because a transient
@@ -523,6 +530,7 @@ func (a *App) resetForNewTopLevel(sid session.SessionID) {
 	st.ragQ, st.ragText = "", "" // retrieval caches are turn-scoped even when the prompt text repeats
 	st.liveTurnTask = ""
 	st.councilRejects, st.councilNoProgress, st.councilRejectEpoch = 0, 0, 0 // a new turn gets a fresh gate
+	st.councilAsked, st.councilAskedEpoch = false, 0                         // the epoch it pairs with restarts with the turn
 	// A finish (or routing) signal a tool left in the DYING turn must not greet the next one:
 	// the interrupt path returns from the step head before any drain runs, and a stale finish
 	// here made the new turn's first gate adopt it — every tool call dropped as "already
