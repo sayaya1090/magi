@@ -6,15 +6,21 @@
 # cannot restart the daemon it is running inside. The result goes back two ways: the exit code,
 # and a JSON receipt written atomically (tmp + mv) to NERV_RECEIPT_PATH.
 #
-# Usage: scripts/release-replace-local.sh [--dry-run]
+# Usage: scripts/release-replace-local.sh [--dry-run] [--repair-receipt]
 #
-#   --dry-run   report what would be replaced and restarted; change nothing but the log and receipt.
+#   --dry-run         report what would be replaced and restarted; change nothing but the log and a
+#                     receipt at $RELEASE_REPLACE_STATE_DIR/receipt.dry-run.json (never NERV_RECEIPT_PATH).
+#                     With --repair-receipt, verify the existing receipt without modifying it.
+#   --repair-receipt  verify an existing legacy receipt (release_id, milestone_id, version, sha) and
+#                     the installed binary (version + commit prefix) against NERV_*, then rewrite the
+#                     receipt atomically with candidate_sha and status=passed without redeploying.
 #
 # Environment:
 #   NERV_VERSION              required. The released version, with or without a leading "v".
-#   NERV_CANDIDATE_SHA        recorded in the receipt.
-#   NERV_RECEIPT_PATH         receipt path (default: $RELEASE_REPLACE_STATE_DIR/receipt.json).
-#   NERV_RELEASE_ID, NERV_MILESTONE_ID  recorded in the receipt.
+#   NERV_CANDIDATE_SHA        recorded as candidate_sha (and sha) in the receipt; required for --repair-receipt.
+#   NERV_RECEIPT_PATH         receipt path (default: $RELEASE_REPLACE_STATE_DIR/receipt.json). Its status
+#                             is "passed" or "failed": NERV counts anything but "passed" as failed.
+#   NERV_RELEASE_ID, NERV_MILESTONE_ID  recorded in the receipt; required for --repair-receipt.
 #   RELEASE_REPLACE_BIN                  the installed binary (default: `command -v magi`, else ~/.local/bin/magi).
 #   RELEASE_REPLACE_STATE_DIR    lock, run logs and the backup (default: ~/.local/state/magi/release-replace).
 #   RELEASE_REPLACE_SOCKET_DIRS  colon-separated directories searched for daemon-*.sock
@@ -40,9 +46,11 @@
 set -euo pipefail
 
 DRY_RUN=0
+REPAIR_RECEIPT=0
 for arg in "$@"; do
   case "$arg" in
     --dry-run) DRY_RUN=1 ;;
+    --repair-receipt) REPAIR_RECEIPT=1 ;;
     -h | --help)
       sed -n '2,/^$/s/^# \{0,1\}//p' "$0"
       exit 0
@@ -58,10 +66,22 @@ if [[ -z "${NERV_VERSION:-}" ]]; then
   echo "NERV_VERSION is required" >&2
   exit 64
 fi
+if ((REPAIR_RECEIPT)); then
+  if [[ -z "${NERV_RELEASE_ID:-}" || -z "${NERV_MILESTONE_ID:-}" || -z "${NERV_CANDIDATE_SHA:-}" ]]; then
+    echo "--repair-receipt requires NERV_RELEASE_ID, NERV_MILESTONE_ID, and NERV_CANDIDATE_SHA" >&2
+    exit 64
+  fi
+fi
 WANT="${NERV_VERSION#v}"
 SHA="${NERV_CANDIDATE_SHA:-}"
 STATE_DIR="${RELEASE_REPLACE_STATE_DIR:-$HOME/.local/state/magi/release-replace}"
-RECEIPT="${NERV_RECEIPT_PATH:-$STATE_DIR/receipt.json}"
+# NERV settles the milestone from whatever lands at NERV_RECEIPT_PATH and counts anything but
+# "passed" as failed, so a dry run never writes there.
+if ((DRY_RUN && !REPAIR_RECEIPT)); then
+  RECEIPT="$STATE_DIR/receipt.dry-run.json"
+else
+  RECEIPT="${NERV_RECEIPT_PATH:-$STATE_DIR/receipt.json}"
+fi
 NERV_ROOT="${RELEASE_REPLACE_NERV_ROOT:-$HOME/.nerv}"
 TIMEOUT="${RELEASE_REPLACE_TIMEOUT:-120}"
 if [[ -z "${RELEASE_REPLACE_BIN:-}" ]]; then
@@ -104,10 +124,80 @@ try:
 except OSError:
     tail = []
 with open(out, "w", encoding="utf-8") as f:
-    json.dump({"release_id": rid, "milestone_id": mid, "version": ver, "sha": sha,
+    json.dump({"release_id": rid, "milestone_id": mid, "version": ver,
+               "candidate_sha": sha, "sha": sha,
                "status": status, "summary": summary, "rolled_back": rolled_back == "true",
                "error": err, "started_at": started, "finished_at": finished,
                "log_tail": "\n".join(tail)}, f, indent=2)
+    f.write("\n")
+'
+
+REPAIR_RECEIPT_PY='
+import json, re, sys
+(src, out, want_rid, want_mid, want_ver, want_sha, bin_ver_out, dry_run) = sys.argv[1:9]
+
+def fail(msg):
+    print(msg, file=sys.stderr)
+    sys.exit(1)
+
+try:
+    with open(src, encoding="utf-8") as f:
+        data = json.load(f)
+except (OSError, ValueError) as e:
+    fail(f"cannot read receipt {src}: {e}")
+
+if not isinstance(data, dict):
+    fail("receipt must be a JSON object")
+
+got_rid = str(data.get("release_id") or "").strip()
+if got_rid != want_rid:
+    fail(f"release_id mismatch: receipt has {got_rid!r}, want {want_rid!r}")
+
+got_mid = str(data.get("milestone_id") or "").strip()
+if got_mid != want_mid:
+    fail(f"milestone_id mismatch: receipt has {got_mid!r}, want {want_mid!r}")
+
+got_ver = str(data.get("version") or "").strip().lstrip("v")
+if got_ver != want_ver:
+    fail(f"version mismatch: receipt has {got_ver!r}, want {want_ver!r}")
+
+csha = str(data.get("candidate_sha") or "").strip()
+lsha = str(data.get("sha") or "").strip()
+if csha and lsha and csha.lower() != lsha.lower():
+    fail(f"receipt candidate_sha ({csha}) disagrees with sha ({lsha})")
+got_sha = csha or lsha
+if not got_sha or got_sha.lower() != want_sha.lower():
+    fail(f"candidate_sha mismatch: receipt has {got_sha!r}, want {want_sha!r}")
+
+status = str(data.get("status") or "").strip()
+if status not in ("succeeded", "passed"):
+    fail(f"receipt status {status!r} is not eligible for recovery (want succeeded or passed)")
+if data.get("rolled_back") is True:
+    fail("receipt indicates rollback; refusing recovery")
+if str(data.get("error") or "").strip():
+    fail("receipt contains an error; refusing recovery")
+
+line = bin_ver_out.strip()
+ver_tok = line[len("magi "):] if line.startswith("magi ") else line
+installed_ver = ver_tok.split()[0].lstrip("v") if ver_tok.split() else ""
+if installed_ver != want_ver:
+    fail(f"installed binary version mismatch: got {installed_ver!r}, want {want_ver!r}")
+
+m = re.search(r"\(commit\s+([0-9a-fA-F]{7,40})(?=[,\s\)])", line)
+if not m:
+    fail(f"installed binary --version lacks a valid commit SHA: {line!r}")
+installed_commit = m.group(1).lower()
+if not want_sha.lower().startswith(installed_commit):
+    fail(f"installed binary commit {installed_commit!r} does not match candidate_sha {want_sha!r}")
+
+if dry_run == "1":
+    sys.exit(0)
+
+data["candidate_sha"] = want_sha
+data["sha"] = want_sha
+data["status"] = "passed"
+with open(out, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2)
     f.write("\n")
 '
 
@@ -252,9 +342,44 @@ replace_copy() {
 }
 
 if ! take_lock; then
+  if ((REPAIR_RECEIPT)); then
+    log "repair-receipt: lock $LOCK held by pid $LOCK_HOLDER"
+    exit 3
+  fi
   finish 3 failed "not run: another release-replace run is in progress" "lock $LOCK held by pid $LOCK_HOLDER"
 fi
 trap 'rm -rf "$LOCK"' EXIT
+
+if ((REPAIR_RECEIPT)); then
+  if [[ ! -x "$RELEASE_REPLACE_BIN" ]]; then
+    log "repair-receipt failed: $RELEASE_REPLACE_BIN is not an executable"
+    exit 1
+  fi
+  if ! INSTALLED_OUT="$("$RELEASE_REPLACE_BIN" --version 2>/dev/null)" || [[ -z "$INSTALLED_OUT" ]]; then
+    log "repair-receipt failed: $RELEASE_REPLACE_BIN --version failed"
+    exit 1
+  fi
+  repair_dir="$(dirname "$RECEIPT")"
+  repair_tmp=""
+  if ((!DRY_RUN)); then
+    mkdir -p "$repair_dir"
+    repair_tmp="$(mktemp "$repair_dir/.receipt.XXXXXX")"
+  fi
+  repair_err=""
+  if ! repair_err="$(python3 -I -c "$REPAIR_RECEIPT_PY" "$RECEIPT" "${repair_tmp:-/dev/null}" \
+    "$NERV_RELEASE_ID" "$NERV_MILESTONE_ID" "$WANT" "$SHA" "$INSTALLED_OUT" "$DRY_RUN" 2>&1)"; then
+    [[ -n "$repair_tmp" ]] && rm -f "$repair_tmp"
+    log "repair-receipt failed for $RECEIPT: ${repair_err:-unknown error}"
+    exit 1
+  fi
+  if ((DRY_RUN)); then
+    log "repair-receipt (dry-run): verified $RECEIPT against $INSTALLED_OUT; would set candidate_sha=$SHA and status=passed"
+  else
+    mv -f "$repair_tmp" "$RECEIPT"
+    log "repair-receipt: updated $RECEIPT (candidate_sha=$SHA, status=passed) verified against $INSTALLED_OUT"
+  fi
+  exit 0
+fi
 
 mode=""
 if ((DRY_RUN)); then mode=" (dry-run)"; fi
@@ -373,4 +498,4 @@ fi
 if [[ -n "$FAILED" ]]; then
   finish 2 failed "$BINARY_NOTE; $DAEMON_NOTE" "$FAILED"
 fi
-finish 0 succeeded "$BINARY_NOTE; $DAEMON_NOTE"
+finish 0 passed "$BINARY_NOTE; $DAEMON_NOTE"

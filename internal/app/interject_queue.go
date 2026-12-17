@@ -232,6 +232,164 @@ func (a *App) consumeInterjectByID(ctx context.Context, sid session.SessionID, m
 	}
 }
 
+// consumeRedirectByID consumes the redirected interjection msgID AND retires every older
+// queued interjection sitting ahead of it in the queue (stale work from the abandoned
+// direction). Any entry queued AFTER msgID arrived later than the redirect and is kept.
+// Also retires previously folded stale IDs and resets council rejection accounting for the
+// new goal.
+func (a *App) consumeRedirectByID(ctx context.Context, sid session.SessionID, msgID string) {
+	a.mu.Lock()
+	st := a.stateLocked(sid)
+	q := st.pendingInterject
+	idx := -1
+	if msgID != "" {
+		for i, p := range q {
+			if p.MsgID == msgID {
+				idx = i
+				break
+			}
+		}
+	}
+	var stale []pendingInterjection
+	removed := false
+	if idx >= 0 {
+		removed = true
+		if idx > 0 {
+			stale = append(stale, q[:idx]...)
+		}
+		if idx+1 < len(q) {
+			rest := make([]pendingInterjection, len(q)-idx-1)
+			copy(rest, q[idx+1:])
+			st.pendingInterject = rest
+		} else {
+			st.pendingInterject = nil
+		}
+	}
+	if st.interjectNotes != nil {
+		delete(st.interjectNotes, msgID)
+		for _, p := range stale {
+			delete(st.interjectNotes, p.MsgID)
+		}
+	}
+	for _, p := range stale {
+		if p.MsgID != "" {
+			if st.interjectSeen == nil {
+				st.interjectSeen = map[string]bool{}
+			}
+			st.interjectSeen[p.MsgID] = true
+		}
+	}
+	// Anything folded into the abandoned task before this redirect is superseded too.
+	abandonedFolded := st.foldedInterject
+	st.foldedInterject = nil
+	for _, id := range abandonedFolded {
+		if id != "" {
+			if st.interjectSeen == nil {
+				st.interjectSeen = map[string]bool{}
+			}
+			st.interjectSeen[id] = true
+		}
+	}
+	// Prior council rejections belonged to the abandoned goal, not the redirected one.
+	st.councilRejects, st.councilNoProgress, st.councilRejectEpoch, st.councilUnjudged = 0, 0, 0, 0
+	a.mu.Unlock()
+
+	if removed {
+		a.recordDeferral(ctx, sid, msgID, true)
+	}
+	for _, p := range stale {
+		a.dropQueued(ctx, sid, p.MsgID)
+	}
+	for _, id := range abandonedFolded {
+		a.dropQueued(ctx, sid, id)
+	}
+}
+
+// pruneSupersededQueued drops stale queued entries that precede an explicit direction-change
+// or cancellation request in the batch, so they are neither resurfaced ahead of the redirect
+// nor coalesced into it.
+func (a *App) pruneSupersededQueued(ctx context.Context, sid session.SessionID, q []pendingInterjection) []pendingInterjection {
+	if len(q) <= 1 {
+		return q
+	}
+	lastRedirect := -1
+	for i := len(q) - 1; i >= 0; i-- {
+		if isExplicitRedirectIntent(q[i].Text) {
+			lastRedirect = i
+			break
+		}
+	}
+	if lastRedirect <= 0 {
+		return q
+	}
+	for _, p := range q[:lastRedirect] {
+		a.markInterjectSeen(sid, p.MsgID)
+		a.dropQueued(ctx, sid, p.MsgID)
+	}
+	return q[lastRedirect:]
+}
+
+// resolveRouteTargetForAction selects the queued target for a route_interjection action.
+// When idHint is provided, exact/suffix matching applies unchanged. When idHint is omitted
+// and multiple items are queued:
+//   - "redirect" targets the newest queued entry so an omitted id never redirects onto stale work.
+//   - "append" prefers the newest entry carrying an explicit redirect/cancel intent so it can be
+//     promoted to "redirect" rather than folding an older stale item first.
+//   - everything else keeps FIFO (resolveRouteTarget).
+func (a *App) resolveRouteTargetForAction(sid session.SessionID, action, idHint string) (msgID, text string) {
+	if strings.TrimSpace(idHint) != "" {
+		return a.resolveRouteTarget(sid, idHint)
+	}
+	a.mu.Lock()
+	q := a.stateLocked(sid).pendingInterject
+	if len(q) <= 1 {
+		a.mu.Unlock()
+		return a.resolveRouteTarget(sid, idHint)
+	}
+	switch action {
+	case "redirect":
+		last := q[len(q)-1]
+		a.mu.Unlock()
+		return last.MsgID, last.Text
+	case "append":
+		for i := len(q) - 1; i >= 0; i-- {
+			if isExplicitRedirectIntent(q[i].Text) {
+				p := q[i]
+				a.mu.Unlock()
+				return p.MsgID, p.Text
+			}
+		}
+	}
+	a.mu.Unlock()
+	return a.resolveRouteTarget(sid, idHint)
+}
+
+// pendingRedirectTask returns the redirected task text if a route_interjection signal in the
+// current step has already requested a redirect (or an append on an explicit redirect intent)
+// before applyToolControl drains turnControl on the next step.
+func (a *App) pendingRedirectTask(sid session.SessionID) string {
+	a.mu.Lock()
+	st, ok := a.stateIf(sid)
+	if !ok {
+		a.mu.Unlock()
+		return ""
+	}
+	route, routeID := st.turnControl.route, st.turnControl.routeID
+	a.mu.Unlock()
+	if route != "redirect" && route != "append" {
+		return ""
+	}
+	_, txt := a.resolveRouteTargetForAction(sid, route, routeID)
+	txt = strings.TrimSpace(txt)
+	if txt == "" {
+		return ""
+	}
+	if route == "redirect" || isExplicitRedirectIntent(txt) {
+		return txt
+	}
+	return ""
+}
+
 // resolveRouteTarget picks which queued interjection a route signal applies to. When the
 // orchestrator named a request (idHint — a full request id or a short suffix of one, as
 // surfaced by shortReqID), match it against the queued MsgIDs; otherwise fall back to the
@@ -533,21 +691,85 @@ func (a *App) reviewWaitingAtTurnStart(ctx context.Context, tc turnCtx, turnTask
 		return turnTask
 	}
 
-	// First, unconditionally: make every waiting message VISIBLE. This is the part that was
-	// missing outright and it costs nothing — noteInterjection stages an ephemeral note, and
-	// without one a queued message is masked out of the model's context (liveEvents drops
-	// deferred prompts) with nothing else naming it, so for the whole turn it does not exist.
-	// The note is what lets the model route it mid-turn instead of waiting for the boundary.
-	for _, p := range waiting {
-		a.noteInterjection(tc.s.ID, turnTask, p.MsgID, p.Text)
+	// If the newly seeded turn itself explicitly cancels/replaces prior work, retire older
+	// leftover entries (BoundarySeen) immediately so stale work from an earlier turn is never
+	// folded onto it.
+	if isExplicitRedirectIntent(turnTask) {
+		a.mu.Lock()
+		st := a.stateLocked(tc.s.ID)
+		var kept, dropped []pendingInterjection
+		for _, p := range st.pendingInterject {
+			if p.BoundarySeen {
+				dropped = append(dropped, p)
+				if st.interjectNotes != nil {
+					delete(st.interjectNotes, p.MsgID)
+				}
+				if p.MsgID != "" {
+					if st.interjectSeen == nil {
+						st.interjectSeen = map[string]bool{}
+					}
+					st.interjectSeen[p.MsgID] = true
+				}
+			} else {
+				kept = append(kept, p)
+			}
+		}
+		st.pendingInterject = kept
+		waiting = append([]pendingInterjection{}, kept...)
+		a.mu.Unlock()
+		for _, p := range dropped {
+			a.dropQueued(ctx, tc.s.ID, p.MsgID)
+		}
 	}
 
-	// Then, and only for LEFTOVERS, look again. This one spends a model call per message, so it
-	// is reserved for entries a finish boundary has already been past: two things change between
-	// one turn and the next and both can change the answer — the previous turn's result is in the
-	// transcript now, which can make an unanswerable question answerable, and a task is starting
-	// that the message may belong with. An entry the CURRENT turn's boundary has not reached yet
-	// is not a leftover and stays with that boundary.
+	// If a waiting entry explicitly cancels/replaces prior work, retire any older waiting
+	// entries sitting ahead of it before triaging leftovers so stale items are never folded first.
+	if len(waiting) > 1 {
+		lastRedirect := -1
+		for i := len(waiting) - 1; i >= 0; i-- {
+			if isExplicitRedirectIntent(waiting[i].Text) {
+				lastRedirect = i
+				break
+			}
+		}
+		if lastRedirect > 0 {
+			dropIDs := map[string]bool{}
+			var dropped []pendingInterjection
+			for _, p := range waiting[:lastRedirect] {
+				dropIDs[p.MsgID] = true
+				dropped = append(dropped, p)
+			}
+			a.mu.Lock()
+			st := a.stateLocked(tc.s.ID)
+			var kept []pendingInterjection
+			for _, p := range st.pendingInterject {
+				if dropIDs[p.MsgID] {
+					if st.interjectNotes != nil {
+						delete(st.interjectNotes, p.MsgID)
+					}
+					if p.MsgID != "" {
+						if st.interjectSeen == nil {
+							st.interjectSeen = map[string]bool{}
+						}
+						st.interjectSeen[p.MsgID] = true
+					}
+					continue
+				}
+				kept = append(kept, p)
+			}
+			st.pendingInterject = kept
+			waiting = append([]pendingInterjection{}, kept...)
+			a.mu.Unlock()
+			for _, p := range dropped {
+				a.dropQueued(ctx, tc.s.ID, p.MsgID)
+			}
+		}
+	}
+
+	// Look again at LEFTOVERS (entries a finish boundary has already been past). This spends
+	// a model call per message, so it is reserved for leftovers: the previous turn's result is
+	// now in the transcript and a new task is starting that the waiting message may answer,
+	// constrain, or replace.
 	for _, p := range waiting {
 		if !p.BoundarySeen || ctx.Err() != nil {
 			continue
@@ -560,6 +782,11 @@ func (a *App) reviewWaitingAtTurnStart(ctx context.Context, tc turnCtx, turnTask
 			// And say so on the record. Leaving the queue is invisible from outside this process;
 			// without this the bubble keeps its waiting glyph, pinned under its own answer.
 			a.sayAnsweredInline(ctx, tc.s.ID, p.MsgID)
+		case startRedirect:
+			// Replaces the task about to start and retires older stale queued entries.
+			if nt, changed := a.applyInterjectRoute(ctx, tc.s.ID, "redirect", turnTask, p.MsgID, p.Text, func() {}); changed {
+				turnTask = nt
+			}
 		case startFold:
 			// Folded into the task starting now. consumeInterjectByID inside applyInterjectRoute
 			// takes it off the queue, and noteFolded records it so the finish path can say on
@@ -569,9 +796,19 @@ func (a *App) reviewWaitingAtTurnStart(ctx context.Context, tc turnCtx, turnTask
 				a.noteFolded(tc.s.ID, p.MsgID)
 			}
 		default:
-			// Separate work: it keeps waiting, with the note above carrying it through this turn,
+			// Separate work: it keeps waiting, with the note below carrying it through this turn,
 			// and this turn's finish boundary gives it a turn of its own.
 		}
+	}
+
+	// Make every still-waiting message VISIBLE against the final turnTask (after any
+	// turn-start fold/redirect), so resolved/retired items never carry stale notes and
+	// surviving items can be routed mid-turn instead of being masked out silently.
+	a.mu.Lock()
+	remaining := append([]pendingInterjection{}, a.stateLocked(tc.s.ID).pendingInterject...)
+	a.mu.Unlock()
+	for _, p := range remaining {
+		a.noteInterjection(tc.s.ID, turnTask, p.MsgID, p.Text)
 	}
 	return turnTask
 }

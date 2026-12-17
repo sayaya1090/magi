@@ -77,6 +77,7 @@ func TestErrorFrameTypeIsRead(t *testing.T) {
 		{`{"error":{"type":"overloaded_error","message":"Overloaded"}}`, port.KindOverloaded, 0},
 		{`{"error":{"type":"rate_limit_error","message":"x","retry_after":7,"request_id":"req_9"}}`, port.KindRateLimit, 7 * time.Second},
 		{`{"error":{"message":"claude exited before answering"}}`, "", 0},
+		{`{"error":{"type":"delivery_uncertain","code":"delivery_uncertain","message":"agy exited after accepting"}}`, port.KindUnknown, 0},
 	} {
 		frame := tc.frame
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -99,5 +100,75 @@ func TestErrorFrameTypeIsRead(t *testing.T) {
 		if !ok || be.Kind != tc.want || be.RetryAfter != tc.after {
 			t.Errorf("%s: got %+v (%v)", frame, be, got)
 		}
+	}
+}
+
+// A structured authentication error envelope must be classified as non-retryable KindAuth even
+// when wrapped in HTTP 502, while an unknown 502 without a structured auth type stays KindOverloaded.
+func TestStructuredAuthRefusalOverrides502AndUnknown502StaysOverloaded(t *testing.T) {
+	cases := []struct {
+		name   string
+		status int
+		body   string
+		want   port.BackendErrorKind
+	}{
+		{
+			name:   "502_structured_auth_type",
+			status: http.StatusBadGateway,
+			body:   `{"error":{"type":"authentication_error","code":"auth_required","message":"sign in again"}}`,
+			want:   port.KindAuth,
+		},
+		{
+			name:   "502_unknown_session_died",
+			status: http.StatusBadGateway,
+			body:   `{"error":{"message":"agy did not take the message — the session died"}}`,
+			want:   port.KindOverloaded,
+		},
+		{
+			name:   "502_prose_mentioning_authentication_without_structured_type",
+			status: http.StatusBadGateway,
+			body:   `{"error":{"message":"proxy authentication proxy timeout"}}`,
+			want:   port.KindOverloaded,
+		},
+		{
+			name:   "401_auth_required",
+			status: http.StatusUnauthorized,
+			body:   `{"error":{"type":"authentication_error","code":"auth_required","message":"run agy auth login"}}`,
+			want:   port.KindAuth,
+		},
+		{
+			name:   "502_delivery_uncertain_stays_non_retryable",
+			status: http.StatusBadGateway,
+			body:   `{"error":{"type":"delivery_uncertain","code":"delivery_uncertain","message":"request may have been delivered"}}`,
+			want:   port.KindUnknown,
+		},
+		{
+			name:   "409_delivery_uncertain_stays_non_retryable",
+			status: http.StatusConflict,
+			body:   `{"error":{"type":"delivery_uncertain","code":"delivery_uncertain","message":"request may have been delivered"}}`,
+			want:   port.KindUnknown,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+			ch, err := New(srv.URL, "").StreamChat(context.Background(), port.ChatRequest{Model: "m"})
+			if err == nil {
+				for ev := range ch {
+					if ev.Type == port.ProviderError {
+						err = ev.Err
+					}
+				}
+			}
+			be, ok := port.AsBackendError(err)
+			if !ok || be.Kind != tc.want {
+				t.Fatalf("got %+v (%v), want kind %q", be, err, tc.want)
+			}
+		})
 	}
 }

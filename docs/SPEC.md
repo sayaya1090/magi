@@ -428,8 +428,11 @@ flowchart TD
 
 ## F-COMPACT — context compaction
 Rules:
-- R1 Auto-compaction when the context tokens exceed a threshold (a share of the model's window). The
-  share is `[limits] compact_ratio` (default 0.8).
+- R1 Auto-compaction runs against the usable input budget (effective model/provider window minus
+  output reserve). By default (`[limits] compact_ratio = 0.8`, `compact_max_tokens = 0`), cheap
+  tool-result elision starts at the soft threshold (`0.75 × compact_ratio`, 60%) and full
+  summarization runs only when post-elision context still exceeds the hard threshold (`compact_ratio`,
+  80%; explicit `compact_max_tokens > 0` sets an absolute cap, negative disables any absolute cap).
 - R2 Older messages are summarized and appended as a `compaction` event (the originals are kept).
 - R3 The context afterwards is the newest compaction summary plus everything after it. Detail the
   compaction shed is recovered with `recall_context`.
@@ -453,11 +456,11 @@ Rules:
 
 ```mermaid
 flowchart TD
-    O["context over [limits] compact_ratio<br/>of the window (default 0.8)"] --> T1["1. stub bulky tool results the assistant<br/>already narrated, newest first"]
-    T1 --> C1{"enough?"}
+    O["usable input (effective window minus output reserve)<br/>over soft threshold (0.75 × compact_ratio, default 60%)"] --> T1["1. stub bulky tool results the assistant<br/>already narrated, newest first"]
+    T1 --> C1{"under soft?"}
     C1 -->|"yes"| DONE["no summary written"]
     C1 -->|"no"| T2["2. stub READ-ONLY results (readOnlyHint),<br/>oldest first, newest three spared"]
-    T2 --> C2{"enough?"}
+    T2 --> C2{"under hard threshold<br/>(compact_ratio, default 80%)?"}
     C2 -->|"yes"| DONE
     C2 -->|"no"| T3["3. fold: keep a token tail (compact_keep, ≥ 6 events),<br/>append the new turns to the running brief"]
     T3 --> C3{"brief over a tenth<br/>of the budget?"}
@@ -693,8 +696,11 @@ Rules:
 - R20 **BLOCKED: a requirement proven impossible** (`councilCore`, `panelCloseAsk`,
   `created_inputs.go`). The walk marks each requirement SATISFIED, UNSATISFIED or BLOCKED; every
   item SATISFIED or BLOCKED is done. BLOCKED requires all five: the requirement depends on something
-  the task **presupposes** (never something it asked the agent to make, fix, install or run); a tool
-  result shows the absence; the search covered the whole workspace, name variants and obvious
+  the agent has no means left to produce or obtain here — something the task **presupposes**, another
+  person's input or decision, a permission this run withholds (make, fix, install or run is not BLOCKED
+  while the agent has the means; a tool result showing those means refused — a sandbox, permission or
+  authentication denial of any kind — or the run waiting on another person makes it BLOCKED whatever the
+  task verb; examples, not a closed list); a tool result shows the absence or refusal; the search covered the whole workspace, name variants and obvious
   alternatives; the report says plainly it was not done; nothing was invented to fill the gap. The
   closing call re-checks every BLOCKED item against the same conditions. Members may not order the
   agent to create something the task presupposes, and when a file the task names was absent from

@@ -582,3 +582,35 @@ func TestTheClosingCallRechecksBlockedAndCanEndOnIt(t *testing.T) {
 		}
 	}
 }
+
+// #253: the closing call follows the members rule. A close that continues can say what only the
+// person can supply; a close that accepts has nothing to hand them, so the field is dropped.
+func TestTheCloseCanSayOnlyThePersonCanSupplyIt(t *testing.T) {
+	if !strings.Contains(panelCloseAsk, `"needs_person"`) {
+		t.Fatal("the close is never asked for needs_person")
+	}
+	cl := closeOf(`{"rationale":"no token in the record","decision":"continue","feedback":"ask","needs_person":"the deploy token"}`)
+	if cl.Decision != council.Continue || cl.NeedsPerson != "the deploy token" {
+		t.Errorf("a continuing close lost its needs_person: %+v", cl)
+	}
+	if cl := closeOf(`{"rationale":"agreed","decision":"done","needs_person":"the deploy token"}`); cl.NeedsPerson != "" {
+		t.Errorf("an accepting close carried needs_person: %+v", cl)
+	}
+}
+
+// #253: BLOCKED is decided by whether the agent still has the means, not by the task verb. The old
+// text granted "a permission this run withholds" and then took it back with "anything the task asks
+// the agent to MAKE, FIX, INSTALL or RUN is never BLOCKED", so a sandbox refusal on a FIX task was
+// rejected round after round.
+func TestTheBlockedRuleHasNoVerbThatOverridesARefusal(t *testing.T) {
+	for name, prompt := range map[string]string{"councilCore": councilCore, "panelCloseAsk": panelCloseAsk} {
+		if strings.Contains(prompt, "is never BLOCKED") {
+			t.Errorf("%s still exempts a task verb from BLOCKED outright", name)
+		}
+	}
+	for _, want := range []string{"whatever the task verb", "not a closed"} {
+		if !strings.Contains(councilCore, want) {
+			t.Errorf("councilCore lacks %q", want)
+		}
+	}
+}

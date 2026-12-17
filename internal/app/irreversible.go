@@ -392,6 +392,9 @@ func councilSaysNo(advice string) bool {
 // re-anchored goal when there is one. Same two sources councilAdvice uses, and for the same reason
 // — a re-anchor masks its own prompt, so reading only the log would judge against a stale goal.
 func (a *App) gateTaskText(ctx context.Context, sid session.SessionID) (string, error) {
+	if redir := strings.TrimSpace(a.pendingRedirectTask(sid)); redir != "" {
+		return redir, nil
+	}
 	if live := strings.TrimSpace(a.turnTaskNow(sid)); live != "" {
 		return live, nil
 	}
@@ -407,5 +410,5 @@ func (a *App) gateTaskText(ctx context.Context, sid session.SessionID) (string, 
 	if err != nil {
 		return "", err
 	}
-	return lastUserPromptText(evs), nil
+	return lastUserPromptText(filterDeferredEvents(a.taskEvents(sid, evs), abandonedPromptIDs(evs))), nil
 }

@@ -800,6 +800,7 @@ func (a *App) startRun(ctx context.Context, sid session.SessionID) {
 					a.mu.Unlock()
 					bctx := context.WithoutCancel(runCtx)
 					q = a.dedupeInterjects(bctx, sid, q)
+					q = a.pruneSupersededQueued(bctx, sid, q)
 					// Off: fold the batch into its most recent member first, so the loop below runs
 					// over one item and decides once — the previous behaviour, without a second copy
 					// of the drain to keep in step with this one.

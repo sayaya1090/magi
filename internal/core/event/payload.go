@@ -123,11 +123,26 @@ type ResultElidedData struct {
 // agent can pull a topic's full detail back on demand (recall_context), instead
 // of the detail being lost the way a plain summary loses it.
 type CompactionData struct {
-	Summary         string         `json:"summary"`
-	ReplacesUpToSeq int64          `json:"replacesUpToSeq"`
-	TokensBefore    int            `json:"tokensBefore"`
-	TokensAfter     int            `json:"tokensAfter"`
-	Shards          []ContextShard `json:"shards,omitempty"`
+	Summary         string               `json:"summary"`
+	ReplacesUpToSeq int64                `json:"replacesUpToSeq"`
+	TokensBefore    int                  `json:"tokensBefore"`
+	TokensAfter     int                  `json:"tokensAfter"`
+	Shards          []ContextShard       `json:"shards,omitempty"`
+	Breakdown       *CompactionBreakdown `json:"breakdown,omitempty"`
+}
+
+// CompactionBreakdown attributes post-compaction context size across its four
+// contributors so repeated-compaction growth can be diagnosed beyond summary
+// length alone. Summary, RecallHint, Recent and Fixed are estimated in the same
+// ~4-bytes/token ruler as TokensAfter; BriefTokens and BriefCap use the
+// CJK-aware brief estimator compared against the running brief budget.
+type CompactionBreakdown struct {
+	Summary     int `json:"summary,omitempty"`
+	RecallHint  int `json:"recallHint,omitempty"`
+	Recent      int `json:"recent,omitempty"`
+	Fixed       int `json:"fixed,omitempty"`
+	BriefTokens int `json:"briefTokens,omitempty"`
+	BriefCap    int `json:"briefCap,omitempty"`
 }
 
 // SizeNote renders the size change as what it measured, in the one form both surfaces print.

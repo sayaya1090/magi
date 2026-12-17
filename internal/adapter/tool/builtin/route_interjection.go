@@ -52,7 +52,7 @@ func (RouteInterjection) Execute(ctx context.Context, raw json.RawMessage, env p
 	}
 	msg := map[string]string{
 		"queue":    "Interjection kept queued — it will run as its own turn after the current task. Continue the current task now.",
-		"redirect": "Redirecting: the queued request becomes your task now and the previous task is set aside. The no-progress count the old task ran up is cleared next step, so start on the new request without carrying it.",
+		"redirect": "Redirecting: the queued request becomes your task now and the previous task and any older queued requests are set aside. The no-progress count the old task ran up is cleared next step, so start on the new request without carrying it.",
 		"append":   "Appended: the queued request is folded into your current task — satisfy both before you declare it finished. The no-progress count is cleared next step.",
 		"answered": "Marked answered — it will stop being shown as pending. magi checks at the end of this turn that you actually said something after this call; if you said nothing, it goes back in the queue and runs as its own turn.",
 	}[action]

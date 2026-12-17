@@ -474,7 +474,7 @@ loop:
 				res.transient = ev.Err
 				break
 			}
-			a.emitErrorKind(ctx, sid, agentActor, ev.Err.Error(), recovered)
+			a.emitProviderError(ctx, sid, agentActor, ev.Err, recovered)
 			// A CUT stream is not a failed request. The reply arrived and then the connection
 			// ended without declaring an end, which makes what was recorded a prefix — the same
 			// fact finish_reason "length" states, reached by a dropped connection instead of a

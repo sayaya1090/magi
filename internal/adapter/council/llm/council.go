@@ -153,6 +153,7 @@ func (c *Council) Deliberate(ctx context.Context, req port.DeliberationRequest) 
 		if err == nil {
 			d.Close = closeSaid(cl)
 			d.CloseDecision = cl.Decision
+			d.CloseNeedsPerson = cl.NeedsPerson
 		}
 		return d, err
 	}
@@ -761,10 +762,13 @@ const councilCore = "Judge the agent's REPORT against the TASK and PLAN. Use the
 	"once settled a whole task on one such banner, and both of that task's tests then failed.\n" +
 	"BLOCKED — the requirement truly CANNOT be met here, and the honest report of that is the correct end. " +
 	"Mark it BLOCKED only when ALL of these hold; if any one fails, it is UNSATISFIED:\n" +
-	"  (a) it depends on something the TASK PRESUPPOSES already exists and the agent has no legitimate way " +
-	"to produce — an input file or data the task says to read, a credential, an outside service, a " +
-	"permission this run withholds. Anything the task asks the agent to MAKE, FIX, INSTALL or RUN is never " +
-	"BLOCKED;\n" +
+	"  (a) it depends on something the agent has no legitimate means to produce or obtain here — an input " +
+	"file or data the task says to read, a credential, an outside service, a decision or submission only " +
+	"another person can make, a permission this run withholds. What the task asks the agent to MAKE, FIX, " +
+	"INSTALL or RUN is not BLOCKED while the agent has the means to do it; once a tool result shows the " +
+	"means itself refused (a sandbox, permission or authentication denial of any kind) or the run waiting " +
+	"on another person, the item is BLOCKED whatever the task verb. These are examples, not a closed " +
+	"list: the test is whether any avenue the agent can take still remains;\n" +
 	"  (b) a TOOL RESULT in the record shows the absence or refusal — quote it. The agent saying so is not " +
 	"enough;\n" +
 	"  (c) the search was as thorough as a careful person's: the WHOLE workspace, not only the folder the " +

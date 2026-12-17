@@ -2,12 +2,14 @@ package lua
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -24,9 +26,13 @@ import (
 // Thinking arrives as reasoning_content, and usage (with cache reads) closes the stream.
 func TestAntigravityShimStreamsAndKeepsOneChildPerConversation(t *testing.T) {
 	testenv.NeedSymlink(t)
-	root, err := filepath.Abs(filepath.Join("..", "..", "..", "..", "plugins", "antigravity"))
-	if err != nil {
-		t.Fatal(err)
+	root := os.Getenv("MAGI_ANTIGRAVITY_PLUGIN_DIR")
+	if root == "" {
+		var err error
+		root, err = filepath.Abs(filepath.Join("..", "..", "..", "..", "plugins", "antigravity"))
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 	// The plugin lives outside the repository on purpose (.git/info/exclude) — where it is absent
 	// this test has nothing to measure and says so rather than failing.
@@ -181,4 +187,276 @@ func TestAntigravityShimStreamsAndKeepsOneChildPerConversation(t *testing.T) {
 	if !strings.Contains(all9, `"name":"list_slides"`) {
 		t.Fatalf("oversized history dropped the newest user request (CALLME):\n%s", all9)
 	}
+}
+
+// TestAntigravityShimAuthFailureExitClassificationAndRecovery exercises the real Antigravity
+// plugin against a controllable fake `agy` binary across confirmed auth failures, mid-write
+// exits, pre-response EOFs, delivery-uncertain exits, auth-gate suppression, and recovery.
+func TestAntigravityShimAuthFailureExitClassificationAndRecovery(t *testing.T) {
+	root := os.Getenv("MAGI_ANTIGRAVITY_PLUGIN_DIR")
+	if root == "" {
+		var err error
+		root, err = filepath.Abs(filepath.Join("..", "..", "..", "..", "plugins", "antigravity"))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	manifest, err := os.ReadFile(filepath.Join(root, "plugin.toml"))
+	if err != nil {
+		t.Skipf("plugins/antigravity is not checked out here: %v", err)
+	}
+	initLua, err := os.ReadFile(filepath.Join(root, "init.lua"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tmp := t.TempDir()
+	modeFile := filepath.Join(tmp, "mode")
+	spawnFile := filepath.Join(tmp, "spawns")
+	modelsOKFile := filepath.Join(tmp, "models_ok")
+	bin := filepath.Join(tmp, "bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	secrets := []string{
+		"sk-shimcanary999999",
+		"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJzaGltIn0.c2hpbXNpZw",
+		"CANARY_RAW_STDERR_SECRET_263",
+		"alice-secret-login@example.invalid",
+	}
+
+	fakeScript := fmt.Sprintf(`#!/bin/bash
+case " $* " in
+  *" --version "*) echo "fake-agy 0.0"; exit 0;;
+  *" models "*)
+    if [[ -f %q ]]; then
+      printf 'gemini\tGemini 3.8 Flash (High)\n'
+      exit 0
+    fi
+    echo "keychain lookup timed out; non-interactive login unavailable %s" 1>&2
+    exit 41
+    ;;
+esac
+echo x >> %q
+mode=$(cat %q 2>/dev/null || echo ok)
+case "$mode" in
+  auth_immediate)
+    echo "keychain lookup timed out; automatic authentication failed; non-interactive login unavailable; token=%s Bearer %s %s %s" 1>&2
+    exit 41
+    ;;
+  auth_midwrite)
+    sleep 0.05
+    echo "oauth login required; keychain denied %s %s" 1>&2
+    exit 42
+    ;;
+  unknown_midwrite)
+    echo "CANARY_RAW_STDERR_SECRET_263 broken worker" 1>&2
+    exit 7
+    ;;
+  unknown_eof)
+    echo '{"event":"init","conversation_id":"c1","init":{"cwd":"/","tools":[]}}'
+    echo "CANARY_RAW_STDERR_SECRET_263 unexpected disconnect" 1>&2
+    exit 3
+    ;;
+  after_accept_eof)
+    echo '{"event":"init","conversation_id":"c1","init":{"cwd":"/","tools":[]}}'
+    IFS= read -r _line
+    echo '{"event":"step_update","step_update":{"conversation_id":"c1","step_index":0,"state":"DONE","step_type":"user_input"}}'
+    echo "CANARY_RAW_STDERR_SECRET_263 died after accepting" 1>&2
+    exit 9
+    ;;
+  auth_eof)
+    echo '{"event":"init","conversation_id":"c1","init":{"cwd":"/","tools":[]}}'
+    IFS= read -r _line
+    sleep 0.05
+    echo "authentication expired; please sign in %s %s" 1>&2
+    exit 43
+    ;;
+  ok)
+    echo '{"event":"init","conversation_id":"c1","init":{"cwd":"/","tools":[]}}'
+    while IFS= read -r _line; do
+      echo '{"event":"step_update","step_update":{"conversation_id":"c1","step_index":0,"state":"DONE","step_type":"user_input"}}'
+      echo '{"event":"step_update","step_update":{"conversation_id":"c1","step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"recovered_ok"}}'
+      echo '{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","response":"recovered_ok","num_turns":1,"usage":{"input_tokens":5,"output_tokens":2,"cache_read_tokens":0}}}'
+    done
+    ;;
+esac
+`, modelsOKFile, secrets[2], spawnFile, modeFile, secrets[0], secrets[1], secrets[2], secrets[3], secrets[0], secrets[2], secrets[1], secrets[2])
+
+	if err := os.WriteFile(filepath.Join(bin, "agy"), []byte(fakeScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(modelsOKFile, []byte("1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	var logMu sync.Mutex
+	var logBuf strings.Builder
+	h := NewHostWithConfig(HostConfig{
+		Runtime: RuntimeInfo{Workdir: t.TempDir()},
+		BaseReg: &stubBaseReg{},
+		PluginConfigs: map[string]map[string]any{
+			"antigravity": {
+				"defer_to_claude":   false,
+				"model":             "Gemini 3.8 Flash (High)",
+				"auth_cooldown_sec": 30,
+			},
+		},
+		Logf: func(s string) {
+			logMu.Lock()
+			logBuf.WriteString(s + "\n")
+			logMu.Unlock()
+		},
+	})
+	dir := writePlugin(t, string(manifest), string(initLua))
+	if _, err := h.Load(context.Background(), dir); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	defer func() { _ = h.Unload("antigravity") }()
+
+	getLogs := func() string {
+		logMu.Lock()
+		defer logMu.Unlock()
+		return logBuf.String()
+	}
+	var port int
+	for _, line := range strings.Split(getLogs(), "\n") {
+		if i := strings.Index(line, "shim on 127.0.0.1:"); i >= 0 {
+			fmt.Sscanf(line[i:], "shim on 127.0.0.1:%d", &port)
+		}
+	}
+	if port == 0 {
+		t.Fatalf("shim did not start; logs:\n%s", getLogs())
+	}
+	compURL := fmt.Sprintf("http://127.0.0.1:%d/v1/chat/completions", port)
+	prefillURL := fmt.Sprintf("http://127.0.0.1:%d/v1/prefill", port)
+
+	setMode := func(m string) {
+		t.Helper()
+		if err := os.WriteFile(modeFile, []byte(m), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	spawns := func() int {
+		b, err := os.ReadFile(spawnFile)
+		if err != nil {
+			return 0
+		}
+		return strings.Count(string(b), "x")
+	}
+	resetSpawns := func() {
+		_ = os.Remove(spawnFile)
+	}
+	post := func(u, body string) (int, string) {
+		t.Helper()
+		resp, err := http.Post(u, "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("POST %s: %v", u, err)
+		}
+		defer resp.Body.Close()
+		b, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("read body: %v", err)
+		}
+		return resp.StatusCode, string(b)
+	}
+	assertNoSecrets := func(where, text string) {
+		t.Helper()
+		for _, sec := range secrets {
+			if strings.Contains(text, sec) {
+				t.Fatalf("secret %q leaked in %s: %s", sec, where, text)
+			}
+		}
+	}
+	smallReq := `{"model":"Gemini 3.8 Flash (High)","messages":[{"role":"user","content":"hi"}]}`
+	bigReq := fmt.Sprintf(`{"model":"Gemini 3.8 Flash (High)","messages":[{"role":"user","content":%q}]}`, strings.Repeat("a", 300000))
+
+	// 1. Immediate auth failure on startup -> auth error (not 502), user action hint, no secret leak.
+	resetSpawns()
+	setMode("auth_immediate")
+	st, body := post(compURL, smallReq)
+	if st != 401 && !(st == 200 && strings.Contains(body, `"authentication_error"`)) {
+		t.Fatalf("immediate auth failure: status=%d body=%s", st, body)
+	}
+	if !strings.Contains(body, `"authentication_error"`) || !strings.Contains(body, `"auth_required"`) || !strings.Contains(body, "/antigravity-login") {
+		t.Fatalf("expected structured auth error with action hint, got: %s", body)
+	}
+	assertNoSecrets("immediate_auth_body", body)
+	if n := spawns(); n != 1 {
+		t.Fatalf("expected 1 child spawn on initial auth failure, got %d", n)
+	}
+
+	// 2. Repeated requests (completions + prefill) during cooldown must NOT spawn new children.
+	for i := 0; i < 3; i++ {
+		st2, body2 := post(compURL, smallReq)
+		if st2 != 401 || !strings.Contains(body2, `"authentication_error"`) {
+			t.Fatalf("gated request %d: status=%d body=%s", i, st2, body2)
+		}
+	}
+	stP, bodyP := post(prefillURL, smallReq)
+	if stP != 401 || !strings.Contains(bodyP, `"authentication_error"`) {
+		t.Fatalf("gated prefill: status=%d body=%s", stP, bodyP)
+	}
+	if n := spawns(); n != 1 {
+		t.Fatalf("auth cooldown gate must suppress repeat child spawns: got %d, want 1", n)
+	}
+
+	// 3. After auth recovery (/antigravity-login succeeds), new request executes normally.
+	setMode("ok")
+	if msg, ok, err := h.RunCommand("s1", "antigravity-login", nil); err != nil || !ok || strings.Contains(msg, "not signed in") {
+		t.Fatalf("antigravity-login recovery failed: msg=%q ok=%v err=%v", msg, ok, err)
+	}
+	st3, body3 := post(compURL, smallReq)
+	if st3 != 200 || !strings.Contains(body3, "recovered_ok") {
+		t.Fatalf("expected recovery after login, status=%d body=%s", st3, body3)
+	}
+	if n := spawns(); n != 2 {
+		t.Fatalf("expected 1 new spawn after recovery (total 2), got %d", n)
+	}
+
+	// 4. Mid-write auth failure on large payload -> 401 auth error, exit status 42, no leak.
+	resetSpawns()
+	setMode("auth_midwrite")
+	st4, body4 := post(compURL, bigReq)
+	if st4 != 401 || !strings.Contains(body4, `"authentication_error"`) || !strings.Contains(body4, "exit status 42") {
+		t.Fatalf("mid-write auth failure: status=%d body=%s", st4, body4)
+	}
+	assertNoSecrets("midwrite_auth_body", body4)
+	// Clear auth gate via /antigravity-login for the next sub-scenario.
+	_, _, _ = h.RunCommand("s1", "antigravity-login", nil)
+
+	// 5. Unknown mid-write broken pipe -> 502 (NOT auth), exit status 7, no stderr leak, does NOT trip auth gate.
+	setMode("unknown_midwrite")
+	st5, body5 := post(compURL, bigReq)
+	if st5 != 502 || strings.Contains(body5, `"authentication_error"`) || !strings.Contains(body5, "exit status 7") {
+		t.Fatalf("unknown mid-write should stay retryable 502 with exit status 7, got status=%d body=%s", st5, body5)
+	}
+	assertNoSecrets("unknown_midwrite_body", body5)
+
+	// 6. Unknown EOF before acceptance -> retryable "exited before answering (exit status 3)", NOT auth, NOT delivery_uncertain.
+	setMode("unknown_eof")
+	st6, body6 := post(compURL, smallReq)
+	if st6 != 200 || !strings.Contains(body6, "agy exited before answering (exit status 3)") || strings.Contains(body6, `"authentication_error"`) || strings.Contains(body6, "delivery_uncertain") {
+		t.Fatalf("unknown pre-response EOF misclassified: status=%d body=%s", st6, body6)
+	}
+	assertNoSecrets("unknown_eof_body", body6)
+
+	// 7. Exit after user_input acceptance -> delivery_uncertain (prevents duplicate execution).
+	setMode("after_accept_eof")
+	st7, body7 := post(compURL, smallReq)
+	if st7 != 200 || !strings.Contains(body7, `"delivery_uncertain"`) || !strings.Contains(body7, "exit status 9") {
+		t.Fatalf("post-acceptance exit must emit delivery_uncertain: status=%d body=%s", st7, body7)
+	}
+	assertNoSecrets("after_accept_body", body7)
+
+	// 8. Auth failure after write (pre-response EOF with auth stderr) -> SSE authentication_error, trips gate.
+	setMode("auth_eof")
+	st8, body8 := post(compURL, smallReq)
+	if st8 != 200 || !strings.Contains(body8, `"authentication_error"`) || !strings.Contains(body8, "exit status 43") {
+		t.Fatalf("auth EOF must emit authentication_error: status=%d body=%s", st8, body8)
+	}
+	assertNoSecrets("auth_eof_body", body8)
+	assertNoSecrets("plugin_logs", getLogs())
 }

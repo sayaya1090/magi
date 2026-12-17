@@ -645,8 +645,13 @@ func (c *Client) consume(ctx context.Context, cancel context.CancelFunc, body io
 			if message == "" {
 				message = "backend reported an error"
 			}
+			errType := chunk.Error.Type + " " + strings.Trim(string(chunk.Error.Code), `"`)
+			kind := kindForType(errType)
+			if kind == "" && strings.Contains(strings.ToLower(errType), "delivery_uncertain") {
+				kind = port.KindUnknown
+			}
 			apiErr = &port.BackendError{
-				Kind:       kindForType(chunk.Error.Type + " " + strings.Trim(string(chunk.Error.Code), `"`)),
+				Kind:       kind,
 				RetryAfter: time.Duration(chunk.Error.RetryAfter * float64(time.Second)),
 				RequestID:  clipID(chunk.Error.RequestID),
 				Cause:      fmt.Errorf("provider stream: %s", message),
@@ -793,9 +798,32 @@ func parseRetryAfterRaw(v string) time.Duration {
 	return 0
 }
 
+// structuredErrorKind reads only explicit JSON error.type/error.code fields so free-form
+// prose in a 5xx response body cannot be misclassified as a permanent auth refusal.
+func structuredErrorKind(body string) (port.BackendErrorKind, bool) {
+	var env struct {
+		Error *struct {
+			Type string          `json:"type"`
+			Code json.RawMessage `json:"code"`
+		} `json:"error"`
+	}
+	if json.Unmarshal([]byte(body), &env) != nil || env.Error == nil {
+		return "", false
+	}
+	combined := env.Error.Type + " " + strings.Trim(string(env.Error.Code), `"`)
+	if strings.Contains(strings.ToLower(combined), "delivery_uncertain") {
+		return port.KindUnknown, true
+	}
+	k := kindForType(combined)
+	return k, k != ""
+}
+
 // kindForStatus reads an HTTP refusal into the common kinds. 429 is two things — a rate window
 // that clears in seconds, an exhausted quota that does not — and only the body tells them apart.
 func kindForStatus(status int, body string) port.BackendErrorKind {
+	if k, ok := structuredErrorKind(body); ok && (k == port.KindQuota || k == port.KindContextOverflow || k == port.KindAuth || k == port.KindUnknown) {
+		return k
+	}
 	if k := kindForType(body); k == port.KindQuota || k == port.KindContextOverflow {
 		return k
 	}
@@ -831,7 +859,7 @@ func kindForType(t string) port.BackendErrorKind {
 		return port.KindRateLimit
 	case strings.Contains(t, "overloaded"):
 		return port.KindOverloaded
-	case strings.Contains(t, "authentication") || strings.Contains(t, "invalid_api_key"):
+	case strings.Contains(t, "authentication") || strings.Contains(t, "invalid_api_key") || strings.Contains(t, "auth_required") || strings.Contains(t, "unauthenticated"):
 		return port.KindAuth
 	case strings.Contains(t, "permission"):
 		return port.KindPermission
