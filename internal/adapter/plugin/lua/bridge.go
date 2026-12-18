@@ -1609,9 +1609,9 @@ func (p *plugin) bridgeAnalyzeAsync(L *lua.LState) int {
 	}
 	ctx, cancel := context.WithTimeout(p.spawnCtx(), analyzeTimeout)
 	p.cancelAnalysis = cancel
-	p.host.evBusy.Add(1)
+	p.host.beginEvent()
 	go func() {
-		defer p.host.evBusy.Done()
+		defer p.host.endEvent()
 		defer cancel()
 		out, metrics, err := p.runAnalysis(ctx, request)
 		p.mu.Lock()

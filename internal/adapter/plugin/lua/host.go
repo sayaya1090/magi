@@ -143,9 +143,11 @@ type Host struct {
 	// run a slow magi.analyze sidecar without holding up the turn — and per-
 	// plugin handler order is preserved. Overflow drops the event (observation
 	// is best-effort, never back-pressure on the conversation).
-	evOnce  sync.Once
-	evQueue chan firedEvent
-	evBusy  sync.WaitGroup // outstanding queued/running observation events (DrainEvents)
+	evOnce    sync.Once
+	evQueue   chan firedEvent
+	evMu      sync.Mutex
+	evPending int           // outstanding queued/running observation events (DrainEvents)
+	evIdle    chan struct{} // closed and cleared when evPending drops to 0
 
 	// Idle detection. A plugin that registers an "idle" handler gets one call
 	// per quiet period: no user prompt and no turn in flight for idleAfter.
@@ -355,15 +357,15 @@ func (h *Host) enqueueObservation(event string, payload map[string]string, done 
 				if ev.done != nil {
 					close(ev.done)
 				}
-				h.evBusy.Done()
+				h.endEvent()
 			}
 		}()
 	})
-	h.evBusy.Add(1)
+	h.beginEvent()
 	select {
 	case h.evQueue <- firedEvent{name: event, payload: payload, done: done}:
 	default:
-		h.evBusy.Done()
+		h.endEvent()
 		if done != nil {
 			close(done)
 		}
@@ -429,16 +431,44 @@ func (h *Host) ensureIdleWatch() {
 	})
 }
 
+func (h *Host) beginEvent() {
+	h.evMu.Lock()
+	h.evPending++
+	h.evMu.Unlock()
+}
+
+func (h *Host) endEvent() {
+	h.evMu.Lock()
+	h.evPending--
+	if h.evPending == 0 && h.evIdle != nil {
+		close(h.evIdle)
+		h.evIdle = nil
+	}
+	h.evMu.Unlock()
+}
+
 // DrainEvents waits (up to timeout) for queued observation events to finish.
 // A headless one-shot run exits right after its turn — without a drain the
 // process dies before an observer's sidecar analysis lands, so nothing is ever
 // captured outside the TUI. Call before shutdown.
 func (h *Host) DrainEvents(timeout time.Duration) {
-	done := make(chan struct{})
-	go func() { h.evBusy.Wait(); close(done) }()
+	h.evMu.Lock()
+	if h.evPending == 0 {
+		h.evMu.Unlock()
+		return
+	}
+	ch := h.evIdle
+	if ch == nil {
+		ch = make(chan struct{})
+		h.evIdle = ch
+	}
+	h.evMu.Unlock()
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 	select {
-	case <-done:
-	case <-time.After(timeout):
+	case <-ch:
+	case <-timer.C:
 		h.logf("plugin events: drain timed out — an observation may be lost")
 	}
 }

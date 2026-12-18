@@ -183,3 +183,74 @@ func TestAnalyzeFailurePaths(t *testing.T) {
 		t.Fatalf("analyzer error not surfaced: %q", log3.String())
 	}
 }
+
+type blockingAnalyzer struct {
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (b *blockingAnalyzer) Analyze(_ context.Context, _, _, _ string) (string, error) {
+	b.once.Do(func() { close(b.started) })
+	<-b.release
+	return "ok", nil
+}
+
+// DrainEvents returning on timeout must not leave behind a WaitGroup waiter that
+// races with subsequent FireEventWith calls once the blocked handler finishes.
+func TestDrainEventsTimeoutFollowedByConcurrentFireHasNoRace(t *testing.T) {
+	log := &syncLog{}
+	blocker := &blockingAnalyzer{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	h := NewHostWithConfig(HostConfig{
+		ToolSink: builtin.NewRegistry(),
+		Analyzer: blocker,
+		Logf:     log.logf,
+	})
+	dir := writePlugin(t,
+		`name="obs_drain"`+"\n"+`capabilities=["tool", "analyze"]`,
+		`magi.on("user_message", function(ev)
+			if ev.text == "block" then
+				magi.analyze{text="hold"}
+			end
+			magi.log("handled:" .. ev.text)
+		end)`,
+	)
+	if _, err := h.Load(context.Background(), dir); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	h.FireEventWith("user_message", map[string]string{"session": "s", "text": "block"})
+	select {
+	case <-blocker.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("blocked handler never started")
+	}
+
+	// Force multiple overlapping DrainEvents timeouts while the event worker is busy.
+	var timeoutWG sync.WaitGroup
+	for i := 0; i < 3; i++ {
+		timeoutWG.Add(1)
+		go func() {
+			defer timeoutWG.Done()
+			h.DrainEvents(15 * time.Millisecond)
+		}()
+	}
+	timeoutWG.Wait()
+	if !strings.Contains(log.String(), "drain timed out") {
+		t.Fatalf("expected drain timeout log, got:\n%s", log.String())
+	}
+
+	// Unblock the handler concurrently with firing fresh events and draining again.
+	close(blocker.release)
+	for i := 0; i < 10; i++ {
+		h.FireEventWith("user_message", map[string]string{"session": "s", "text": "after"})
+	}
+	h.DrainEvents(3 * time.Second)
+
+	if !strings.Contains(log.String(), "handled:block") || !strings.Contains(log.String(), "handled:after") {
+		t.Fatalf("expected blocked and follow-up events to complete, got:\n%s", log.String())
+	}
+}
