@@ -258,7 +258,7 @@ func (a *App) maybeCompact(ctx context.Context, s session.Session, agent AgentSp
 		specs := a.sessionToolSpecs(s.ID, agent)
 		available := contextToolNames(specs)
 		recallOK := a.recallAllowed(specs, available)
-		allowText = recallOK && available["dummy_plug"]
+		allowText = recallOK
 		allowMCP = recallOK
 		if allowText || allowMCP {
 			previews = make(resultPreviews)
@@ -743,6 +743,7 @@ func (a *App) compactNowHeld(ctx context.Context, s session.Session, agent Agent
 	}
 	a.resetMemoryDelivery(s.ID)
 	a.activateTools(s.ID, []string{"recall_context"})
+	a.gcOutputDictAfterCompaction(s.ID, evs, compaction)
 	tokensBefore, tokensAfter := compaction.TokensBefore, compaction.TokensAfter
 	// And say what it cost. The numbers are the ones the fact carries, so the line and the record
 	// cannot disagree — and "what did I just lose" is the question somebody has when they see the

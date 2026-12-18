@@ -903,13 +903,18 @@ func (a *App) executeToolLive(ctx context.Context, s session.Session, agent Agen
 	if err != nil {
 		resultEmitted = true
 		rawErr := []byte(err.Error())
-		cappedErr := capToolResult(rawErr)
+		rawErrJSON, _ := json.Marshal(err.Error())
+		cappedErrJSON := a.capAndStoreToolResult(sid, tc.Name, tc.CallID, rawErrJSON)
 		var digest string
-		if !bytes.Equal(rawErr, cappedErr) {
+		if !bytes.Equal(rawErrJSON, cappedErrJSON) {
 			sum := sha256.Sum256(rawErr)
 			digest = fmt.Sprintf("%x", sum)
 		}
-		c, _ := json.Marshal(string(cappedErr))
+		var errText string
+		if json.Unmarshal(cappedErrJSON, &errText) != nil {
+			errText = string(cappedErrJSON)
+		}
+		c, _ := json.Marshal(errText)
 		a.appendPart(ctx, sid, actor, toolMsgID, session.RoleTool, session.Part{
 			ID:   "p_" + newID(),
 			Kind: session.PartToolResult,
@@ -957,7 +962,7 @@ func (a *App) executeToolLive(ctx context.Context, s session.Session, agent Agen
 	// a result that's still in the recent, un-compacted window). Truncate the raw output here,
 	// before diagnostics are appended, so the agent is told to narrow its read/command.
 	rawContent := res.Content
-	res.Content = capToolResult(res.Content)
+	res.Content = a.capAndStoreToolResult(sid, tc.Name, tc.CallID, res.Content)
 	if !bytes.Equal(rawContent, res.Content) {
 		sum := sha256.Sum256(rawContent)
 		res.ContentSHA256 = fmt.Sprintf("%x", sum)
