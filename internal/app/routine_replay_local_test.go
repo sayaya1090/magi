@@ -275,7 +275,11 @@ func replaySessionEvents(t *testing.T, events []event.Event, readOnlyTools map[s
 		_ = json.Unmarshal(rawDiag, &diagState)
 	}
 	var savings map[string]struct{ Steps int }
-	if rawSave, ok := state["routine_saving:"+wdHash]; ok {
+	saveKey := "routine_saving:" + wdHash
+	savePart := filepath.Join(data, "plugin-data", "dummy-plug.json.d", fmt.Sprintf("%x.json", sha256.Sum256([]byte(saveKey))))
+	if rawSave, err := os.ReadFile(savePart); err == nil {
+		_ = json.Unmarshal(rawSave, &savings)
+	} else if rawSave, ok := state[saveKey]; ok {
 		_ = json.Unmarshal(rawSave, &savings)
 	}
 	if savings == nil {

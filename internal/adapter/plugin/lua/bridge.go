@@ -100,6 +100,10 @@ func installBridge(p *plugin) {
 	L.SetField(t, "scoped_line_exists", L.NewFunction(p.bridgeScopedLineExists))
 	L.SetField(t, "with_explore_comparison", L.NewFunction(p.bridgeExploreComparison))
 	L.SetField(t, "write_file", L.NewFunction(p.bridgeWriteFile))
+	L.SetField(t, "repo_read_file", L.NewFunction(p.bridgeRepoReadFile))
+	L.SetField(t, "repo_write_file", L.NewFunction(p.bridgeRepoWriteFile))
+	L.SetField(t, "repo_list_files", L.NewFunction(p.bridgeRepoListFiles))
+	L.SetField(t, "repo_remove_file", L.NewFunction(p.bridgeRepoRemoveFile))
 	L.SetField(t, "repository_id", L.NewFunction(p.bridgeRepositoryID))
 	L.SetField(t, "script_template", L.NewFunction(p.bridgeScriptTemplate))
 	L.SetField(t, "workdir", L.NewFunction(p.bridgeWorkdir))
@@ -140,6 +144,7 @@ func installBridge(p *plugin) {
 	// Plugin custom settings: read [plugins.<name>], persist own values.
 	L.SetField(t, "store_get", L.NewFunction(p.bridgeStoreGet))
 	L.SetField(t, "store_set", L.NewFunction(p.bridgeStoreSet))
+	L.SetField(t, "store_update", L.NewFunction(p.bridgeStoreUpdate))
 	L.SetField(t, "store_prune_fields", L.NewFunction(p.bridgeStorePruneFields))
 	L.SetField(t, "store_compare_exchange", L.NewFunction(p.bridgeStoreCompareExchange))
 	// User config.toml access (dotted keys), gated by config:read/write permissions.
