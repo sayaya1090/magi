@@ -256,7 +256,7 @@ type ToolObservation struct {
 	Background            bool // this result acknowledges launch; the work may still be running
 }
 
-var observedRef = regexp.MustCompile(`\b[[:xdigit:]]{7,64}\b`)
+var observedRef = regexp.MustCompile(`\b(?:[[:xdigit:]]{7,64}|[A-Za-z][A-Za-z0-9_./-]{2,62}[0-9][A-Za-z0-9_./-]*)\b`)
 
 // Keep only bounded, workspace-scoped digests. A reference already supplied in
 // this call is not evidence that a later consumer learned it from this output.
@@ -264,13 +264,40 @@ func observedCallRefs(workdir string, args, output json.RawMessage) (string, str
 	seen := map[string]bool{}
 	collect := func(text string) string {
 		var ids []string
-		for _, v := range observedRef.FindAllString(text[:min(len(text), 32768)], 96) {
-			if seen[v] {
-				continue
+		add := func(v string) {
+			if len(v) < 4 || len(v) > 200 || strings.HasPrefix(v, "-") || seen[v] || len(ids) >= 96 {
+				return
 			}
 			seen[v] = true
 			digest := sha256.Sum256([]byte(workdir + "\x00result reference\x00" + v))
 			ids = append(ids, fmt.Sprintf("%x", digest[:10]))
+		}
+		var parsed any
+		if trimmed := strings.TrimSpace(text); (strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[")) && json.Unmarshal([]byte(trimmed), &parsed) == nil {
+			var walk func(any, int)
+			walk = func(v any, depth int) {
+				if depth > 6 || len(ids) >= 96 {
+					return
+				}
+				switch x := v.(type) {
+				case string:
+					if !strings.ContainsAny(x, " \t\r\n") {
+						add(x)
+					}
+				case []any:
+					for i := 0; i < len(x) && i < 32; i++ {
+						walk(x[i], depth+1)
+					}
+				case map[string]any:
+					for _, val := range x {
+						walk(val, depth+1)
+					}
+				}
+			}
+			walk(parsed, 0)
+		}
+		for _, v := range observedRef.FindAllString(text[:min(len(text), 32768)], 96) {
+			add(v)
 		}
 		return strings.Join(ids, " ")
 	}
@@ -1073,7 +1100,7 @@ func (a *App) executeToolLive(ctx context.Context, s session.Session, agent Agen
 	}); ok {
 		observation.ElapsedMS = time.Since(observationStart).Milliseconds()
 		observation.ResultBytes = len(res.Content)
-		if tc.Name == "bash" && !res.IsError && !res.Background {
+		if !res.IsError && !res.Background {
 			observation.InputRefs, observation.OutputRefs = observedCallRefs(s.Workdir, tc.Args, res.Content)
 		}
 		observation.RoutineRole = port.ToolMetaOf(tool).RoutineRole

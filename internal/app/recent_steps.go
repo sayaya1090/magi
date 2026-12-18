@@ -47,6 +47,15 @@ func (a *App) RecentToolSteps(ctx context.Context, workdir string, sessions int)
 		if len(steps) > recentStepsPerSession {
 			steps = steps[len(steps)-recentStepsPerSession:]
 		}
+		if a.tools != nil {
+			for i := range steps {
+				if tool, ok := a.tools.Get(steps[i].Name); ok {
+					if ro, ok := tool.(port.ReadOnlyTool); ok && ro.ReadOnly() {
+						steps[i].ReadOnly = true
+					}
+				}
+			}
+		}
 		out = append(out, port.SessionSteps{Session: string(m.ID), Steps: steps})
 	}
 	return out, nil
