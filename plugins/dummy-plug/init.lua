@@ -512,6 +512,64 @@ end
 -- path. Nothing here needs Engram or a model.
 local TRACE_KEEP, SHAPES_KEEP, RUNS_KEEP = 300, 500, 30
 
+-- Argument-free candidate and drop diagnostics for replay evaluation.
+-- Never stores raw arguments, prompt text, file paths or tool outputs.
+local DIAG = {}
+function DIAG.key() return "routine_diagnostics:" .. magi.sha256(magi.workdir()) end
+function DIAG.record(entry)
+  if type(entry) ~= "table" or magi.workdir() == "" then return end
+  local key = DIAG.key()
+  local state = stored(key)
+  state.order = type(state.order) == "table" and state.order or {}
+  state.entries = type(state.entries) == "table" and state.entries or {}
+  local tag = entry.boundary or "clean"
+  local id = entry.id or magi.sha256(magi.json_encode({
+    entry.kind or "", entry.tools or {}, entry.edges or {}, tag
+  })):sub(1, 20)
+  local prev = state.entries[id]
+  if not prev then
+    state.order[#state.order + 1] = id
+    prev = {
+      id = id,
+      kind = entry.kind,
+      tools = entry.tools,
+      edges = entry.edges,
+      occurrences = 0,
+      saved_round_trips = 0,
+      required_inputs = 0,
+      unbound_args = 0,
+      skipped_explorations = 0,
+    }
+    state.entries[id] = prev
+  end
+  -- Never downgrade a saved candidate back to a drop reason on re-scan.
+  if prev.status ~= "saved" or entry.status == "saved" then
+    prev.status = entry.status
+    prev.reason = entry.status == "saved" and nil or entry.reason
+    if entry.routine then prev.routine = entry.routine end
+  end
+  if entry.occurrences then
+    if entry.occurrences > (prev.occurrences or 0) then prev.occurrences = entry.occurrences end
+  else
+    prev.occurrences = (prev.occurrences or 0) + 1
+  end
+  if entry.saved_round_trips and entry.saved_round_trips > (prev.saved_round_trips or 0) then
+    prev.saved_round_trips = entry.saved_round_trips
+  end
+  if entry.required_inputs ~= nil then prev.required_inputs = entry.required_inputs end
+  if entry.unbound_args and entry.unbound_args > (prev.unbound_args or 0) then
+    prev.unbound_args = entry.unbound_args
+  end
+  if entry.skipped_explorations and entry.skipped_explorations > (prev.skipped_explorations or 0) then
+    prev.skipped_explorations = entry.skipped_explorations
+  end
+  while #state.order > 128 do
+    local old = table.remove(state.order, 1)
+    state.entries[old] = nil
+  end
+  magi.store_set(key, state)
+end
+
 local function trace_key(sid) return "routine_trace:" .. tostring(sid) end
 
 local function load_trace(sid)
@@ -1911,6 +1969,12 @@ local function note_repeats(sid)
     shapes[workspace_key], changed = seen, true
     if seen.read_successes == 2 then
       save_repeated_readers("t" .. key:sub(1, 8), calls, table.concat(tools, parallel and ", " or ">"), sid, parallel, calls[1].task_context or RV.topic(RV.prompts[sid],seen.common_terms), seen.common_terms)
+      if has_routine_file("auto-t" .. key:sub(1, 8)) then
+        local saved_rt = parallel and 0 or math.max(0, (RV.steps(calls) or #calls) - 1)
+        DIAG.record({ kind = parallel and "parallel" or "stretch", tools = tools, status = "saved",
+          routine = "auto-t" .. key:sub(1, 8), occurrences = seen.read_successes,
+          saved_round_trips = saved_rt, required_inputs = #calls })
+      end
     end
     if seen.read_successes>=2 and not parallel then RV.refine("auto-t"..key:sub(1,8),seen,sid) end
   end
@@ -1938,6 +2002,13 @@ local function note_repeats(sid)
       if not c.ok or not AUTO_READERS[c.tool] then readers = false end
       if c.tool ~= "read" and c.tool ~= "list" and c.tool ~= "glob" then opening = false end
       tl[#tl + 1] = c.tool
+    end
+    if not fits and #s >= 2 and #s <= 12 then
+      DIAG.record({ kind = "stretch", tools = tl, status = "dropped", reason = "not_callable", boundary = "not_callable",
+        saved_round_trips = math.max(0, (RV.steps(s) or #s) - 1), required_inputs = #s })
+    elseif fits and opening and #s >= 2 and #s <= 12 then
+      DIAG.record({ kind = "stretch", tools = tl, status = "dropped", reason = "opening_reads", boundary = "opening_reads",
+        saved_round_trips = math.max(0, (RV.steps(s) or #s) - 1), required_inputs = #s })
     end
     if fits and not opening then
       local key = magi.sha256(table.concat(tl, "\n")):sub(1, 12)
@@ -2651,6 +2722,7 @@ end)
 magi.on("turn_finished", function(ev)
   if type(ev) ~= "table" or type(ev.session) ~= "string" or ev.session == "" then return end
   note_repeats(ev.session)
+  if RV.review_dataflow then pcall(RV.review_dataflow, ev.session) end
   RV.prompts[ev.session] = nil
 end)
 
@@ -3100,8 +3172,18 @@ end
 -- (line and field near the top, or right after a fixed word). Seen twice with different values, the pair
 -- becomes a two-step routine that saves the model response in between. Only hashes are stored.
 do
-  local LK = { TOOLS = { read = true, grep = true, glob = true, list = true, bash = true }, PH = "{{value}}" }
-  LK.EXTRACT = [[local function extract(text, rule)
+  local LK = { PH = "{{value}}" }
+  LK.EXTRACT = [=[local function extract(text, rule)
+  if rule.json_path then
+    local ok, cur = pcall(json_decode, text or "")
+    if not ok or type(cur) ~= "table" then return nil end
+    for _, seg in ipairs(rule.json_path) do
+      if type(cur) ~= "table" then return nil end
+      cur = cur[seg]
+    end
+    if type(cur) == "string" or type(cur) == "number" then return tostring(cur) end
+    return nil
+  end
   if rule.pattern then
     local ok, v = pcall(string.match, text or "", rule.pattern)
     return ok and v or nil
@@ -3117,9 +3199,96 @@ do
     end
   end
 end
-]]
+]=]
+  LK.BIND = [=[local function bind_arg(args, path, ph, value, shell)
+  local cur = args
+  for i = 1, #path - 1 do cur = cur[path[i]] end
+  local k = path[#path]
+  local s = cur[k]
+  local pos = assert(s:find(ph, 1, true), "missing placeholder")
+  if shell then
+    local single = s:sub(1, pos - 1) .. "{{value}}" .. s:sub(pos + #ph)
+    cur[k] = assert(bind_shell_operand(single, value))
+  else
+    cur[k] = s:sub(1, pos - 1) .. value .. s:sub(pos + #ph)
+  end
+end
+]=]
+  local function safe_json_key(k)
+    if type(k) ~= "string" or #k == 0 or #k > 40 then return false end
+    if not k:match("^[%a_][%w_%-]*$") then return false end
+    if #k >= 7 and k:match("^[%x%-]+$") then return false end
+    return true
+  end
+  local function is_array(t)
+    if type(t) ~= "table" then return false end
+    local n, count = #t, 0
+    for k in pairs(t) do
+      count = count + 1
+      if type(k) ~= "number" or k < 1 or k > n or k % 1 ~= 0 then return false end
+    end
+    return n > 0 and count == n
+  end
+  local function deep_copy(v, depth)
+    depth = depth or 0
+    if type(v) ~= "table" or depth > 10 then return v end
+    local out = {}
+    for k, x in pairs(v) do out[k] = deep_copy(x, depth + 1) end
+    return out
+  end
+  local function has_token_in_output(text, tok)
+    if type(text) ~= "string" then return false end
+    local pos = 1
+    while true do
+      local s, e = text:find(tok, pos, true)
+      if not s then return false end
+      local before = s == 1 or text:sub(s - 1, s - 1):match("[%s\"':,=%[%{%(]") ~= nil
+      local after = e == #text or text:sub(e + 1, e + 1):match("[%s\"':,%]%}%)%.]") ~= nil
+      if before and after then return true end
+      pos = s + 1
+    end
+  end
+  local function is_read_only_step(st)
+    return READ_ONLY[st.name] == true or st.read_only == true
+  end
+  local function rule_label(rule)
+    if not rule then return "?" end
+    if rule.json_path then
+      local parts = { "$" }
+      for _, seg in ipairs(rule.json_path) do
+        if type(seg) == "number" then parts[#parts + 1] = "[" .. seg .. "]"
+        else parts[#parts + 1] = "." .. seg end
+      end
+      return table.concat(parts)
+    elseif rule.line and rule.field then
+      return "L" .. rule.line .. ".F" .. rule.field
+    elseif rule.after then
+      return "after:" .. rule.after
+    elseif rule.pattern then
+      return "pattern"
+    end
+    return "?"
+  end
+  local function path_label(path)
+    local parts = {}
+    for _, seg in ipairs(path or {}) do
+      if type(seg) == "number" then parts[#parts + 1] = "[" .. seg .. "]"
+      else parts[#parts + 1] = (#parts > 0 and "." or "") .. tostring(seg) end
+    end
+    return table.concat(parts)
+  end
   -- The same reading the routine script does (LK.EXTRACT), for checking a proposed rule here.
   function LK.extract(text, rule)
+    if rule.json_path then
+      local ok, cur = pcall(magi.json_decode, text or "")
+      if not ok or type(cur) ~= "table" then return nil end
+      for _, seg in ipairs(rule.json_path) do
+        if type(cur) ~= "table" then return nil end
+        cur = cur[seg]
+      end
+      if type(cur) == "string" or type(cur) == "number" then return tostring(cur) end
+      return nil
+    end
     if rule.pattern then
       local ok, v = pcall(string.match, text or "", rule.pattern)
       return ok and v or nil
@@ -3134,6 +3303,49 @@ end
         for k = 1, #fs - 1 do if fs[k] == rule.after then return fs[k + 1] end end
       end
     end
+  end
+  function LK.json_rule(text, value)
+    if type(text) ~= "string" then return nil, false end
+    local lead = text:match("^%s*(.)")
+    if lead ~= "{" and lead ~= "[" then return nil, false end
+    local ok, parsed = pcall(magi.json_decode, text)
+    if not ok or type(parsed) ~= "table" then return nil, false end
+    local matches, visited = {}, 0
+    local function walk(cur, path, depth)
+      if visited >= 256 or depth > 6 or #matches > 1 then return end
+      visited = visited + 1
+      if type(cur) == "string" or type(cur) == "number" then
+        if tostring(cur) == value and #path > 0 then
+          local copy = {}
+          for i = 1, #path do copy[i] = path[i] end
+          matches[#matches + 1] = copy
+        end
+        return
+      end
+      if type(cur) ~= "table" then return end
+      if is_array(cur) then
+        for i = 1, math.min(#cur, 32) do
+          path[#path + 1] = i
+          walk(cur[i], path, depth + 1)
+          path[#path] = nil
+          if #matches > 1 then return end
+        end
+      else
+        local keys = {}
+        for k in pairs(cur) do if safe_json_key(k) then keys[#keys + 1] = k end end
+        table.sort(keys)
+        for _, k in ipairs(keys) do
+          path[#path + 1] = k
+          walk(cur[k], path, depth + 1)
+          path[#path] = nil
+          if #matches > 1 then return end
+        end
+      end
+    end
+    walk(parsed, {}, 0)
+    if #matches == 1 then return { json_path = matches[1] }, false end
+    if #matches > 1 then return nil, true end
+    return nil, false
   end
   -- No fixed spot fits: ask the model for a rule, from the results it was taken from. Kept only if it
   -- reads every observed value back exactly; a failure, refusal or malformed answer is dropped.
@@ -3180,7 +3392,106 @@ end
       end
     end
   end
-  -- The second call's arguments with the value as a placeholder; the value must be one whole token of one field.
+  local function collect_arg_leaves(val, path, out, depth)
+    if #out >= 64 or depth > 6 then return end
+    if type(val) == "string" then
+      out[#out + 1] = { path = path, value = val }
+    elseif type(val) == "table" then
+      if is_array(val) then
+        for i = 1, math.min(#val, 32) do
+          local p = {}
+          for j = 1, #path do p[j] = path[j] end
+          p[#p + 1] = i
+          collect_arg_leaves(val[i], p, out, depth + 1)
+        end
+      else
+        local keys = {}
+        for k in pairs(val) do if safe_json_key(k) then keys[#keys + 1] = k end end
+        table.sort(keys)
+        for _, k in ipairs(keys) do
+          local p = {}
+          for j = 1, #path do p[j] = path[j] end
+          p[#p + 1] = k
+          collect_arg_leaves(val[k], p, out, depth + 1)
+        end
+      end
+    end
+  end
+  local function collect_leaf_hashes(val, prefix, out, depth)
+    if depth > 6 then return end
+    if type(val) == "table" then
+      if is_array(val) then
+        for i = 1, math.min(#val, 32) do
+          collect_leaf_hashes(val[i], prefix .. "[" .. i .. "]", out, depth + 1)
+        end
+      else
+        local keys = {}
+        for k in pairs(val) do keys[#keys + 1] = tostring(k) end
+        table.sort(keys)
+        for _, k in ipairs(keys) do
+          collect_leaf_hashes(val[k], prefix .. "." .. k, out, depth + 1)
+        end
+      end
+    elseif val ~= nil then
+      out[prefix] = magi.sha256(type(val) .. ":" .. tostring(val)):sub(1, 16)
+    end
+  end
+  local function leaf_tokens(s)
+    local out = {}
+    if type(s) ~= "string" then return out end
+    if #s >= 4 and #s <= 200 and s:match("%w") and not s:match("^%-") then
+      if not s:find("%s") then
+        out[1] = { tok = s, start = 1, stop = #s + 1, whole = true }
+        return out
+      end
+      if #s <= 120 then
+        out[#out + 1] = { tok = s, start = 1, stop = #s + 1, whole = true }
+      end
+    end
+    for start, tok, stop in s:gmatch("()(%S+)()") do
+      if #tok >= 4 and #tok <= 200 and tok:match("%w") and not tok:match("^%-") then
+        out[#out + 1] = { tok = tok, start = start, stop = stop, whole = false }
+      end
+    end
+    return out
+  end
+  local function bind_bash_all(cmd_tmpl, bindings)
+    if magi.platform() == "windows" or type(cmd_tmpl) ~= "string" then return nil end
+    local cur = cmd_tmpl
+    for _, b in ipairs(bindings) do
+      local pos = cur:find(b.ph, 1, true)
+      if not pos then return nil end
+      local single = cur:sub(1, pos - 1) .. LK.PH .. cur:sub(pos + #b.ph)
+      cur = magi.bind_shell_operand(single, b.value)
+      if not cur then return nil end
+    end
+    return cur
+  end
+  local function apply_node_template(args, edges)
+    local tmpl = deep_copy(args)
+    local by_path = {}
+    for idx, e in ipairs(edges) do
+      local pk = path_label(e.arg_path)
+      by_path[pk] = by_path[pk] or { path = e.arg_path, items = {} }
+      by_path[pk].items[#by_path[pk].items + 1] = { idx = idx, e = e }
+    end
+    for _, group in pairs(by_path) do
+      table.sort(group.items, function(x, y) return x.e.start > y.e.start end)
+      local cur = tmpl
+      for i = 1, #group.path - 1 do cur = cur[group.path[i]] end
+      local k = group.path[#group.path]
+      local s = cur[k]
+      if type(s) ~= "string" then return nil end
+      for _, item in ipairs(group.items) do
+        local ph = item.e.ph
+        if s:find(ph, 1, true) then return nil end
+        s = s:sub(1, item.e.start - 1) .. ph .. s:sub(item.e.stop)
+      end
+      cur[k] = s
+    end
+    return tmpl
+  end
+  -- Single-placeholder template helper retained for legacy LK.ask / LK.save compatibility.
   function LK.template(args, value)
     local key, out, hits = nil, {}, 0
     for k, v in pairs(args) do
@@ -3197,55 +3508,6 @@ end
     end
     if hits == 1 then return key, out end
   end
-  function LK.candidates(steps)
-    local found = {}
-    for j, b in ipairs(steps) do
-      if LK.TOOLS[b.name] and type(b.args) == "table" and not b.pending and not b.failed then
-        local said = {}
-        for i = 1, j - 1 do
-          if steps[i].turn == b.turn then said[#said + 1] = magi.json_encode(steps[i].args or {}) end
-        end
-        local done = false
-        for _, v in pairs(b.args) do
-          if done or type(v) ~= "string" then goto next_field end
-          for tok in v:gmatch("%S+") do
-            if done then break end
-            if #tok >= 4 and #tok <= 200 and tok:match("%w") and not tok:match("^%-") then
-              local known = false
-              for _, text in ipairs(said) do if text:find(tok, 1, true) then known = true; break end end
-              if not known then
-                for i = j - 1, math.max(1,j-12), -1 do
-                  local a = steps[i]
-                  if a.turn ~= b.turn or a.failed or a.pending then break end
-                  -- Only skip independent lookups. Never remove a possible
-                  -- side effect or cross an unfinished response.
-                  if not LK.TOOLS[a.name] or type(a.output)~="string" then break end
-                  if a.output:find(tok,1,true) then
-                    if not a.response or not b.response or a.response == b.response
-                      or (a.result_order or 0) <= 0 or a.result_order >= (b.call_order or 0) then break end
-                    local rule = LK.position(a.output, tok)
-                    local key, tmpl = LK.template(b.args, tok)
-                    if rule and LK.extract(a.output, rule) ~= tok then rule = nil end
-                    if key and b.name == "bash" and (key ~= "command" or magi.platform()=="windows"
-                      or not magi.bind_shell_operand(tmpl.command, tok)) then key = nil end
-                    if key and (rule or a.output:find(tok, 1, true)) then
-                      found[#found + 1] = { a = a, b = b, rule = rule, key = key, tmpl = tmpl, value = tok,
-                        output = a.output }
-                      done = true
-                    end
-                    break
-                  elseif a.name=="bash" or not a.response or a.response==b.response
-                      or (a.result_order or 0)<=0 or a.result_order>=(b.call_order or 0) then break end
-                end
-              end
-            end
-          end
-          ::next_field::
-        end
-      end
-    end
-    return found
-  end
   function LK.script(c)
     local bind = c.b.name == "bash" and 'args.command = assert(bind_shell_operand(s, value))'
       or ("args[" .. string.format("%q", c.key) .. "] = s:sub(1, i - 1) .. value .. s:sub(i + " .. #LK.PH .. ")")
@@ -3258,7 +3520,7 @@ end
       bind .. "\n" ..
       "print(first)\nprint(assert(call_tool(" .. string.format("%q", c.b.name) .. ", args)))"
   end
-  function LK.save(c, sig, occ)
+  function LK.save(c, sig, occ, skipped)
     local name = "link-" .. sig:sub(1, 12)
     local script = LK.script(c)
     local tools = { c.a.name }
@@ -3275,7 +3537,8 @@ end
     end
     local ok, got = pcall(magi.json_decode, replay[2].args)
     if not ok or magi.json_encode(got) ~= magi.json_encode(expected) then return end
-    local where = c.rule.line and ("line " .. c.rule.line .. " field " .. c.rule.field)
+    local where = c.rule.json_path and ("JSON field " .. rule_label(c.rule))
+      or c.rule.line and ("line " .. c.rule.line .. " field " .. c.rule.field)
       or c.rule.after and ("the token after " .. c.rule.after) or "the match of a pattern"
     local def = { script = script, tools = tools, inputs = '{"type":"object","properties":{}}',
       purpose = "Runs " .. c.a.name .. ", takes " .. where .. " of its result and passes it to " .. c.b.name .. "." }
@@ -3283,149 +3546,726 @@ end
       def, "result value reused v2 " .. sig:sub(1, 20), "passed: the second call received the value", false, false, true)
     if not path then return end
     RV.record(name, {{tool=c.a.name, response=c.a.response}, {tool=c.b.name, response=c.b.response}}, nil, occ)
+    DIAG.record({ kind = "dataflow", tools = { c.a.name, c.b.name },
+      edges = { "1:" .. rule_label(c.rule) .. "->2:" .. c.key }, status = "saved", routine = name,
+      occurrences = occ, saved_round_trips = 1, required_inputs = 0, skipped_explorations = skipped or 0 })
     magi.log("[routine] saved " .. path .. "; it takes an argument from the previous result")
     return true
   end
-  -- Compile a path through the observed result graph. Every edge must
-  -- reproduce the entire next argument object, including non-varying fields.
-  function LK.chain(edges, samples, lookup)
-    local root=edges[1].a
-    local labels, tools, calls, seen={root.name},{root.name},{{tool=root.name,response=root.response}},{[root.name]=true}
-    local program={LK.EXTRACT, "local result=assert(call_tool("..string.format("%q",root.name)..",input.start))"}
-    local fixtures, expected, identity={}, {}, {}
-    for i,c in ipairs(edges) do
-      if not c.rule or LK.extract(c.output,c.rule)~=c.value then return end
-      local target=c.b.name
-      local args={}
-      for k,v in pairs(c.b.args) do args[k]=v end
-      if target=="bash" then
-        args.command=magi.bind_shell_operand(c.tmpl.command,c.value)
-        if not args.command then return end
+  local function distinct_responses(nodes)
+    local seen, n = {}, 0
+    for _, st in ipairs(nodes) do
+      local r = st.response
+      if r and r ~= "" and not seen[r] then seen[r], n = true, n + 1 end
+    end
+    return n
+  end
+  local function compile_dag(obs, varying_roots)
+    local nodes = obs.nodes
+    local tools, seen_tools, program = {}, {}, { LK.EXTRACT, LK.BIND, "local results = {}" }
+    local incoming = {}
+    for i = 1, #nodes do incoming[i] = {} end
+    for _, e in ipairs(obs.edges) do incoming[e.to][#incoming[e.to] + 1] = e end
+    local props, required = {}, {}
+    local root_keys = {}
+    local var_list = {}
+    for i = 1, #nodes do
+      if #incoming[i] == 0 and varying_roots[i] then var_list[#var_list + 1] = i end
+    end
+    for idx, node_i in ipairs(var_list) do
+      local key = #var_list == 1 and "start" or ("start" .. idx)
+      root_keys[node_i] = key
+      props[key] = { type = "object", description = "Arguments for the initial " .. nodes[node_i].name .. " call" }
+      required[#required + 1] = key
+    end
+    for i, st in ipairs(nodes) do
+      if not seen_tools[st.name] then seen_tools[st.name] = true; tools[#tools + 1] = st.name end
+      local inc = incoming[i]
+      if #inc == 0 then
+        if root_keys[i] then
+          program[#program + 1] = string.format("results[%d] = assert(call_tool(%q, input.%s))", i, st.name, root_keys[i])
+        else
+          program[#program + 1] = string.format("results[%d] = assert(call_tool(%q, json_decode(%q)))", i, st.name, magi.json_encode(st.args or {}))
+        end
+      else
+        local tmpl = obs.templates[i]
+        local block = { "do", string.format("  local args = json_decode(%q)", magi.json_encode(tmpl)) }
+        for _, e in ipairs(inc) do
+          block[#block + 1] = string.format(
+            "  local v = assert(extract(results[%d], json_decode(%q)), %q)",
+            e.from, magi.json_encode(e.rule), "missing result field at step " .. i)
+          block[#block + 1] = string.format(
+            "  bind_arg(args, json_decode(%q), %q, v, %s)",
+            magi.json_encode(e.arg_path), e.ph, st.name == "bash" and "true" or "false")
+        end
+        block[#block + 1] = string.format("  results[%d] = assert(call_tool(%q, args))", i, st.name)
+        block[#block + 1] = "end"
+        program[#program + 1] = table.concat(block, "\n")
       end
-      expected[i]=magi.json_encode(args)
-      fixtures[i]={tool=c.a.name,text=c.output,contains=i==1 and magi.json_encode(root.args) or expected[i-1]}
-      local put=target=="bash" and "args.command=assert(bind_shell_operand(s,value))"
-        or "args[key]=s:sub(1,pos-1)..value..s:sub(pos+"..#LK.PH..")"
-      program[#program+1]=string.format([=[
-do
-  local value=assert(extract(result,json_decode(%q)),"missing result field at step %d")
-  local args,key=json_decode(%q),%q
-  local s=args[key]
-  local pos=assert(s:find(%q,1,true))
-  %s
-  result=assert(call_tool(%q,args))
-end]=],magi.json_encode(c.rule),i,magi.json_encode(c.tmpl),c.key,LK.PH,put,target)
-      labels[#labels+1]=target
-      calls[#calls+1]={tool=target,response=c.b.response}
-      if not seen[target] then tools[#tools+1]=target;seen[target]=true end
-      identity[i]=magi.sha256(c.value)
     end
-    program[#program+1]="print(result)"
-    local script=table.concat(program,"\n")
-    if #script>16000 then return end
-    local sig=magi.sha256(script)
-    local name="flow-"..sig:sub(1,16)
-    if lookup then
-      local ok,r=pcall(load_routine,name)
-      if ok and r and not r.status and r.script==script and r.source=="verified result path "..sig:sub(1,16)
-        and stored(context_key(name)).digest==r.file_sha256 then return name end
-      return
+    program[#program + 1] = "print(results[" .. #nodes .. "])"
+    table.sort(tools)
+    local script = table.concat(program, "\n")
+    local schema = { type = "object", properties = props }
+    if #required > 0 then schema.required = required end
+    return script, tools, schema, root_keys, #required
+  end
+  local function verify_dag_replay(script, tools, root_keys, sample)
+    local nodes = sample.nodes
+    local incoming = {}
+    for i = 1, #nodes do incoming[i] = {} end
+    for _, e in ipairs(sample.edges) do incoming[e.to][#incoming[e.to] + 1] = e end
+    local seed_input = {}
+    local expected_json = {}
+    local fixtures = {}
+    for i, st in ipairs(nodes) do
+      local inc = incoming[i]
+      local exp = deep_copy(st.args or {})
+      if #inc > 0 and st.name == "bash" then
+        local bindings = {}
+        for _, e in ipairs(inc) do bindings[#bindings + 1] = { ph = e.ph, value = e.value } end
+        exp.command = bind_bash_all(sample.templates[i].command, bindings)
+        if not exp.command then return false end
+      end
+      expected_json[i] = magi.json_encode(exp)
+      if root_keys[i] then seed_input[root_keys[i]] = st.args or {} end
+      if i < #nodes then
+        fixtures[#fixtures + 1] = { tool = st.name, text = st.output or "", contains = expected_json[i] }
+      end
     end
-    if has_routine_file(name) then return end
-    local seed="local input={start=json_decode("..string.format("%q",magi.json_encode(root.args))..")}\n"
-    local _,err,replay=magi.run_script(seed..script,{dry=true,tools=tools,fixtures=fixtures})
-    if err or not replay or #replay~=#labels then return end
-    for i,encoded in ipairs(expected) do
-      if replay[i+1].tool~=labels[i+1] or magi.json_encode(magi.json_decode(replay[i+1].args))~=encoded then return end
+    local seed = "local input = json_decode(" .. string.format("%q", magi.json_encode(seed_input)) .. ")\n"
+    local _, err, replay = magi.run_script(seed .. script, { dry = true, tools = tools, fixtures = fixtures })
+    if err or type(replay) ~= "table" or #replay ~= #nodes then return false end
+    for i = 1, #nodes do
+      if replay[i].tool ~= nodes[i].name then return false end
+      local ok, got = pcall(magi.json_decode, replay[i].args)
+      if not ok or magi.json_encode(got) ~= expected_json[i] then return false end
     end
-    local prior=samples[sig]
-    samples[sig]=identity
-    if not prior then return end
-    for i,v in ipairs(identity) do if prior[i]==v then return end end
-    local def={script=script,tools=tools,inputs=magi.json_encode({type="object",required={"start"},
-      properties={start={type="object",description="Arguments for the initial "..root.name.." call"}}})}
-    -- Compose overlapping, verified paths at their shared tool. Recompile
-    -- from the observed edges, never execute a child script by name.
-    local description="Follow result fields from "..table.concat(labels," to ").." and return the final result"
-    if #edges>=4 then
-      for cut=2,#edges-2 do
-        local left=LK.chain({unpack(edges,1,cut)},samples,true)
-        local right=left and LK.chain({unpack(edges,cut+1)},samples,true)
+    return true
+  end
+  local function slice_linear_obs(obs, from_i, to_i)
+    local nodes, templates, edges, labels = {}, {}, {}, {}
+    for i = from_i, to_i do
+      local ni = i - from_i + 1
+      nodes[ni] = obs.nodes[i]
+      if i > from_i then templates[ni] = obs.templates[i] end
+    end
+    for _, e in ipairs(obs.edges) do
+      if e.from >= from_i and e.to <= to_i then
+        local ne = { from = e.from - from_i + 1, to = e.to - from_i + 1, rule = e.rule, arg_path = e.arg_path, ph = e.ph, value = e.value }
+        edges[#edges + 1] = ne
+        labels[#labels + 1] = ne.from .. ":" .. rule_label(ne.rule) .. "->" .. ne.to .. ":" .. path_label(ne.arg_path)
+      end
+    end
+    return { nodes = nodes, templates = templates, edges = edges, edge_labels = labels }
+  end
+  local function lookup_flow_name(obs, varying_roots)
+    local script = compile_dag(obs, varying_roots)
+    if #script > 16000 then return nil end
+    local sig = magi.sha256(script)
+    local name = "flow-" .. sig:sub(1, 16)
+    local ok, r = pcall(load_routine, name)
+    if ok and r and not r.status and r.script == script and r.source == "verified result path " .. sig:sub(1, 16)
+      and stored(context_key(name)).digest == r.file_sha256 then return name end
+    return nil
+  end
+  local function save_dag(obs, peer_obs, varying_roots, occ_count)
+    local script, tools, schema, root_keys, req_inputs = compile_dag(obs, varying_roots)
+    if #script > 16000 then return nil, "script_too_large", req_inputs end
+    local sig = magi.sha256(script)
+    local name = "flow-" .. sig:sub(1, 16)
+    if has_routine_file(name) then return name, nil, req_inputs end
+    if not verify_dag_replay(script, tools, root_keys, obs) or not verify_dag_replay(script, tools, root_keys, peer_obs) then
+      return nil, "dry_replay_failed", req_inputs
+    end
+    local labels, calls = {}, {}
+    for i, st in ipairs(obs.nodes) do
+      labels[i] = st.name
+      calls[i] = { tool = st.name, response = st.response }
+    end
+    local description = "Follow result fields from " .. table.concat(labels, " to ") .. " and return the final result"
+    local def = { script = script, tools = tools, inputs = magi.json_encode(schema) }
+    -- Compose overlapping verified linear paths at their shared tool.
+    local linear = #obs.edges == #obs.nodes - 1
+    if linear then
+      for i, e in ipairs(obs.edges) do if e.from ~= i or e.to ~= i + 1 then linear = false; break end end
+    end
+    if linear and #obs.edges >= 4 then
+      for cut = 2, #obs.edges - 2 do
+        local left_sub = slice_linear_obs(obs, 1, cut + 1)
+        local right_sub = slice_linear_obs(obs, cut + 1, #obs.nodes)
+        local left = lookup_flow_name(left_sub, { [1] = true })
+        local right = left and lookup_flow_name(right_sub, { [1] = true })
         if right then
-          def.purpose="Combines "..left.." and "..right.." at a shared "..labels[cut+1].." call. Only the final result is printed."
-          description="Follow "..#labels.." linked calls from "..labels[1].." to "..labels[#labels].." with one starting input"
+          def.purpose = "Combines " .. left .. " and " .. right .. " at a shared " .. labels[cut + 1] .. " call. Only the final result is printed."
+          description = "Follow " .. #labels .. " linked calls from " .. labels[1] .. " to " .. labels[#labels] .. " with one starting input"
           break
         end
       end
     end
-    local path=save_routine(name,description,
-      def,"verified result path "..sig:sub(1,16),"each argument matched in two independent dry replays",false,false,false)
-    if path then
-      RV.record(name,calls)
-      if def.purpose then
-        local case=stored(context_key(name))
-        case.purpose=def.purpose
-        magi.store_set(context_key(name),case)
+    local path = save_routine(name, description, def, "verified result path " .. sig:sub(1, 16),
+      "each argument matched in two independent dry replays", false, false, false)
+    if not path then return nil, "capacity_limit", req_inputs end
+    RV.record(name, calls, nil, occ_count)
+    if def.purpose then
+      local case = stored(context_key(name))
+      case.purpose = def.purpose
+      magi.store_set(context_key(name), case)
+    end
+    return name, nil, req_inputs
+  end
+  local function build_dag_obs(sess_id, steps, node_info, node_indices, skipped)
+    local index_map, nodes, tools, templates, edges, edge_labels = {}, {}, {}, {}, {}, {}
+    local node_set = {}
+    for idx, step_i in ipairs(node_indices) do
+      index_map[step_i] = idx
+      node_set[step_i] = true
+      nodes[idx] = steps[step_i]
+      tools[idx] = steps[step_i].name
+    end
+    local downstream_tmpls, downstream_leaves = {}, {}
+    local value_hashes = {}
+    local roots, root_args = {}, {}
+    local all_callable = true
+    for idx, step_i in ipairs(node_indices) do
+      local st = steps[step_i]
+      if not CALLABLE[st.name] then all_callable = false end
+      local info = node_info[step_i]
+      local kept_edges = {}
+      if info then
+        for _, e in ipairs(info.edges) do
+          if index_map[e.src] then kept_edges[#kept_edges + 1] = e end
+        end
+      end
+      if #kept_edges == 0 then
+        roots[#roots + 1] = idx
+        root_args[idx] = magi.json_encode(st.args or {})
+      else
+        -- Re-apply placeholders for kept edges only so sliced sub-DAGs stay exact.
+        table.sort(kept_edges, function(x, y)
+          local px, py = path_label(x.arg_path), path_label(y.arg_path)
+          if px ~= py then return px < py end
+          return x.start < y.start
+        end)
+        local assigned = {}
+        for k, e in ipairs(kept_edges) do
+          local ph = #kept_edges == 1 and LK.PH or ("{{value_" .. k .. "}}")
+          assigned[k] = { from = index_map[e.src], to = idx, rule = e.rule, arg_path = e.arg_path,
+            start = e.start, stop = e.stop, ph = ph, value = e.value, whole = e.whole }
+        end
+        local tmpl = apply_node_template(st.args, assigned)
+        if not tmpl then return nil end
+        if st.name == "bash" then
+          local bindings = {}
+          for _, e in ipairs(assigned) do
+            if #e.arg_path ~= 1 or e.arg_path[1] ~= "command" then return nil, "shell_binding_unsafe" end
+            bindings[#bindings + 1] = { ph = e.ph, value = e.value }
+          end
+          if not bind_bash_all(tmpl.command, bindings) then return nil, "shell_binding_unsafe" end
+        end
+        templates[idx] = tmpl
+        downstream_tmpls[tostring(idx)] = tmpl
+        collect_leaf_hashes(tmpl, tostring(idx), downstream_leaves, 0)
+        for _, e in ipairs(assigned) do
+          edges[#edges + 1] = e
+          edge_labels[#edge_labels + 1] = e.from .. ":" .. rule_label(e.rule) .. "->" .. e.to .. ":" .. path_label(e.arg_path)
+          value_hashes[#value_hashes + 1] = magi.sha256(e.value):sub(1, 20)
+        end
+      end
+    end
+    if #edges == 0 then return nil end
+    local edge_specs = {}
+    for i, e in ipairs(edges) do
+      edge_specs[i] = { e.from, e.to, e.rule, e.arg_path, e.whole and 1 or 0 }
+    end
+    local sink = nodes[#nodes]
+    return {
+      session = sess_id,
+      turn = sink.turn or 0,
+      occ_id = tostring(sess_id) .. "#" .. tostring(sink.turn or 0) .. "#" .. tostring(sink.call_order or node_indices[#node_indices]),
+      nodes = nodes,
+      tools = tools,
+      tool_order_key = table.concat(tools, ">"),
+      edges = edges,
+      edge_labels = edge_labels,
+      templates = templates,
+      roots = roots,
+      root_args = root_args,
+      dep_skeleton_key = magi.sha256(magi.json_encode({ tools, edge_specs })):sub(1, 24),
+      downstream_tmpl_hash = magi.sha256(magi.json_encode(downstream_tmpls)):sub(1, 24),
+      downstream_leaves = downstream_leaves,
+      value_hashes = value_hashes,
+      saved_round_trips = math.max(0, distinct_responses(nodes) - 1),
+      skipped_explorations = skipped or 0,
+      all_callable = all_callable,
+    }
+  end
+  local function check_span_boundaries(steps, node_indices)
+    local set = {}
+    for _, idx in ipairs(node_indices) do set[idx] = true end
+    local min_i, max_i = node_indices[1], node_indices[#node_indices]
+    local skipped = 0
+    for k = min_i + 1, max_i - 1 do
+      if not set[k] then
+        local st = steps[k]
+        if st.failed or st.pending then return "failure_boundary", skipped, k end
+        if st.approval_boundary then return "approval_boundary", skipped, k end
+        if JUDGE[st.name] then return "judgment_boundary", skipped, k end
+        if not is_read_only_step(st) then return "intervening_side_effect", skipped, k end
+        skipped = skipped + 1
+      end
+    end
+    return nil, skipped, nil
+  end
+  local function analyze_session(sess, out_obs, out_unruled, order_turns)
+    local steps = sess.steps or {}
+    local prior_args = {}
+    for i, st in ipairs(steps) do
+      prior_args[i] = magi.json_encode(st.args or {})
+    end
+    -- Track same-turn exploration-separated pairs to spot same-order/different-dependency mismatches.
+    for i = 1, #steps - 1 do
+      local a = steps[i]
+      if not a.failed and not a.pending and not a.approval_boundary and not JUDGE[a.name] and a.response and a.response ~= "" then
+        for j = i + 1, math.min(#steps, i + 16) do
+          local b = steps[j]
+          if b.turn ~= a.turn then break end
+          if b.failed or b.pending or b.approval_boundary or JUDGE[b.name] then break end
+          if b.response and b.response ~= "" and b.response ~= a.response then
+            local tk = a.name .. ">" .. b.name
+            order_turns[tk] = order_turns[tk] or {}
+            order_turns[tk][tostring(sess.session) .. ":" .. tostring(a.turn)] = true
+          end
+          if not is_read_only_step(b) then break end
+        end
+      end
+    end
+    local node_info = {}
+    for j, b in ipairs(steps) do
+      if type(b.args) ~= "table" then goto next_step end
+      local leaves = {}
+      collect_arg_leaves(b.args, {}, leaves, 0)
+      local matched_edges = {}
+      for _, leaf in ipairs(leaves) do
+        local used_ranges = {}
+        local function overlaps(s, e)
+          for _, r in ipairs(used_ranges) do
+            if not (e <= r[1] or s >= r[2]) then return true end
+          end
+          return false
+        end
+        for _, slot in ipairs(leaf_tokens(leaf.value)) do
+          if overlaps(slot.start, slot.stop) then goto next_slot end
+          local tok = slot.tok
+          for i = j - 1, math.max(1, j - 48), -1 do
+            local a = steps[i]
+            if a.turn ~= b.turn then break end
+            if has_token_in_output(a.output, tok) then
+              local known = false
+              for k = i, 1, -1 do
+                if steps[k].turn ~= b.turn then break end
+                if prior_args[k]:find(tok, 1, true) then known = true; break end
+              end
+              if known then
+                DIAG.record({ kind = "dataflow", tools = { a.name, b.name }, status = "dropped",
+                  reason = "already_known_value", boundary = "already_known_value" })
+                break
+              end
+              if a.failed or a.pending or b.failed or b.pending then
+                DIAG.record({ kind = "dataflow", tools = { a.name, b.name }, status = "dropped",
+                  reason = "failure_boundary", boundary = "failure_boundary" })
+                break
+              end
+              if a.approval_boundary or b.approval_boundary then
+                DIAG.record({ kind = "dataflow", tools = { a.name, b.name }, status = "dropped",
+                  reason = "approval_boundary", boundary = "approval_boundary" })
+                break
+              end
+              if JUDGE[a.name] or JUDGE[b.name] then
+                DIAG.record({ kind = "dataflow", tools = { a.name, b.name }, status = "dropped",
+                  reason = "judgment_boundary", boundary = "judgment_boundary" })
+                break
+              end
+              if a.response and b.response and a.response ~= "" and a.response == b.response then
+                DIAG.record({ kind = "dataflow", tools = { a.name, b.name }, status = "dropped",
+                  reason = "same_response", boundary = "same_response", saved_round_trips = 0 })
+                break
+              end
+              if not a.response or not b.response or a.response == "" or b.response == ""
+                or (a.result_order or 0) <= 0 or a.result_order >= (b.call_order or 0) then
+                DIAG.record({ kind = "dataflow", tools = { a.name, b.name }, status = "dropped",
+                  reason = "causal_order_unknown", boundary = "causal_order_unknown" })
+                break
+              end
+              local hard_boundary
+              for k = i + 1, j - 1 do
+                local mid = steps[k]
+                if mid.failed or mid.pending then hard_boundary = "failure_boundary"; break
+                elseif mid.approval_boundary then hard_boundary = "approval_boundary"; break
+                elseif JUDGE[mid.name] then hard_boundary = "judgment_boundary"; break end
+              end
+              if hard_boundary then
+                DIAG.record({ kind = "dataflow", tools = { a.name, b.name }, status = "dropped",
+                  reason = hard_boundary, boundary = hard_boundary })
+                break
+              end
+              local rule, amb = LK.json_rule(a.output, tok)
+              if amb then
+                DIAG.record({ kind = "dataflow", tools = { a.name, b.name }, status = "dropped",
+                  reason = "ambiguous_extraction", boundary = "ambiguous_extraction" })
+                break
+              end
+              if not rule then
+                rule = LK.position(a.output, tok)
+                if rule and LK.extract(a.output, rule) ~= tok then rule = nil end
+              end
+              if not rule then
+                -- Preserve legacy LK.ask fallback when no deterministic spot fits.
+                local can_ask = CALLABLE[a.name] and CALLABLE[b.name] and #leaf.path == 1
+                if can_ask then
+                  for k = i + 1, j - 1 do
+                    if not is_read_only_step(steps[k]) then can_ask = false; break end
+                  end
+                end
+                if can_ask then
+                  local key, tmpl = LK.template(b.args, tok)
+                  if key and (b.name ~= "bash" or (key == "command" and magi.platform() ~= "windows" and magi.bind_shell_operand(tmpl.command, tok))) then
+                    out_unruled[#out_unruled + 1] = { sess = sess.session, a = a, b = b, key = key, tmpl = tmpl, value = tok, output = a.output }
+                  elseif key and b.name == "bash" then
+                    DIAG.record({ kind = "dataflow", tools = { a.name, b.name }, status = "dropped",
+                      reason = "shell_binding_unsafe", boundary = "shell_binding_unsafe" })
+                  end
+                else
+                  DIAG.record({ kind = "dataflow", tools = { a.name, b.name }, status = "dropped",
+                    reason = "ambiguous_extraction", boundary = "ambiguous_extraction" })
+                end
+                break
+              end
+              matched_edges[#matched_edges + 1] = {
+                src = i, dst = j, rule = rule, arg_path = leaf.path,
+                start = slot.start, stop = slot.stop, value = tok, whole = slot.whole
+              }
+              used_ranges[#used_ranges + 1] = { slot.start, slot.stop }
+              break
+            end
+          end
+          ::next_slot::
+        end
+      end
+      if #matched_edges > 0 then
+        node_info[j] = { edges = matched_edges }
+      end
+      ::next_step::
+    end
+    -- Track which nodes are consumed by a clean downstream node in the same turn.
+    local consumed_clean = {}
+    local clean_dags = {}
+    for j = 1, #steps do
+      if node_info[j] then
+        local function collect_slice(min_allowed)
+          local set, queue = { [j] = true }, { j }
+          while #queue > 0 do
+            local cur = table.remove(queue)
+            local info = node_info[cur]
+            if info then
+              for _, e in ipairs(info.edges) do
+                if e.src >= min_allowed and not set[e.src] then
+                  set[e.src] = true
+                  queue[#queue + 1] = e.src
+                end
+              end
+            end
+          end
+          local indices = {}
+          for idx in pairs(set) do indices[#indices + 1] = idx end
+          table.sort(indices)
+          return indices
+        end
+        local indices = collect_slice(1)
+        if #indices >= 2 and #indices <= 10 then
+          local boundary, skipped, blocker = check_span_boundaries(steps, indices)
+          if boundary then
+            local blocked_obs, err_reason = build_dag_obs(sess.session, steps, node_info, indices, skipped)
+            if blocked_obs then
+              DIAG.record({ kind = "dataflow", tools = blocked_obs.tools, edges = blocked_obs.edge_labels,
+                status = "dropped", reason = boundary, boundary = boundary,
+                saved_round_trips = blocked_obs.saved_round_trips, required_inputs = #blocked_obs.roots,
+                skipped_explorations = skipped })
+            elseif err_reason then
+              DIAG.record({ kind = "dataflow", tools = { steps[j].name }, status = "dropped",
+                reason = err_reason, boundary = err_reason })
+            end
+            -- If a shorter suffix after the blocker is still clean, keep it too.
+            if blocker then
+              local sub = collect_slice(blocker + 1)
+              if #sub >= 2 and #sub <= 10 then
+                local b2, sk2 = check_span_boundaries(steps, sub)
+                if not b2 then
+                  local obs2, err2 = build_dag_obs(sess.session, steps, node_info, sub, sk2)
+                  if obs2 then
+                    clean_dags[#clean_dags + 1] = { sink = j, indices = sub, obs = obs2 }
+                    for k = 1, #sub - 1 do consumed_clean[sub[k]] = true end
+                  elseif err2 then
+                    DIAG.record({ kind = "dataflow", tools = { steps[j].name }, status = "dropped", reason = err2, boundary = err2 })
+                  end
+                end
+              end
+            end
+          else
+            local obs, err_reason = build_dag_obs(sess.session, steps, node_info, indices, skipped)
+            if obs then
+              clean_dags[#clean_dags + 1] = { sink = j, indices = indices, obs = obs }
+              for k = 1, #indices - 1 do consumed_clean[indices[k]] = true end
+            elseif err_reason then
+              DIAG.record({ kind = "dataflow", tools = { steps[j].name }, status = "dropped",
+                reason = err_reason, boundary = err_reason })
+            end
+          end
+        end
+      end
+    end
+    for _, item in ipairs(clean_dags) do
+      -- Emit maximal DAGs (whose sink is not strictly internal to a longer clean DAG).
+      if not consumed_clean[item.sink] then
+        local indices, obs = item.indices, item.obs
+        out_obs[#out_obs + 1] = obs
+        -- For long linear chains (>= 5 nodes / 4 edges), also emit overlapping components for composition.
+        if #indices >= 5 and #obs.edges == #indices - 1 then
+          local linear = true
+          for k, e in ipairs(obs.edges) do if e.from ~= k or e.to ~= k + 1 then linear = false; break end end
+          if linear then
+            local left_idx, right_idx = {}, {}
+            for k = 1, #indices - 2 do left_idx[#left_idx + 1] = indices[k] end
+            for k = #indices - 2, #indices do right_idx[#right_idx + 1] = indices[k] end
+            for _, part in ipairs({ left_idx, right_idx }) do
+              local pb, psk = check_span_boundaries(steps, part)
+              if not pb then
+                local pobs = build_dag_obs(sess.session, steps, node_info, part, psk)
+                if pobs then out_obs[#out_obs + 1] = pobs end
+              end
+            end
+          end
+        end
       end
     end
   end
-
-  function LK.learn(state)
-    local ok, past = pcall(magi.recent_tool_steps, 8)
+  local function count_leaf_diffs(a, b)
+    local diffs, seen = 0, {}
+    for k, v in pairs(a or {}) do
+      seen[k] = true
+      if (b or {})[k] ~= v then diffs = diffs + 1 end
+    end
+    for k in pairs(b or {}) do
+      if not seen[k] then diffs = diffs + 1 end
+    end
+    return math.max(1, diffs)
+  end
+  function LK.learn(state, allow_ask, current_sid)
+    local ok, past = pcall(magi.recent_tool_steps, allow_ask and 8 or 4)
     if not ok or type(past) ~= "table" then return end
     state.links, state.seen = type(state.links) == "table" and state.links or {}, type(state.seen) == "table" and state.seen or {}
     local n = 0
     for _ in pairs(state.seen) do n = n + 1 end
     if n > 2000 then state.seen = {} end
-    local pend, samples = {}, {}
+    local all_obs, all_unruled, order_turns = {}, {}, {}
     for _, sess in ipairs(past) do
-      local incoming={}
-      for _, c in ipairs(LK.candidates(sess.steps or {})) do
-        if c.rule then
-          incoming[c.b]=c
-          local path={c}
-          while #path<10 and incoming[path[1].a] do
-            table.insert(path,1,incoming[path[1].a])
+      analyze_session(sess, all_obs, all_unruled, order_turns)
+    end
+    -- Group clean dataflow observations by exact dependency skeleton.
+    local groups, group_order = {}, {}
+    local skeletons_by_order = {}
+    for _, obs in ipairs(all_obs) do
+      local g = groups[obs.dep_skeleton_key]
+      if not g then
+        g = { key = obs.dep_skeleton_key, tools = obs.tools, edges = obs.edge_labels,
+          tool_order_key = obs.tool_order_key, node_count = #obs.nodes, seen_occ = {}, items = {} }
+        groups[obs.dep_skeleton_key] = g
+        group_order[#group_order + 1] = g
+      end
+      if not g.seen_occ[obs.occ_id] then
+        g.seen_occ[obs.occ_id] = true
+        g.items[#g.items + 1] = obs
+      end
+      skeletons_by_order[obs.tool_order_key] = skeletons_by_order[obs.tool_order_key] or {}
+      skeletons_by_order[obs.tool_order_key][obs.dep_skeleton_key] = true
+    end
+    -- Process shorter subflows first so component paths exist before longer compositions.
+    table.sort(group_order, function(a, b)
+      if a.node_count ~= b.node_count then return a.node_count < b.node_count end
+      return a.key < b.key
+    end)
+    local matched_current = {}
+    local cur_trace = current_sid and load_trace(current_sid) or nil
+    for _, g in ipairs(group_order) do
+      local items = g.items
+      local max_skipped, max_rt = 0, 0
+      for _, it in ipairs(items) do
+        if it.skipped_explorations > max_skipped then max_skipped = it.skipped_explorations end
+        if it.saved_round_trips > max_rt then max_rt = it.saved_round_trips end
+      end
+      -- Partition by downstream residual template to detect model-judgment unbound args.
+      local by_tmpl, tmpl_keys = {}, {}
+      for _, it in ipairs(items) do
+        local bucket = by_tmpl[it.downstream_tmpl_hash]
+        if not bucket then
+          bucket = {}
+          by_tmpl[it.downstream_tmpl_hash] = bucket
+          tmpl_keys[#tmpl_keys + 1] = it.downstream_tmpl_hash
+        end
+        bucket[#bucket + 1] = it
+      end
+      local handled_group = false
+      for _, tk in ipairs(tmpl_keys) do
+        local sub = by_tmpl[tk]
+        if #sub >= 2 then
+          handled_group = true
+          -- Find two occurrences where every bound edge changed value.
+          local o1, o2
+          for a_i = 1, #sub - 1 do
+            for b_i = a_i + 1, #sub do
+              local all_diff = true
+              for e_i = 1, #sub[a_i].value_hashes do
+                if sub[a_i].value_hashes[e_i] == sub[b_i].value_hashes[e_i] then all_diff = false; break end
+              end
+              if all_diff then o1, o2 = sub[a_i], sub[b_i]; break end
+            end
+            if o1 then break end
           end
-          -- Include suffixes so a longer observation can supply both
-          -- components. Keep one rolling short path, not all O(n²) slices.
-          if #path>2 then LK.chain({path[#path-1],path[#path]},samples) end
-          if #path>=2 then LK.chain(path,samples) end
+          local varying_roots, req_inputs = {}, 0
+          for _, r_idx in ipairs(sub[1].roots) do
+            local first_ra = sub[1].root_args[r_idx]
+            local varies = false
+            for k = 2, #sub do
+              if sub[k].root_args[r_idx] ~= first_ra then varies = true; break end
+            end
+            if varies then varying_roots[r_idx] = true; req_inputs = req_inputs + 1 end
+          end
+          if not o1 then
+            DIAG.record({ kind = "dataflow", tools = g.tools, edges = g.edges, status = "dropped",
+              reason = "same_value_only", occurrences = #sub, saved_round_trips = max_rt,
+              required_inputs = req_inputs, skipped_explorations = max_skipped })
+          elseif max_rt < 1 then
+            DIAG.record({ kind = "dataflow", tools = g.tools, edges = g.edges, status = "dropped",
+              reason = "no_roundtrip_saving", occurrences = #sub, saved_round_trips = 0,
+              required_inputs = req_inputs, skipped_explorations = max_skipped })
+          elseif not o1.all_callable then
+            DIAG.record({ kind = "dataflow", tools = g.tools, edges = g.edges, status = "dropped",
+              reason = "not_callable", occurrences = #sub, saved_round_trips = max_rt,
+              required_inputs = req_inputs, skipped_explorations = max_skipped })
+          elseif #o1.nodes == 2 and #o1.edges == 1 and req_inputs == 0 and #o1.edges[1].arg_path == 1 then
+            -- 2-step constant-root link: preserve legacy link-<sig> format.
+            local e1 = o2.edges[1]
+            local key_name = e1.arg_path[1]
+            local c = { a = o2.nodes[1], b = o2.nodes[2], rule = e1.rule, key = key_name,
+              tmpl = o2.templates[2], value = e1.value, output = o2.nodes[1].output }
+            local sig = magi.sha256(magi.json_encode({ "causal-v2", c.a.name, c.a.args or {}, c.b.name, c.key, c.tmpl, c.rule }))
+            local name = "link-" .. sig:sub(1, 12)
+            local saved_ok = has_routine_file(name)
+            if not saved_ok then saved_ok = LK.save(c, sig, #sub, max_skipped) end
+            if saved_ok then
+              DIAG.record({ kind = "dataflow", tools = g.tools, edges = g.edges, status = "saved",
+                routine = name, occurrences = #sub, saved_round_trips = max_rt,
+                required_inputs = 0, skipped_explorations = max_skipped })
+              if cur_trace then
+                for _, it in ipairs(sub) do
+                  if it.session == current_sid and it.turn == cur_trace.turn then matched_current[name] = true end
+                end
+              end
+            else
+              DIAG.record({ kind = "dataflow", tools = g.tools, edges = g.edges, status = "dropped",
+                reason = "dry_replay_failed", occurrences = #sub, saved_round_trips = max_rt,
+                required_inputs = 0, skipped_explorations = max_skipped })
+            end
+          else
+            local name, why, ri = save_dag(o2, o1, varying_roots, #sub)
+            if name then
+              DIAG.record({ kind = "dataflow", tools = g.tools, edges = g.edges, status = "saved",
+                routine = name, occurrences = #sub, saved_round_trips = max_rt,
+                required_inputs = ri, skipped_explorations = max_skipped })
+              if cur_trace then
+                for _, it in ipairs(sub) do
+                  if it.session == current_sid and it.turn == cur_trace.turn then matched_current[name] = true end
+                end
+              end
+            else
+              DIAG.record({ kind = "dataflow", tools = g.tools, edges = g.edges, status = "dropped",
+                reason = why or "dry_replay_failed", occurrences = #sub, saved_round_trips = max_rt,
+                required_inputs = ri or req_inputs, skipped_explorations = max_skipped })
+            end
+          end
         end
-        local sig = magi.sha256(magi.json_encode({ "causal-v2", c.a.name, c.a.args or {}, c.b.name, c.key, c.tmpl, c.rule or "model" }))
-        if not c.rule then
-          -- kept in memory for this review only, to show the model where the values came from
-          local list = pend[sig] or {}
-          local vh, dup = magi.sha256(c.value):sub(1, 16), false
-          for _, o in ipairs(list) do if o.vh == vh then dup = true end end
-          if not dup then list[#list + 1] = { output = c.output, value = c.value, vh = vh, c = c } end
-          pend[sig] = list
+      end
+      if not handled_group then
+        if #tmpl_keys >= 2 then
+          -- Same dependency skeleton recurred, but downstream residual args varied: model judgment boundary.
+          local diffs = count_leaf_diffs(by_tmpl[tmpl_keys[1]][1].downstream_leaves, by_tmpl[tmpl_keys[2]][1].downstream_leaves)
+          DIAG.record({ kind = "dataflow", tools = g.tools, edges = g.edges, status = "dropped",
+            reason = "model_judgment_unbound_args",
+            occurrences = #items, saved_round_trips = max_rt, required_inputs = #items[1].roots + diffs,
+            unbound_args = diffs, skipped_explorations = max_skipped })
+        else
+          -- Check whether the same tool order appeared with a different (or absent) dependency.
+          local skel_count = 0
+          for _ in pairs(skeletons_by_order[g.tool_order_key] or {}) do skel_count = skel_count + 1 end
+          local turn_count = 0
+          for _ in pairs(order_turns[g.tool_order_key] or {}) do turn_count = turn_count + 1 end
+          if skel_count >= 2 or turn_count >= 2 then
+            DIAG.record({ kind = "dataflow", tools = g.tools, edges = g.edges, status = "dropped",
+              reason = "dependency_mismatch",
+              occurrences = math.max(skel_count, turn_count), saved_round_trips = max_rt,
+              required_inputs = #items[1].roots, skipped_explorations = max_skipped })
+          else
+            DIAG.record({ kind = "dataflow", tools = g.tools, edges = g.edges, status = "dropped",
+              reason = "single_occurrence", occurrences = 1, saved_round_trips = max_rt,
+              required_inputs = #items[1].roots, skipped_explorations = max_skipped })
+          end
         end
-        local at = magi.sha256(tostring(sess.session) .. "#" .. tostring(c.b.turn) .. "#" .. c.b.call_order .. "#" .. sig):sub(1, 20)
+      end
+    end
+    if cur_trace and next(matched_current) then
+      cur_trace.direct = cur_trace.direct or {}
+      for name in pairs(matched_current) do cur_trace.direct[name] = true end
+      magi.store_set(trace_key(current_sid), cur_trace)
+    end
+    -- Legacy unruled link fallback: ask sidecar analyzer during idle only.
+    if allow_ask and #all_unruled > 0 then
+      local pend = {}
+      for _, c in ipairs(all_unruled) do
+        local sig = magi.sha256(magi.json_encode({ "causal-v2", c.a.name, c.a.args or {}, c.b.name, c.key, c.tmpl, "model" }))
+        local list = pend[sig] or {}
+        local vh, dup = magi.sha256(c.value):sub(1, 16), false
+        for _, o in ipairs(list) do if o.vh == vh then dup = true end end
+        if not dup then list[#list + 1] = { output = c.output, value = c.value, vh = vh, c = c } end
+        pend[sig] = list
+        local at = magi.sha256(tostring(c.sess) .. "#" .. tostring(c.b.turn) .. "#" .. tostring(c.b.call_order or 0) .. "#" .. sig):sub(1, 20)
         if not state.seen[at] then
           state.seen[at] = true
           local link = type(state.links[sig]) == "table" and state.links[sig] or { values = {}, n = 0 }
-          link.values[magi.sha256(c.value):sub(1, 16)] = true
+          link.values[vh] = true
           link.n = link.n + 1
-          local distinct = 0
-          for _ in pairs(link.values) do distinct = distinct + 1 end
-          if c.rule and distinct >= 2 and not link.saved then link.saved = LK.save(c, sig, link.n) end
           state.links[sig] = link
         end
       end
-    end
-    for sig, list in pairs(pend) do
-      local link = state.links[sig]
-      if #list >= 2 and type(link) == "table" and not link.saved and not link.asked then
-        link.asked = true
-        local rule = LK.ask(list)
-        if rule then
-          local last = list[#list]
-          last.c.rule = rule
-          link.saved = LK.save(last.c, sig, link.n)
+      for sig, list in pairs(pend) do
+        local link = state.links[sig]
+        if #list >= 2 and type(link) == "table" and not link.saved and not link.asked then
+          link.asked = true
+          local rule = LK.ask(list)
+          if rule then
+            local last = list[#list]
+            last.c.rule = rule
+            link.saved = LK.save(last.c, sig, link.n, 0)
+          end
         end
       end
     end
+  end
+  function RV.review_dataflow(sid)
+    if magi.workdir() == "" then return end
+    local key = "routine_links_v2:" .. magi.sha256(magi.workdir())
+    local state = stored(key)
+    pcall(LK.learn, state, false, sid)
+    magi.store_set(key, state)
   end
   magi.on("idle", function()
     if magi.workdir() == "" then return end
@@ -3434,7 +4274,7 @@ end]=],magi.json_encode(c.rule),i,magi.json_encode(c.tmpl),c.key,LK.PH,put,targe
     local now = lifecycle_now()
     if now and state.last and now - state.last < 3600 then return end
     state.last = now
-    pcall(LK.learn, state)
+    pcall(LK.learn, state, true, nil)
     magi.store_set(key, state)
   end)
 end

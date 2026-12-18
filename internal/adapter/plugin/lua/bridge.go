@@ -434,6 +434,12 @@ func stepsTable(L *lua.LState, steps []port.ChildStep) *lua.LTable {
 		}
 		L.SetField(row, "failed", lua.LBool(st.Failed))
 		L.SetField(row, "pending", lua.LBool(st.Pending))
+		if st.ApprovalBoundary {
+			L.SetField(row, "approval_boundary", lua.LTrue)
+		}
+		if st.ReadOnly {
+			L.SetField(row, "read_only", lua.LTrue)
+		}
 		L.SetField(row, "output", lua.LString(st.Output))
 		L.SetField(row, "output_bytes", lua.LNumber(st.OutputBytes))
 		if st.ResponseID != "" {

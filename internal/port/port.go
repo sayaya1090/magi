@@ -408,6 +408,8 @@ type ChildStep struct {
 	Args                   json.RawMessage // its arguments, exactly as the child sent them
 	Failed                 bool
 	Pending                bool   // call has no persisted result yet
+	ApprovalBoundary       bool   // call crossed an interactive approval or denial decision
+	ReadOnly               bool   // tool is known to be read-only (e.g. port.ReadOnlyTool)
 	Output                 string // failures verbatim; turn/trial readers also include bounded successful output
 	OutputBytes            int    // size of the result, set whether or not Output is carried
 	Turn                   int    // the user turn the call belongs to, counted from 1 by the session-wide readers
