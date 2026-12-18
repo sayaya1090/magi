@@ -298,6 +298,12 @@ type sessionState struct {
 	// effectiveSandbox keeps "read-only" when the config says so. Whole-session: a child's
 	// confinement is part of what it was spawned as, not something a turn boundary revisits.
 	sandboxMode string
+	// Active output dictionary keyed by deterministic output-<24hex> topics, holding
+	// full pre-cap outputs truncated by capToolResult before logging. Entries stay alive
+	// only while reachable in the active context window and are GCed on compaction or
+	// checkpoint context replacement.
+	outputDict            map[string]*outputDictEntry
+	outputDictBoundarySeq int64
 	// Turn-scoped (zeroed by resetForNewTopLevel).
 	scratch       *turnScratch    // the turn's scratch directory (created at depth 0, inherited by every child of that turn)
 	interjectSeen map[string]bool // interjection MessageIDs detected this turn (masked from turnTask/council)

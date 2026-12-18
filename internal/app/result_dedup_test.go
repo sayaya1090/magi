@@ -300,8 +300,12 @@ func TestDedupSamePrefixDifferentTailAfterCap(t *testing.T) {
 	if logRes["b1"].ContentSHA256 != logRes["b3"].ContentSHA256 {
 		t.Fatal("identical full outputs must produce equal ContentSHA256")
 	}
-	if string(logRes["b1"].Content) != string(logRes["b2"].Content) {
-		t.Fatal("expected capped prefixes of b1 and b2 to be byte-identical to exercise full-digest check")
+	// Truncated text prefixes before the marker are byte-identical while the embedded
+	// recall topic & ContentSHA256 distinguish the full pre-cap payloads.
+	b1Prefix, _, b1HasMarker := strings.Cut(dedupResultText(t, logRes["b1"]), capTruncMarker)
+	b2Prefix, _, b2HasMarker := strings.Cut(dedupResultText(t, logRes["b2"]), capTruncMarker)
+	if !b1HasMarker || !b2HasMarker || b1Prefix != b2Prefix {
+		t.Fatal("expected capped text prefixes of b1 and b2 before the truncation marker to be byte-identical")
 	}
 
 	// Model request must NOT deduplicate b2 (same prefix, different tail), MUST deduplicate b3 -> b1.

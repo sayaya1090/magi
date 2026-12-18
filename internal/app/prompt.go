@@ -61,7 +61,6 @@ var deferredBuiltinTools = map[string]bool{
 	"bash_output":                  true,
 	"label":                        true,
 	"port_owner":                   true,
-	"recall_context":               true,
 	"remember":                     true,
 	"schedule":                     true,
 	"search_sessions":              true,

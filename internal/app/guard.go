@@ -913,13 +913,27 @@ const (
 // event log and cannot be recovered by recall_context.
 func isCappedToolResult(raw json.RawMessage) bool {
 	var s string
-	if json.Unmarshal(raw, &s) != nil {
-		s = string(raw)
+	if json.Unmarshal(raw, &s) == nil {
+		if strings.HasSuffix(s, capTruncatedSuffix) && strings.Contains(s, capTruncatedPrefix) {
+			return true
+		}
+		if strings.HasPrefix(s, capOmittedPrefix) && strings.HasSuffix(s, capOmittedSuffix) {
+			return true
+		}
+		if _, _, _, ok := extractCappedMeta(s); ok {
+			return true
+		}
+		return false
 	}
+	if json.Valid(raw) {
+		return false
+	}
+	s = string(raw)
 	if strings.HasSuffix(s, capTruncatedSuffix) && strings.Contains(s, capTruncatedPrefix) {
 		return true
 	}
-	return strings.HasPrefix(s, capOmittedPrefix) && strings.HasSuffix(s, capOmittedSuffix)
+	_, _, _, ok := extractCappedMeta(s)
+	return ok
 }
 
 // capToolResult truncates an oversized tool result, appending a note that tells the agent to narrow
@@ -943,6 +957,10 @@ func isCappedToolResult(raw json.RawMessage) bool {
 // a true statement the agent can act on. Content that is not JSON (a plugin returning raw bytes)
 // keeps the byte-wise cut it always had.
 func capToolResult(b []byte) []byte {
+	return capToolResultWithTopic(b, "")
+}
+
+func capToolResultWithTopic(b []byte, topic string) []byte {
 	if len(b) <= toolResultCap {
 		return b
 	}
@@ -950,20 +968,19 @@ func capToolResult(b []byte) []byte {
 	// length, so a payload full of escapes was told "showing 49152 of 86403" when 86403 counted
 	// bytes it never had in that form — the shown fraction came out smaller than what it actually
 	// received. The caller passes the total that matches what it cut.
-	marker := func(shown, total int) string {
+	marker := func(shown, total, lines int) string {
+		if topic != "" {
+			return fmt.Sprintf(
+				"%s%d of %d bytes (%d lines) — recall_context topic %q "+
+					"(append #Lstart-end or #find=literal) to inspect omitted parts without re-running, "+
+					"or re-run with a narrower range or filter (read offset/limit, grep, head/tail)]",
+				capTruncatedPrefix, shown, total, lines, topic)
+		}
 		return fmt.Sprintf("%s%d of %d bytes%s", capTruncatedPrefix, shown, total, capTruncatedSuffix)
 	}
 	var text string
 	if json.Unmarshal(b, &text) == nil {
-		// The cap is on the ENCODED bytes, and encoding expands: each \n, \t and " in the payload
-		// becomes two bytes. So a decoded string comfortably under the cap can encode over it —
-		// which is exactly the case the old code got wrong. It clamped cut to len(text) and then
-		// read text[cut], one past the end, and the panic took the whole run down with it: observed
-		// live on a bare read of a 62 KiB source file whose JSON form was past 64 KiB, eight tool
-		// calls into a three-hour task that then reported exit 2 and scored 0.
-		//
-		// So cut the decoded text, re-encode, and shrink until the encoded form fits. The expansion
-		// ratio is bounded, so this converges in a handful of passes.
+		totalLines := lineCount(text)
 		cut := len(text)
 		if cut > toolResultCap {
 			cut = toolResultCap
@@ -973,7 +990,7 @@ func capToolResult(b []byte) []byte {
 			for cut > 0 && cut < len(text) && !utf8.RuneStart(text[cut]) {
 				cut--
 			}
-			out, err := json.Marshal(text[:cut] + marker(cut, len(text)))
+			out, err := json.Marshal(text[:cut] + marker(cut, len(text), totalLines))
 			if err != nil {
 				break
 			}
@@ -984,26 +1001,28 @@ func capToolResult(b []byte) []byte {
 		}
 	}
 	if json.Valid(b) {
-		// Structured output (a JSON object/array). There is no prefix of it that is still itself, so
-		// say what happened instead of handing back something that cannot be parsed.
-		out, err := json.Marshal(fmt.Sprintf("%s%d bytes of structured output exceeded the %d%s", capOmittedPrefix, len(b), toolResultCap, capOmittedSuffix))
+		var note string
+		if topic != "" {
+			note = fmt.Sprintf("%s%d bytes of structured output (%d lines) exceeded the %d-byte result cap — recall_context topic %q "+
+				"(append #/json/pointer, #Lstart-end, or #find=literal) to inspect sections, or re-run with a narrower query so the answer fits]",
+				capOmittedPrefix, len(b), lineCount(string(b)), toolResultCap, topic)
+		} else {
+			note = fmt.Sprintf("%s%d bytes of structured output exceeded the %d%s", capOmittedPrefix, len(b), toolResultCap, capOmittedSuffix)
+		}
+		out, err := json.Marshal(note)
 		if err == nil {
 			return out
 		}
 	}
-	// Reserve the marker's own length before cutting: appending it to a full-cap prefix put the
-	// result 150 bytes OVER the cap this function exists to enforce. Measured on the three inputs
-	// that reach here — non-JSON bytes, multibyte non-JSON, and a malformed JSON string (the one
-	// of the three a broken producer can actually deliver) — all came back at 65686 for a 65536
-	// cap. Shrinking cut can only shorten the marker (fewer digits), so one reservation is enough.
-	cut := toolResultCap - len(marker(toolResultCap, len(b)))
+	rawLines := lineCount(string(b))
+	cut := toolResultCap - len(marker(toolResultCap, len(b), rawLines))
 	if cut < 0 {
 		cut = 0
 	}
 	for cut > 0 && !utf8.RuneStart(b[cut]) { // don't split a multibyte rune
 		cut--
 	}
-	m := marker(cut, len(b))
+	m := marker(cut, len(b), rawLines)
 	out := make([]byte, 0, cut+len(m))
 	out = append(out, b[:cut]...)
 	return append(out, m...)

@@ -1101,6 +1101,7 @@ func (a *App) buildStepRequest(ctx context.Context, tc turnCtx, evs []event.Even
 	// volatile-context retrieval query and the compaction sizing check below — reconstruct
 	// is O(events), so each avoided rebuild matters on long sessions.
 	raw := reconstruct(evs)
+	a.gcOutputDictIfBoundaryChanged(sid, evs, raw)
 
 	// Per-step-volatile context (current plan, shared experience, retrieved RAG): built
 	// here but injected as an ephemeral trailing message, NOT into `sys`. `sys` (above) is
@@ -1134,7 +1135,7 @@ func (a *App) buildStepRequest(ctx context.Context, tc turnCtx, evs []event.Even
 	a.dedupToolResults(compactMsgs)
 	var previews resultPreviews
 	recallOK := !agent.preserveContext && a.recallAllowed(specs, available)
-	allowText := recallOK && available["dummy_plug"]
+	allowText := recallOK
 	allowMCP := recallOK
 	if allowText || allowMCP {
 		previews = make(resultPreviews)
@@ -1146,6 +1147,7 @@ func (a *App) buildStepRequest(ctx context.Context, tc turnCtx, evs []event.Even
 		tc.guard.forgetRecalledTopics()
 		evs = a.rereadWithoutUnscannedSteers(ctx, sid, scanned)
 		raw = reconstruct(evs) // refresh after compaction
+		a.gcOutputDictIfBoundaryChanged(sid, evs, raw)
 		vol = withNote(a.volatileContext(ctx, s, agent, evs, raw, step, tc.maxSteps, time.Since(tc.runStart), available))
 	}
 
