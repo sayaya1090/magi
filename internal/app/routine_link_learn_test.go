@@ -18,7 +18,7 @@ import (
 // magi.recent_tool_steps.
 func newRoutineRigWithHistory(t *testing.T, dataDir string, past []port.SessionSteps, an luaplugin.Analyzer) *routineRig {
 	t.Helper()
-	a, sid, _ := newWorkflowApp(t, nil, &scriptPlatform{}, Config{Permission: "ask", Interactive: true, AnswerWait: 5 * time.Second})
+	a, sid, _ := newWorkflowApp(t, nil, &scriptPlatform{}, Config{Permission: "ask", Interactive: true, AnswerWait: 5 * time.Second, PluginDataDir: dataDir})
 	ctx := context.Background()
 	s := a.sessionInfo(ctx, sid)
 	logs := &logBuf{}
@@ -28,7 +28,7 @@ func newRoutineRigWithHistory(t *testing.T, dataDir string, past []port.SessionS
 	if _, err := host.Load(ctx, filepath.Join("..", "..", "plugins", "dummy-plug")); err != nil {
 		t.Fatal(err)
 	}
-	r := &routineRig{a: a, sid: sid, s: s, host: host, logs: logs}
+	r := &routineRig{a: a, sid: sid, s: s, host: host, logs: logs, dataDir: dataDir}
 	r.write(t, routineFile)
 	return r
 }

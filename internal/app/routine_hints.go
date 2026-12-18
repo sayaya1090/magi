@@ -147,7 +147,7 @@ func routineStem(word string) string {
 	return stem
 }
 
-func routineNormalizedRequestHash(wd, query string) string {
+func routineNormalizedRequestHash(salt, query string) string {
 	norm := strings.Join(strings.Fields(strings.ToLower(query)), " ")
 	if len(norm) < 4 {
 		return ""
@@ -155,7 +155,7 @@ func routineNormalizedRequestHash(wd, query string) string {
 	if len(norm) > 4096 {
 		norm = norm[:4096]
 	}
-	return fmt.Sprintf("%x", sha256.Sum256([]byte(wd+"\x00request_norm\x00"+norm)))[:24]
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(salt+"\x00request_norm\x00"+norm)))[:24]
 }
 
 func (a *App) rankRoutines(sid session.SessionID, wd, query string, skills []port.Skill) []routineMatch {
@@ -169,22 +169,41 @@ func matchRoutines(sid session.SessionID, wd, query string, skills []port.Skill,
 	if len(tokens) == 0 {
 		return nil
 	}
-	requestHash := fmt.Sprintf("%x", sha256.Sum256([]byte(wd+"\x00request\x00"+query)))[:24]
-	normRequestHash := routineNormalizedRequestHash(wd, query)
-	var hashes, stemHashes []string
-	seenStems := map[string]bool{}
-	for _, word := range tokens {
-		if len(word) < 4 || len(word) > 40 {
-			continue
+	requestHashes := func(salt string) (string, string, []string, []string) {
+		req := fmt.Sprintf("%x", sha256.Sum256([]byte(salt+"\x00request\x00"+query)))[:24]
+		normReq := routineNormalizedRequestHash(salt, query)
+		var hs, shs []string
+		seenStems := map[string]bool{}
+		for _, word := range tokens {
+			if len(word) < 4 || len(word) > 40 {
+				continue
+			}
+			hs = append(hs, fmt.Sprintf("%x", sha256.Sum256([]byte(salt+"\x00request\x00"+word)))[:20])
+			if stem := routineStem(word); stem != "" && !seenStems[stem] {
+				seenStems[stem] = true
+				shs = append(shs, fmt.Sprintf("%x", sha256.Sum256([]byte(salt+"\x00stem\x00"+stem)))[:20])
+			}
+			if len(hs) == 48 {
+				break
+			}
 		}
-		hashes = append(hashes, fmt.Sprintf("%x", sha256.Sum256([]byte(wd+"\x00request\x00"+word)))[:20])
-		if stem := routineStem(word); stem != "" && !seenStems[stem] {
-			seenStems[stem] = true
-			stemHashes = append(stemHashes, fmt.Sprintf("%x", sha256.Sum256([]byte(wd+"\x00stem\x00"+stem)))[:20])
+		return req, normReq, hs, shs
+	}
+	salt := port.RoutineScopeSalt(wd)
+	requestHash, normRequestHash, hashes, stemHashes := requestHashes(salt)
+	var legacyRequestHash, legacyNormRequestHash string
+	var legacyHashes, legacyStemHashes []string
+	if salt != wd {
+		legacyRequestHash, legacyNormRequestHash, legacyHashes, legacyStemHashes = requestHashes(wd)
+	}
+	countHits := func(haystack string, hs []string) int {
+		n := 0
+		for _, h := range hs {
+			if strings.Contains(haystack, h) {
+				n++
+			}
 		}
-		if len(hashes) == 48 {
-			break
-		}
+		return n
 	}
 	for _, s := range skills {
 		if !routineSkillFile(s) {
@@ -194,11 +213,9 @@ func matchRoutines(sid session.SessionID, wd, query string, skills []port.Skill,
 		header, _, _ := strings.Cut(s.Body, "\n---")
 		_, terms, _ := strings.Cut(header, "\nterms: ")
 		terms, _, _ = strings.Cut(terms, "\n")
-		matches := 0
-		for _, h := range hashes {
-			if strings.Contains(terms, h) {
-				matches++
-			}
+		matches := countHits(terms, hashes)
+		if len(legacyHashes) > 0 {
+			matches = max(matches, countHits(terms, legacyHashes))
 		}
 		score := 0
 		if matches >= 2 {
@@ -206,11 +223,9 @@ func matchRoutines(sid session.SessionID, wd, query string, skills []port.Skill,
 		}
 		_, stems, _ := strings.Cut(header, "\nstems: ")
 		stems, _, _ = strings.Cut(stems, "\n")
-		stemMatches := 0
-		for _, h := range stemHashes {
-			if strings.Contains(stems, h) {
-				stemMatches++
-			}
+		stemMatches := countHits(stems, stemHashes)
+		if len(legacyStemHashes) > 0 {
+			stemMatches = max(stemMatches, countHits(stems, legacyStemHashes))
 		}
 		if stemMatches >= 2 {
 			score = max(score, stemMatches*3)
@@ -219,32 +234,41 @@ func matchRoutines(sid session.SessionID, wd, query string, skills []port.Skill,
 		examples, _, _ = strings.Cut(examples, "\n")
 		exampleMatch := false
 		for _, sample := range strings.Split(examples, "|") {
-			shared := 0
-			for _, h := range hashes {
-				if strings.Contains(sample, h) {
-					shared++
-				}
-			}
-			if shared >= 2 && shared*4 >= min(len(hashes), len(strings.Fields(sample))) {
+			sampleLen := len(strings.Fields(sample))
+			shared := countHits(sample, hashes)
+			if shared >= 2 && shared*4 >= min(len(hashes), sampleLen) {
 				exampleMatch = true
 				score = max(score, shared*3)
+			}
+			if len(legacyHashes) > 0 {
+				lshared := countHits(sample, legacyHashes)
+				if lshared >= 2 && lshared*4 >= min(len(legacyHashes), sampleLen) {
+					exampleMatch = true
+					score = max(score, lshared*3)
+				}
 			}
 		}
 		_, stemExamples, _ := strings.Cut(header, "\nstem_examples: ")
 		stemExamples, _, _ = strings.Cut(stemExamples, "\n")
 		for _, sample := range strings.Split(stemExamples, "|") {
-			shared := 0
-			for _, h := range stemHashes {
-				if strings.Contains(sample, h) {
-					shared++
-				}
-			}
-			if shared >= 2 && shared*4 >= min(len(stemHashes), len(strings.Fields(sample))) {
+			sampleLen := len(strings.Fields(sample))
+			shared := countHits(sample, stemHashes)
+			if shared >= 2 && shared*4 >= min(len(stemHashes), sampleLen) {
 				exampleMatch = true
 				score = max(score, shared*3)
 			}
+			if len(legacyStemHashes) > 0 {
+				lshared := countHits(sample, legacyStemHashes)
+				if lshared >= 2 && lshared*4 >= min(len(legacyStemHashes), sampleLen) {
+					exampleMatch = true
+					score = max(score, lshared*3)
+				}
+			}
 		}
-		exactRequest := strings.Contains(header, requestHash) || (normRequestHash != "" && strings.Contains(header, normRequestHash))
+		exactRequest := strings.Contains(header, requestHash) ||
+			(normRequestHash != "" && strings.Contains(header, normRequestHash)) ||
+			(legacyRequestHash != "" && strings.Contains(header, legacyRequestHash)) ||
+			(legacyNormRequestHash != "" && strings.Contains(header, legacyNormRequestHash))
 		if exactRequest {
 			score += 50
 		}
