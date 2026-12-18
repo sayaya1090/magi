@@ -283,6 +283,9 @@ type Config struct {
 		Peek([]string) ([][]float32, bool)
 		Warm([]string)
 	}
+	// PluginDataDir optionally overrides plat.ConfigDir() for locating
+	// repository-shared plugin data such as dummy-plug routine skills.
+	PluginDataDir string
 	// EagerTools disables deferred loading of non-core built-in tools so every
 	// registered built-in schema is advertised from the first step.
 	EagerTools bool

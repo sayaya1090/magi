@@ -222,6 +222,64 @@ local ROUTINES_DIR = ".magi/routines"
 local LEGACY_SKILLS_DIR = ".magi/skills"
 local CLAUDE_SKILLS_DIR = ".claude/skills"
 
+local function repo_id()
+  local id = magi.repository_id and magi.repository_id()
+  if type(id) == "string" and id ~= "" then return id end
+  return nil
+end
+
+local function workdir_id()
+  return magi.sha256(magi.workdir())
+end
+
+local function scope_id()
+  return repo_id() or workdir_id()
+end
+
+local function scope_salt()
+  local id = repo_id()
+  return id and ("repo:" .. id) or magi.workdir()
+end
+
+local function scoped_session_id(sid)
+  return workdir_id():sub(1, 12) .. ":" .. tostring(sid)
+end
+
+local function can_repo_fs()
+  return repo_id() ~= nil
+    and type(magi.repo_read_file) == "function"
+    and type(magi.repo_write_file) == "function"
+    and type(magi.repo_list_files) == "function"
+end
+
+local function use_repo_store(automatic, learned_write, source)
+  return can_repo_fs() and (automatic or learned_write or (type(source) == "string" and source:match("^verified ") ~= nil))
+end
+
+local function repo_routine_rel(name)
+  return "routines/" .. name .. "/routine.md"
+end
+
+local function repo_routine_path(name)
+  return "repo:" .. repo_routine_rel(name)
+end
+
+local function read_routine_path(path)
+  if type(path) == "string" and path:sub(1, 5) == "repo:" then
+    if not can_repo_fs() then return nil end
+    return magi.repo_read_file(path:sub(6))
+  end
+  return magi.read_file(path)
+end
+
+local function write_routine_path(path, text, create_only)
+  if type(path) == "string" and path:sub(1, 5) == "repo:" then
+    if not can_repo_fs() then return nil, "repository storage unavailable" end
+    return magi.repo_write_file(path:sub(6), text, create_only)
+  end
+  return magi.write_file(path, text, create_only)
+end
+
 local function rdir(name) return ROUTINES_DIR .. "/" .. name .. "/" end
 
 local function routine_paths(name)
@@ -232,6 +290,9 @@ end
 local function has_routine_file(name)
   for _, path in ipairs(routine_paths(name)) do
     if type(magi.read_file(path)) == "string" then return true end
+  end
+  if can_repo_fs() and type(magi.repo_read_file(repo_routine_rel(name))) == "string" then
+    return true
   end
   return false
 end
@@ -249,6 +310,14 @@ local function routine_names()
   collect(ROUTINES_DIR, "^([%w_%-]+)/$")
   collect(LEGACY_SKILLS_DIR, "^([%w_%-]+)%.md$")
   collect(CLAUDE_SKILLS_DIR, "^([%w_%-]+)/$")
+  if can_repo_fs() then
+    for _, entry in ipairs(magi.repo_list_files("routines") or {}) do
+      local name = entry:match("^([%w_%-]+)/$")
+      if name and not seen[name] and type(magi.repo_read_file(repo_routine_rel(name))) == "string" then
+        names[#names + 1], seen[name] = name, true
+      end
+    end
+  end
   table.sort(names)
   return names
 end
@@ -257,8 +326,16 @@ local function load_routine(name)
   if type(name) ~= "string" or not name:match("^[%w_%-]+$") then
     return nil, "routine name must be letters, digits, - or _"
   end
+  local candidates = {}
   for _, path in ipairs(routine_paths(name)) do
-    local text = magi.read_file(path)
+    candidates[#candidates + 1] = { path = path, shared = false }
+  end
+  if can_repo_fs() then
+    candidates[#candidates + 1] = { path = repo_routine_path(name), shared = true }
+  end
+  for _, item in ipairs(candidates) do
+    local path = item.path
+    local text = read_routine_path(path)
     if type(text) == "string" then
       local fm, body = frontmatter(text)
       if not fm or fm.kind ~= "routine" then
@@ -287,7 +364,7 @@ local function load_routine(name)
         inputs = v
       end
       local canon = script .. "\n\0inputs\0" .. magi.json_encode(inputs) .. "\0tools\0" .. table.concat(tools, ",")
-      return { name = name, path = path, description = fm.description or "", tools = tools, inputs = inputs,
+      return { name = name, path = path, shared = item.shared, description = fm.description or "", tools = tools, inputs = inputs,
         script = script, fingerprint = magi.sha256(canon), file_sha256 = magi.sha256(text), source = fm.source, status = fm.status }
     end
   end
@@ -312,14 +389,135 @@ local function check_inputs(schema, args)
   return nil
 end
 
+local function is_partitioned_key(key)
+  return key:match("^routine_file_") ~= nil
+    or key:match("^routine_code_v1:") ~= nil
+    or key:match("^routine_loop:") ~= nil
+    or key:match("^routine_loop_shape:") ~= nil
+    or key:match("^routine_index:") ~= nil
+    or key:match("^routine_saving:") ~= nil
+    or key:match("^routine_graph_index_v1:") ~= nil
+    or key:match("^routine_shapes:") ~= nil
+    or key:match("^routine_seen:") ~= nil
+    or key:match("^routine_shell_dependencies:") ~= nil
+    or key:match("^routine_pipeline_families:") ~= nil
+    or key:match("^routine_inventory_edges_v2:") ~= nil
+    or key:match("^routine_links_v2:") ~= nil
+end
+
 local function stored(key)
-  local partition=key:match("^routine_file_") or key:match("^routine_code_v1:") or key:match("^routine_loop_shape:")
-  local v = magi.store_get(key,nil,partition~=nil)
+  local v = magi.store_get(key, nil, is_partitioned_key(key))
   return type(v) == "table" and v or {}
 end
 
+local function store_save(key, value)
+  return magi.store_set(key, value, is_partitioned_key(key))
+end
+
+local function update_stored(key, fn)
+  local part = is_partitioned_key(key)
+  if type(magi.store_update) == "function" then
+    return magi.store_update(key, function(cur)
+      local tbl = type(cur) == "table" and cur or {}
+      local res, changed = fn(tbl)
+      if changed == false then return nil, false end
+      if res == nil then res = tbl end
+      return res, true
+    end, part)
+  end
+  local tbl = stored(key)
+  local res, changed = fn(tbl)
+  if changed == false then return true end
+  if res == nil then res = tbl end
+  return magi.store_set(key, res, part)
+end
+
+local function scoped_store_key(prefix, short)
+  local id = scope_id()
+  return prefix .. (short and id:sub(1, short) or id)
+end
+
+local function legacy_workdir_key(prefix, short)
+  if not repo_id() then return nil end
+  local wid = workdir_id()
+  return prefix .. (short and wid:sub(1, short) or wid)
+end
+
+local function stored_scoped(prefix, short)
+  local key = scoped_store_key(prefix, short)
+  local cur = stored(key)
+  local lkey = legacy_workdir_key(prefix, short)
+  if lkey and lkey ~= key then
+    local legacy = stored(lkey)
+    if next(legacy) then
+      local out = {}
+      for k, v in pairs(legacy) do out[k] = v end
+      for k, v in pairs(cur) do out[k] = v end
+      return out, key
+    end
+  end
+  return cur, key
+end
+
+local function update_scoped(prefix, short, fn)
+  local key = scoped_store_key(prefix, short)
+  local lkey = legacy_workdir_key(prefix, short)
+  local legacy = (lkey and lkey ~= key) and stored(lkey) or nil
+  if legacy and not next(legacy) then legacy = nil end
+  return update_stored(key, function(cur)
+    if legacy then
+      for k, v in pairs(legacy) do
+        if cur[k] == nil then cur[k] = v end
+      end
+    end
+    return fn(cur)
+  end)
+end
+
+local function learned_write_key(id)
+  return "routine_learned_write:" .. workdir_id() .. ":" .. id
+end
+
+local function learned_write_receipt(id)
+  if not id or id == "" then return {} end
+  local r = stored(learned_write_key(id))
+  if r.workspace == magi.workdir() and r.digest then return r end
+  local legacy = stored("routine_learned_write:" .. id)
+  if legacy.workspace == magi.workdir() and legacy.digest then return legacy end
+  return {}
+end
+
+local function save_learned_write_receipt(id, digest)
+  return magi.store_set(learned_write_key(id), { digest = digest, workspace = magi.workdir() })
+end
+
+local function approval_key_for(r)
+  if repo_id() ~= nil or r.shared or r.name:match("^code%-") or r.name:match("^flow%-")
+    or r.name:match("^auto%-") or r.name:match("^write%-") or r.name:match("^link%-")
+    or r.status == "auto-review" or r.status == "learned-write" then
+    return "routine_approvals:" .. workdir_id(), true
+  end
+  return "routine_approvals", false
+end
+
+local function load_approval_for(r)
+  local key, scoped = approval_key_for(r)
+  local all = stored(key)
+  local prev = type(all[r.name]) == "table" and all[r.name] or nil
+  if not prev and scoped then
+    local legacy = stored("routine_approvals")[r.name]
+    if type(legacy) == "table" and legacy.workspace == magi.workdir() then
+      prev = legacy
+    end
+  end
+  if prev and prev.workspace and prev.workspace ~= magi.workdir() then
+    return nil, key, all
+  end
+  return prev, key, all
+end
+
 local function lifecycle_key()
-  return "routine_lifecycle:" .. magi.sha256(magi.workdir())
+  return scoped_store_key("routine_lifecycle:")
 end
 
 local function lifecycle_now()
@@ -344,7 +542,7 @@ end
 -- response identities on the recorded calls); an edited version adds or removes the call sites it changed,
 -- as an estimate. Nothing here calls a model.
 local RV = {}
-function RV.key() return "routine_saving:" .. magi.sha256(magi.workdir()) end
+function RV.key() return scoped_store_key("routine_saving:") end
 function RV.count(script, pattern)
   local n = 0
   for _ in (script or ""):gmatch(pattern) do n = n + 1 end
@@ -365,16 +563,16 @@ function RV.record(name, calls, fallback, occurrences)
   local steps, basis = RV.steps(calls), "observed"
   if not steps then steps, basis = fallback, "estimated" end
   if not steps then return end
-  local all = stored(RV.key())
   local sig = {}
   for _, c in ipairs(calls or {}) do sig[#sig + 1] = c.tool end
   -- learned from two observed occurrences of the same stretch
-  all[name] = { version = r.fingerprint, steps = steps, sites = RV.sites(r.script), basis = basis,
-    sig = #sig > 0 and sig or nil, occ = occurrences or 2 }
-  magi.store_set(RV.key(), all)
+  update_scoped("routine_saving:", nil, function(all)
+    all[name] = { version = r.fingerprint, steps = steps, sites = RV.sites(r.script), basis = basis,
+      sig = #sig > 0 and sig or nil, occ = occurrences or 2 }
+  end)
 end
 function RV.of(r)
-  local s = stored(RV.key())[r.name]
+  local s = stored_scoped("routine_saving:")[r.name]
   local judges = RV.count(r.script, "judge%s*%(")
   if type(s) ~= "table" then
     local d = r.description or ""
@@ -470,18 +668,18 @@ local function record_routine_use(r, succeeded)
   if r.status ~= "auto-review" and r.status ~= "learned-write" then return end
   local now = lifecycle_now()
   if not now then return end
-  local key = lifecycle_key()
-  local state = stored(key)
-  local entry = lifecycle_entry(state, r, now)
-  entry.last_used = now
-  entry.runs = (entry.runs or 0) + 1
-  entry.failures = succeeded and 0 or (entry.failures or 0) + 1
-  magi.store_set(key, state)
+  update_scoped("routine_lifecycle:", nil, function(state)
+    local entry = lifecycle_entry(state, r, now)
+    entry.last_used = now
+    entry.runs = (entry.runs or 0) + 1
+    entry.failures = succeeded and 0 or (entry.failures or 0) + 1
+  end)
 end
 
 -- note_sequence counts a successful dummy plug run's calls by their sequence of tools (repeats of one
 -- tool folded). A read-only sequence seen CANDIDATE_AFTER times becomes a routine candidate the
 -- person can review and register; nothing is registered on the model's say-so.
+-- Shared repo counts store only structural tool sequences; raw scripts and goals stay local to the worktree.
 local function note_sequence(goal, script, seq)
   if #seq < 2 then return nil end
   local parts, tools, set = {}, {}, {}
@@ -492,17 +690,20 @@ local function note_sequence(goal, script, seq)
   end
   table.sort(tools)
   local key = table.concat(parts, ">")
-  local seen = stored("routine_seen")
-  local s = type(seen[key]) == "table" and seen[key] or { count = 0 }
-  s.count, s.goal, s.script, s.tools = (tonumber(s.count) or 0) + 1, goal, script, tools
-  seen[key] = s
-  magi.store_set("routine_seen", seen)
-  if s.count ~= CANDIDATE_AFTER then return nil end
-  local cands = stored("routine_candidates")
+  local count = 0
+  update_scoped("routine_seen:", nil, function(seen)
+    local s = type(seen[key]) == "table" and seen[key] or { count = 0 }
+    count = (tonumber(s.count) or 0) + 1
+    seen[key] = { count = count, tools = tools }
+  end)
+  if count ~= CANDIDATE_AFTER then return nil end
   local id = "c" .. magi.sha256(key):sub(1, 8)
-  cands[id] = { id = id, sequence = key, goal = goal, script = script, tools = tools, count = s.count }
-  magi.store_set("routine_candidates", cands)
-  return cands[id]
+  local cand = { id = id, sequence = key, goal = goal, script = script, tools = tools, count = count }
+  local ckey = "routine_candidates_local:" .. workdir_id()
+  update_stored(ckey, function(cands)
+    cands[id] = cand
+  end)
+  return cand
 end
 
 -- Traces and drafts. tool_finished and user_message say what this conversation's tools did, turn by
@@ -531,8 +732,8 @@ local function load_trace(sid)
   return t
 end
 
-local function load_candidates()
-  local cands, changed = stored("routine_candidates"), false
+local function scrub_trace_candidates(cands)
+  local changed = false
   for _, c in pairs(cands) do
     if type(c) == "table" and c.kind == "trace" then
       if c.prompt ~= nil or c.script ~= nil then changed = true end
@@ -542,11 +743,51 @@ local function load_candidates()
       end
     end
   end
-  if changed then
-    local ok, err = magi.store_set("routine_candidates", cands)
-    if not ok then magi.log("[routine] could not clean legacy candidates: " .. tostring(err)) end
+  return changed
+end
+
+local function candidates_key()
+  return "routine_candidates:" .. scope_id()
+end
+
+local function local_candidates_key()
+  return "routine_candidates_local:" .. workdir_id()
+end
+
+local function load_candidates()
+  local out = {}
+  local shared = stored(candidates_key())
+  if scrub_trace_candidates(shared) then
+    local ok, err = magi.store_set(candidates_key(), shared)
+    if not ok then magi.log("[routine] could not clean trace candidates: " .. tostring(err)) end
   end
-  return cands
+  for id, c in pairs(shared) do out[id] = c end
+  if not repo_id() then
+    local legacy = stored("routine_candidates")
+    if scrub_trace_candidates(legacy) then
+      local ok, err = magi.store_set("routine_candidates", legacy)
+      if not ok then magi.log("[routine] could not clean legacy candidates: " .. tostring(err)) end
+    end
+    for id, c in pairs(legacy) do if out[id] == nil then out[id] = c end end
+  else
+    local legacy = stored("routine_candidates")
+    if scrub_trace_candidates(legacy) then
+      local ok, err = magi.store_set("routine_candidates", legacy)
+      if not ok then magi.log("[routine] could not clean legacy candidates: " .. tostring(err)) end
+    end
+  end
+  for id, c in pairs(stored(local_candidates_key())) do out[id] = c end
+  return out
+end
+
+local function remove_candidate(id)
+  for _, key in ipairs({ local_candidates_key(), candidates_key(), not repo_id() and "routine_candidates" or nil }) do
+    update_stored(key, function(cands)
+      if cands[id] == nil then return nil, false end
+      cands[id] = nil
+      return cands, true
+    end)
+  end
 end
 
 local function clean_traces()
@@ -786,9 +1027,15 @@ RV.prompts = {}
 function RV.topic(text, common)
   if not text or not common then return end
   local words, seen = {}, {}
+  local salt = scope_salt()
+  local wd = magi.workdir()
   for word in text:sub(1,4096):lower():gmatch("%S+") do
-    local key = magi.sha256(magi.workdir() .. "\0request\0" .. word):sub(1,20)
-    if common[key] and not seen[word] and #word <= 24 and not word:find("[%p%d%c]") then
+    local key = magi.sha256(salt .. "\0request\0" .. word):sub(1,20)
+    local matched = common[key]
+    if not matched and salt ~= wd then
+      matched = common[magi.sha256(wd .. "\0request\0" .. word):sub(1,20)]
+    end
+    if matched and not seen[word] and #word <= 24 and not word:find("[%p%d%c]") then
       words[#words+1], seen[word] = word, true
       if #words == 4 then break end
     end
@@ -798,12 +1045,21 @@ function RV.topic(text, common)
 end
 
 function RV.repository()
-  local id = magi.repository_id and magi.repository_id()
-  return id and id ~= "" and id or magi.sha256(magi.workdir())
+  return scope_id()
 end
 
 local function context_key(name)
-  return "routine_case:" .. magi.sha256(magi.workdir() .. "\0" .. name)
+  return "routine_case:" .. magi.sha256(scope_salt() .. "\0" .. name)
+end
+
+local function load_context(name)
+  local case = stored(context_key(name))
+  if next(case) then return case end
+  if repo_id() then
+    local legacy = stored("routine_case:" .. magi.sha256(magi.workdir() .. "\0" .. name))
+    if next(legacy) then return legacy end
+  end
+  return case
 end
 
 -- save_routine writes the routine file. Saving is choosing what to keep; running it is approved
@@ -819,10 +1075,13 @@ local function save_routine(name, description, d, source, dry, draft, automatic,
     if count>=100 then return nil,"procedure capacity reached" end
   end
   local paths = routine_paths(name)
-  local path = paths[1]
   for _, existing in ipairs(paths) do
     if type(magi.read_file(existing)) == "string" then return nil, existing .. " already exists; pick another name" end
   end
+  if can_repo_fs() and type(magi.repo_read_file(repo_routine_rel(name))) == "string" then
+    return nil, repo_routine_path(name) .. " already exists; pick another name"
+  end
+  local path = use_repo_store(automatic, learned_write, source) and repo_routine_path(name) or paths[1]
   local fm = { "---", "kind: routine" }
   if draft then fm[#fm + 1] = "status: draft" end
   if automatic then fm[#fm + 1] = "status: auto-review" end
@@ -842,7 +1101,7 @@ local function save_routine(name, description, d, source, dry, draft, automatic,
     note = usage_markdown(routine_usage(description,magi.json_decode(d.inputs),source)) .. "\n" .. note
   end
   local body = table.concat(fm, "\n") .. "\n" .. note .. "\n```lua\n" .. d.script .. "\n```\n"
-  local ok, err = magi.write_file(path, body)
+  local ok, err = write_routine_path(path, body)
   if not ok then return nil, "could not write " .. path .. ": " .. tostring(err) end
   local digest = magi.sha256(body)
   if automatic or learned_write or source:match("^verified ") then
@@ -854,7 +1113,7 @@ end
 
 local function reader_capacity()
   local active, total = 0, 0
-  local state = stored(lifecycle_key())
+  local state = stored_scoped("routine_lifecycle:")
   for _, name in ipairs(routine_names()) do
     if name:match("^auto%-t%x+$") then
       local ok, r = pcall(load_routine, name)
@@ -1011,39 +1270,46 @@ end
 -- was saved. Retain a bounded set of terms common to separate requests.
 function RV.refine(name,entry,sid)
   if not next(entry.common_terms or {}) and not entry.request_id then return end
-  local key=context_key(name)
-  local case=stored(key)
   local r=load_routine(name)
-  if not r or case.digest~=r.file_sha256 then return end
-  local terms=case.terms or {}
-  local total=0
-  for _ in pairs(terms) do total=total+1 end
-  for hash in pairs(entry.common_terms or {}) do
-    if total<48 and not terms[hash] then terms[hash]=true;total=total+1 end
-  end
-  case.terms=terms
-  -- Keep co-occurrence by request. Two words from unrelated jobs do
-  -- not together establish a match.
-  if entry.last_terms and entry.request_id then
-    local hashes={}
-    for hash in pairs(entry.last_terms) do hashes[#hashes+1]=hash end
-    table.sort(hashes)
-    local sample=table.concat(hashes," ")
-    case.examples=case.examples or {}
-    if sample~=case.examples[#case.examples] then
-      case.examples[#case.examples+1]=sample
-      if #case.examples>6 then table.remove(case.examples,2) end
+  if not r then return end
+  local key=context_key(name)
+  local legacy=load_context(name)
+  local topic=RV.topic(RV.prompts[sid],entry.common_terms)
+  update_stored(key, function(case)
+    if not next(case) and next(legacy) then
+      for k,v in pairs(legacy) do case[k]=v end
     end
-  end
-  if entry.request_id then
-    case.requests=case.requests or {}
-    if case.requests[#case.requests]~=entry.request_id then
-      case.requests[#case.requests+1]=entry.request_id
-      if #case.requests>6 then table.remove(case.requests,2) end
+    if case.digest~=r.file_sha256 then return nil, false end
+    local terms=case.terms or {}
+    local total=0
+    for _ in pairs(terms) do total=total+1 end
+    for hash in pairs(entry.common_terms or {}) do
+      if total<48 and not terms[hash] then terms[hash]=true;total=total+1 end
     end
-  end
-  case.context=case.context or RV.topic(RV.prompts[sid],entry.common_terms)
-  magi.store_set(key,case)
+    case.terms=terms
+    -- Keep co-occurrence by request. Two words from unrelated jobs do
+    -- not together establish a match.
+    if entry.last_terms and entry.request_id then
+      local hashes={}
+      for hash in pairs(entry.last_terms) do hashes[#hashes+1]=hash end
+      table.sort(hashes)
+      local sample=table.concat(hashes," ")
+      case.examples=case.examples or {}
+      if sample~=case.examples[#case.examples] then
+        case.examples[#case.examples+1]=sample
+        if #case.examples>6 then table.remove(case.examples,2) end
+      end
+    end
+    if entry.request_id then
+      case.requests=case.requests or {}
+      if case.requests[#case.requests]~=entry.request_id then
+        case.requests[#case.requests+1]=entry.request_id
+        if #case.requests>6 then table.remove(case.requests,2) end
+      end
+    end
+    case.context=case.context or topic
+    return case, true
+  end)
 end
 
 local function observe_request(entry, terms, turn, request_id)
@@ -1088,10 +1354,10 @@ local function save_shell_chain(dependency)
     local slots = stage.slots or {}
     if #slots > 1 and type(slots[1]) ~= "string" then return end
   end
-  local id = magi.sha256("shell chain\n" .. magi.workdir() .. "\n" .. dependency.key ..
+  local id = magi.sha256("shell chain\n" .. scope_salt() .. "\n" .. dependency.key ..
     "\n" .. magi.json_encode(dependency.chain)):sub(1, 20)
   local name = "write-" .. id
-  local receipt = stored("routine_learned_write:" .. id)
+  local receipt = learned_write_receipt(id)
   if receipt.workspace == magi.workdir() and receipt.digest then
     local ok, r = pcall(load_routine, name)
     if ok and r and r.file_sha256 == receipt.digest then return name end
@@ -1149,7 +1415,7 @@ print(out)]]
   local path, _, digest = save_routine(name, description, d,
     "repeated shell graph " .. dependency.key, dry .. " (synthetic arguments)", false, false, true)
   if path then
-    magi.store_set("routine_learned_write:" .. id, {digest=digest, workspace=magi.workdir()})
+    save_learned_write_receipt(id, digest)
     return name
   end
 end
@@ -1246,58 +1512,91 @@ local function save_pipeline_family(id, core, evidence)
   local path,_,digest=save_routine(name,"Shell pipeline: "..table.concat(synopsis," | "),d,
     "repeated variable-width pipeline "..id,dry,false,false,true)
   if path then
-    magi.store_set("routine_learned_write:"..id,{digest=digest,workspace=magi.workdir()})
+    save_learned_write_receipt(id,digest)
     return name
   end
 end
 
+local function pipeline_family_id(core, salt)
+  return magi.sha256("variable pipeline v1\n"..(salt or scope_salt()).."\n"..magi.json_encode(core)):sub(1,20)
+end
+
+local function lookup_pipeline_family(core)
+  local families=stored_scoped("routine_pipeline_families:")
+  local id=pipeline_family_id(core)
+  local family=families[id]
+  if not family and repo_id() then
+    local lid=pipeline_family_id(core, magi.workdir())
+    if lid~=id and families[lid] then return families[lid], lid end
+  end
+  return family, id
+end
+
 local function observe_pipeline_families(rows, ev, trace)
   if not rows or #rows == 0 or magi.platform()=="windows" then return end
-  local store_key="routine_pipeline_families:"..magi.sha256(magi.workdir())
-  local state=stored(store_key)
-  local occurrence=ev.session..":"..(ev.call_id ~= "" and ev.call_id or tostring(trace.next))
-  local changed=false
-  local covered={}
+  local occurrence=scoped_session_id(ev.session)..":"..(ev.call_id ~= "" and ev.call_id or tostring(trace.next))
+  local salt=scope_salt()
+  local has_repo=repo_id() ~= nil
+  local prepared={}
   for _,row in ipairs(rows or {}) do
     local core,tail,patterns,width,label=pipeline_layout(row)
     if #core >= 3 then
-      local id=magi.sha256("variable pipeline v1\n"..magi.workdir().."\n"..magi.json_encode(core)):sub(1,20)
-      local e=state[id]
-      if e and e.name and not magi.read_file(routine_paths(e.name)[1]) then
-        state[id], e, changed = nil, nil, true
+      local id=pipeline_family_id(core, salt)
+      local lid=has_repo and pipeline_family_id(core, magi.workdir()) or nil
+      prepared[#prepared+1]={row=row,core=core,tail=tail,patterns=patterns,width=width,label=label,id=id,legacy_id=lid}
+    end
+  end
+  if #prepared == 0 then return {} end
+  local existing_files={}
+  local cur_view=stored_scoped("routine_pipeline_families:")
+  for _,p in ipairs(prepared) do
+    local e=cur_view[p.id] or (p.legacy_id and cur_view[p.legacy_id])
+    if e and e.name then existing_files[e.name]=has_routine_file(e.name) end
+  end
+  local covered={}
+  update_scoped("routine_pipeline_families:", nil, function(state)
+    local changed=false
+    for _,p in ipairs(prepared) do
+      local e=state[p.id]
+      if not e and p.legacy_id and p.legacy_id ~= p.id and state[p.legacy_id] then
+        e = state[p.legacy_id]
+        state[p.id], changed = e, true
+      end
+      if e and e.name and existing_files[e.name]==false then
+        state[p.id], e, changed = nil, nil, true
       end
       if not e then
         local n=0
         for _ in pairs(state) do n=n+1 end
-        if n < 200 then e={first=occurrence,width=width,patterns=patterns,tails={},label=label}; state[id]=e end
+        if n < 200 then e={first=occurrence,width=p.width,patterns=p.patterns,tails={},label=p.label}; state[p.id]=e; changed=true end
       end
       if e and not e.name then
         changed=true
         for key,v in pairs(e.patterns) do
-          if patterns[key] ~= v then e.patterns[key] = nil end
+          if p.patterns[key] ~= v then e.patterns[key] = nil end
         end
-        if width ~= e.width then e.varied=true end
-        if #tail>0 and #e.tails<8 then
+        if p.width ~= e.width then e.varied=true end
+        if #p.tail>0 and #e.tails<8 then
           local seen=false
-          for _,form in ipairs(e.tails) do if magi.json_encode(form)==magi.json_encode(tail) then seen=true end end
-          if not seen then e.tails[#e.tails+1]=tail end
+          for _,form in ipairs(e.tails) do if magi.json_encode(form)==magi.json_encode(p.tail) then seen=true end end
+          if not seen then e.tails[#e.tails+1]=p.tail end
         end
         -- Not saved: one bash call is one model response, so a routine for it saves no model call.
       end
       -- A saved family covers only the observed input layout and output stages.
-      if e and e.name and row.graph then
+      if e and e.name and p.row.graph then
         local fits=true
-        for k,v in pairs(e.patterns) do if patterns[k]~=v then fits=false end end
-        if #tail>0 then
+        for k,v in pairs(e.patterns) do if p.patterns[k]~=v then fits=false end end
+        if #p.tail>0 then
           local found=false
-          for _,form in ipairs(e.tails) do if magi.json_encode(form)==magi.json_encode(tail) then found=true; break end end
+          for _,form in ipairs(e.tails) do if magi.json_encode(form)==magi.json_encode(p.tail) then found=true; break end end
           fits=fits and found
         end
-        if fits then covered[row.graph]=e.name end
+        if fits then covered[p.row.graph]=e.name end
       end
     end
-  end
-  if changed then magi.store_set(store_key,state) end
+    return state, changed
+  end)
   return covered
 end
 
@@ -1347,11 +1646,10 @@ end
 -- Compare its fixed patterns and bind any remaining pattern inputs explicitly.
 local function existing_inventory_family(core,patterns)
   if #core~=3 then return end
-  local id=magi.sha256("variable pipeline v1\n"..magi.workdir().."\n"..magi.json_encode(core)):sub(1,20)
-  local family=stored("routine_pipeline_families:"..magi.sha256(magi.workdir()))[id]
+  local family, id=lookup_pipeline_family(core)
   if not family or not family.name then return end
   local r=load_routine(family.name)
-  local receipt=stored("routine_learned_write:"..id)
+  local receipt=learned_write_receipt(id)
   if not r or receipt.workspace~=magi.workdir() or r.file_sha256~=receipt.digest then return end
   for k,value in pairs(family.patterns or {}) do if patterns[k]~=value then return end end
   local constants={}
@@ -1360,20 +1658,20 @@ local function existing_inventory_family(core,patterns)
 end
 
 -- Reordering the same operands does not provide independent evidence. Keep only
--- a workspace-scoped digest of the set, separate from the ordered binding check.
+-- a repository-scoped digest of the set, separate from the ordered binding check.
 local function inventory_set_digest(items)
   local sorted={}
   for i,item in ipairs(items) do sorted[i]=item end
   table.sort(sorted)
-  return magi.sha256(magi.workdir().."\0"..magi.json_encode(sorted))
+  return magi.sha256(scope_salt().."\0"..magi.json_encode(sorted))
 end
 
 magi.on("inventory_routine",function(ev)
   if magi.platform()=="windows" then return end
   local target=magi.json_decode(ev.inventory)
-  local store_key="routine_inventory_edges_v2:"..magi.sha256(magi.workdir())
-  local edges=stored(store_key)
+  local edges, store_key=stored_scoped("routine_inventory_edges_v2:")
   local edge=edges[target.source]
+  local salt=scope_salt()
   if ev.consumer~="" then
     local calls=magi.json_decode(ev.consumer)
     if calls.command then calls={calls} end
@@ -1386,7 +1684,7 @@ magi.on("inventory_routine",function(ev)
       end
     end
     if not core then return end
-    local id=magi.sha256("inventory edge v1\n"..magi.workdir().."\n"..magi.json_encode({core,bindings,patterns})):sub(1,20)
+    local id=magi.sha256("inventory edge v1\n"..salt.."\n"..magi.json_encode({core,bindings,patterns})):sub(1,20)
     if edge and edge.id~=id then
       edge.ambiguous=true
     elseif not edge then
@@ -1394,32 +1692,31 @@ magi.on("inventory_routine",function(ev)
       for _ in pairs(edges) do count=count+1 end
       if count>=200 then return end
       local first={}
-      for _,field in pairs(bindings) do first[field]=magi.sha256(magi.workdir().."\0"..target.fields[field]) end
+      for _,field in pairs(bindings) do first[field]=magi.sha256(salt.."\0"..target.fields[field]) end
       edges[target.source]={id=id,width=#target.items,items_digest=inventory_set_digest(target.items),first=first,bindings=bindings,shape=shape}
     elseif not edge.ambiguous and not edge.name then
       if edge.width==#target.items then
         if not edge.items_digest then
           -- Older pending records have no set evidence. Start at this observation.
           edge.items_digest=inventory_set_digest(target.items)
-          for field in pairs(edge.first) do edge.first[field]=magi.sha256(magi.workdir().."\0"..target.fields[field]) end
-          magi.store_set(store_key,edges)
+          for field in pairs(edge.first) do edge.first[field]=magi.sha256(salt.."\0"..target.fields[field]) end
+          store_save(store_key,edges)
           return
         end
         if edge.items_digest==inventory_set_digest(target.items) then return end
       end
       for field,hash in pairs(edge.first) do
-        if magi.sha256(magi.workdir().."\0"..target.fields[field])==hash then return end
+        if magi.sha256(salt.."\0"..target.fields[field])==hash then return end
       end
       edge.name,edge.constants=existing_inventory_family(core,patterns)
       if not edge.name then
         local name="write-"..id
         local r=load_routine(name)
-        local receipt=stored("routine_learned_write:"..id)
+        local receipt=learned_write_receipt(id)
         if r and receipt.workspace==magi.workdir() and receipt.digest==r.file_sha256 then edge.name=name
         else
           -- Output pipelines observed for the same three stages (one-call runs are observed, not saved).
-          local family=#core==3 and stored("routine_pipeline_families:"..magi.sha256(magi.workdir()))[
-            magi.sha256("variable pipeline v1\n"..magi.workdir().."\n"..magi.json_encode(core)):sub(1,20)]
+          local family=#core==3 and lookup_pipeline_family(core)
           edge.name=save_pipeline_family(id,core,{patterns=patterns,tails=type(family)=="table" and family.tails or {}})
         end
       end
@@ -1429,15 +1726,20 @@ magi.on("inventory_routine",function(ev)
       if edge.fixed_width and edge.fixed_width~=#target.items then edge.fixed_width=nil end
       edge.shape=shape
     else return end
-    magi.store_set(store_key,edges)
+    update_scoped("routine_inventory_edges_v2:", nil, function(cur)
+      cur[target.source]=edges[target.source]
+    end)
     return
   end
   if not edge or edge.ambiguous or not edge.name or (edge.fixed_width and edge.fixed_width~=#target.items) then return end
   if magi.store_get("auto_run_inventory") ~= true then return end
   local r=load_routine(edge.name)
-  if not r then edges[target.source]=nil; magi.store_set(store_key,edges); return end
-  local receipt=stored("routine_learned_write:"..edge.name:sub(7))
-  if receipt.workspace~=magi.workdir() or receipt.digest~=r.file_sha256 or lifecycle_state(stored(lifecycle_key())[r.name],r) then return end
+  if not r then
+    update_scoped("routine_inventory_edges_v2:", nil, function(cur) cur[target.source]=nil end)
+    return
+  end
+  local receipt=learned_write_receipt(edge.name:sub(7))
+  if receipt.workspace~=magi.workdir() or receipt.digest~=r.file_sha256 or lifecycle_state(stored_scoped("routine_lifecycle:")[r.name],r) then return end
   local args={items=target.items}
   for key,field in pairs(edge.bindings) do args[key]=target.fields[field] end
   for key,value in pairs(edge.constants or {}) do args[key]=value end
@@ -1453,7 +1755,7 @@ local function record_shell_cost(name, arm, ev, trace)
   if not name or not trace.request_id or (ev.authored_model or "") == "" then return end
   local r=load_routine(name)
   if not r or not (r.source or ""):match("^repeated shell graph ") or next(r.inputs.properties or {}) then return end
-  local receipt=stored("routine_learned_write:"..name:sub(7))
+  local receipt=learned_write_receipt(name:sub(7))
   if receipt.digest~=r.file_sha256 or receipt.workspace~=magi.workdir() then return end
   local key="routine_call_cost:"..name
   local record=stored(key)
@@ -1484,57 +1786,100 @@ local function measured_shell_match(name,r,request,model)
   return direct.errors>=2 or ((direct.metered or 0)>=2 and (wrapper.metered or 0)>=2 and wrapper.max<direct.min)
 end
 
-local function observe_shell_dependencies(session, call, dependencies, trace, covered)
-  if type(dependencies) ~= "table" or #dependencies == 0 then return end
-  local key = "routine_shell_dependencies:" .. magi.sha256(magi.workdir()):sub(1, 20)
-  local state = stored(key)
-  local entries = type(state.entries) == "table" and state.entries or {}
-  local order = type(state.order) == "table" and state.order or {}
-  local occurrence = session .. ":" .. call
-  for _, dependency in ipairs(dependencies) do
-    local id = dependency.key
-    local entry = entries[id]
-    local layout = dependency.chain and magi.sha256(magi.json_encode(dependency.chain))
-    if layout then
-      local variant = magi.sha256(dependency.key .. ":" .. layout)
-      if entries[variant] or (entry and entry.layout and entry.layout ~= layout) then
-        id, entry = variant, entries[variant]
+local function merge_shell_deps(cur, legacy)
+  local entries = type(cur.entries) == "table" and cur.entries or {}
+  local order = type(cur.order) == "table" and cur.order or {}
+  if type(legacy) == "table" and type(legacy.entries) == "table" then
+    local present = {}
+    for _, id in ipairs(order) do present[id] = true end
+    for _, id in ipairs(type(legacy.order) == "table" and legacy.order or {}) do
+      if entries[id] == nil and legacy.entries[id] ~= nil then
+        entries[id] = legacy.entries[id]
+        if not present[id] then order[#order + 1], present[id] = id, true end
       end
     end
-    if not entry then
-      entry = { label = dependency.label, hits = 0 }
-      entries[id] = entry
-      order[#order + 1] = id
-    end
-    if entry.routine and not magi.read_file(routine_paths(entry.routine)[1]) then
-      entry.routine, entry.layout_occurrence = nil, occurrence
-    end
-    if entry.last ~= occurrence then
-      entry.hits, entry.last = entry.hits + 1, occurrence
-    end
-    entry.conditions = dependency.conditions
-    entry.file_edges = dependency.file_edges
-    entry.pipes = dependency.pipes
-    if (tonumber(entry.conditions) or 0) >= 2 or (tonumber(entry.file_edges) or 0) >= 2 or (entry.pipes or 0) >= 2 then
-      observe_request(entry, trace.request_terms, session .. ":" .. trace.turn, trace.request_id)
-    end
-    if layout then
-      local requests = entry.runnable_requests or {}
-      if requests.last ~= occurrence then
-        requests.hits, requests.last = (requests.hits or 0) + 1, occurrence
-        observe_request(requests, trace.request_terms, session .. ":" .. trace.turn, trace.request_id)
-      end
-      entry.runnable_requests = requests
-      entry.covered_by = covered and covered[dependency.key]
-      -- The layout is remembered for hints and graphs but not saved as a routine: the chain was one bash
-      -- call, one model response, so running it as a routine would save no model call.
-      if not entry.routine then
-        entry.layout, entry.layout_occurrence = layout, occurrence
+    for id, v in pairs(legacy.entries) do
+      if entries[id] == nil then
+        entries[id] = v
+        if not present[id] then order[#order + 1], present[id] = id, true end
       end
     end
   end
-  while #order > 200 do entries[table.remove(order, 1)] = nil end
-  magi.store_set(key, { entries = entries, order = order })
+  cur.entries, cur.order = entries, order
+  return cur
+end
+
+local function load_shell_dependencies()
+  local key = scoped_store_key("routine_shell_dependencies:", 20)
+  local cur = stored(key)
+  local lkey = legacy_workdir_key("routine_shell_dependencies:", 20)
+  if lkey and lkey ~= key then
+    return merge_shell_deps(cur, stored(lkey)), key
+  end
+  return merge_shell_deps(cur, nil), key
+end
+
+local function observe_shell_dependencies(session, call, dependencies, trace, covered)
+  if type(dependencies) ~= "table" or #dependencies == 0 then return end
+  local key = scoped_store_key("routine_shell_dependencies:", 20)
+  local lkey = legacy_workdir_key("routine_shell_dependencies:", 20)
+  local legacy = (lkey and lkey ~= key) and stored(lkey) or nil
+  local existing_view = load_shell_dependencies()
+  local routine_present = {}
+  for _, entry in pairs(existing_view.entries or {}) do
+    if entry.routine then routine_present[entry.routine] = has_routine_file(entry.routine) end
+  end
+  local occurrence = scoped_session_id(session) .. ":" .. tostring(call)
+  local turn_id = scoped_session_id(session) .. ":" .. tostring(trace.turn)
+  update_stored(key, function(state)
+    merge_shell_deps(state, legacy)
+    local entries = state.entries
+    local order = state.order
+    for _, dependency in ipairs(dependencies) do
+      local id = dependency.key
+      local entry = entries[id]
+      local layout = dependency.chain and magi.sha256(magi.json_encode(dependency.chain))
+      if layout then
+        local variant = magi.sha256(dependency.key .. ":" .. layout)
+        if entries[variant] or (entry and entry.layout and entry.layout ~= layout) then
+          id, entry = variant, entries[variant]
+        end
+      end
+      if not entry then
+        entry = { label = dependency.label, hits = 0 }
+        entries[id] = entry
+        order[#order + 1] = id
+      end
+      if entry.routine and routine_present[entry.routine] == false then
+        entry.routine, entry.layout_occurrence = nil, occurrence
+      end
+      if entry.last ~= occurrence then
+        entry.hits, entry.last = entry.hits + 1, occurrence
+      end
+      entry.conditions = dependency.conditions
+      entry.file_edges = dependency.file_edges
+      entry.pipes = dependency.pipes
+      if (tonumber(entry.conditions) or 0) >= 2 or (tonumber(entry.file_edges) or 0) >= 2 or (entry.pipes or 0) >= 2 then
+        observe_request(entry, trace.request_terms, turn_id, trace.request_id)
+      end
+      if layout then
+        local requests = entry.runnable_requests or {}
+        if requests.last ~= occurrence then
+          requests.hits, requests.last = (requests.hits or 0) + 1, occurrence
+          observe_request(requests, trace.request_terms, turn_id, trace.request_id)
+        end
+        entry.runnable_requests = requests
+        entry.covered_by = covered and covered[dependency.key]
+        -- The layout is remembered for hints and graphs but not saved as a routine: the chain was one bash
+        -- call, one model response, so running it as a routine would save no model call.
+        if not entry.routine then
+          entry.layout, entry.layout_occurrence = layout, occurrence
+        end
+      end
+    end
+    while #order > 200 do entries[table.remove(order, 1)] = nil end
+    return { entries = entries, order = order }, true
+  end)
 end
 
 -- Compare both dry traces before retaining a parameterized program.
@@ -1562,9 +1907,12 @@ function RV.learnScript(script, seq)
     current.direct=current.direct or {}
     current.direct[name]=true
     magi.store_set(trace_key(magi.session_id()),current)
-    local k="routine_code_terms:"..magi.sha256(magi.workdir()..name)
+    local k="routine_code_terms:"..magi.sha256(scope_salt().."\0"..name)
     local evidence=stored(k)
-    if observe_request(evidence,current.request_terms,magi.session_id()..":"..current.turn,current.request_id) then
+    if not next(evidence) and repo_id() then
+      evidence=stored("routine_code_terms:"..magi.sha256(magi.workdir()..name))
+    end
+    if observe_request(evidence,current.request_terms,scoped_session_id(magi.session_id())..":"..current.turn,current.request_id) then
       RV.refine(name,evidence,magi.session_id())
       magi.store_set(k,evidence)
     end
@@ -1579,21 +1927,24 @@ function RV.learnScript(script, seq)
   local replay,problem,after=magi.run_script(setup..bind..code,opts)
   if problem or replay~=output or magi.json_encode(calls)~=magi.json_encode(after) then return end
   local key="routine_code_v1:"..RV.repository()
-  local state=stored(key)
   local trace=load_trace(magi.session_id())
   local value=magi.sha256(encoded)
-  local old=state[sig]
-  if not old then
-    state[sig]={value=value,terms=trace.request_terms}
-    local n=0
-    for _ in pairs(state) do n=n+1 end
-    if n>128 then state[next(state)]=nil end
-    magi.store_set(key,state,true)
-    return
-  end
-  if old.value==value then return end
-  local common={}
-  for hash in pairs(trace.request_terms or {}) do if (old.terms or {})[hash] then common[hash]=true end end
+  local should_save, common = false, {}
+  update_stored(key, function(state)
+    local old=state[sig]
+    if not old then
+      state[sig]={value=value,terms=trace.request_terms}
+      local n=0
+      for _ in pairs(state) do n=n+1 end
+      if n>128 then state[next(state)]=nil end
+      return state, true
+    end
+    if old.value==value then return nil, false end
+    for hash in pairs(trace.request_terms or {}) do if (old.terms or {})[hash] then common[hash]=true end end
+    should_save = true
+    return nil, false
+  end)
+  if not should_save then return end
   local def={script=code,tools=tools,terms=common,context=trace.task_label or trace.task_context or RV.topic(RV.prompts[magi.session_id()],common),
     inputs=magi.json_encode({type="object",properties=properties,required=required})}
   local label="Reuse "..table.concat(tools," then ").." with "..table.concat(required,", ")
@@ -1606,8 +1957,22 @@ function RV.learnScript(script, seq)
   end
 end
 
+local function runs_key()
+  return "routine_runs:" .. workdir_id()
+end
+
+local function load_runs()
+  local runs = stored(runs_key())
+  if type(runs.list) == "table" and #runs.list > 0 then return runs end
+  if not repo_id() then
+    local legacy = stored("routine_runs")
+    if type(legacy.list) == "table" and #legacy.list > 0 then return legacy end
+  end
+  return runs
+end
+
 local function note_run(goal, script, seq)
-  local runs = stored("routine_runs")
+  local runs = stored(runs_key())
   local list = type(runs.list) == "table" and runs.list or {}
   local tools, set = {}, {}
   for _, t in ipairs(seq) do
@@ -1618,14 +1983,14 @@ local function note_run(goal, script, seq)
   list[#list + 1] = { id = id, goal = goal, script = script, tools = tools, at = magi.time() }
   while #list > RUNS_KEEP do table.remove(list, 1) end
   runs.list = list
-  magi.store_set("routine_runs", runs)
+  magi.store_set(runs_key(), runs)
   return id
 end
 
 local function request_terms(text)
   local terms, count = {}, 0
   if type(text) ~= "string" then return terms end
-  local prefix = magi.workdir() .. "\0request\0"
+  local prefix = scope_salt() .. "\0request\0"
   for word in text:sub(1, 4096):lower():gmatch("[^%s%p]+") do
     if #word >= 4 and #word <= 40 then
       local key = magi.sha256(prefix .. word):sub(1, 20)
@@ -1645,8 +2010,7 @@ end
 do
   local function save(id, op, task_context, terms)
     local name = "write-" .. id
-    local existing = magi.read_file(routine_paths(name)[1])
-    if existing then return true end
+    if has_routine_file(name) then return true end
     local n = 0
     for _, v in ipairs(routine_names()) do if v:match("^write%-%x+$") then n=n+1 end end
     if n >= 100 then return end
@@ -1698,7 +2062,7 @@ do
     if not pass then return end
     local path,_,digest=save_routine(name,"Process each supplied file with "..layout,
       {inputs=magi.json_encode(schema),tools={"bash"},script=script,context=task_context,terms=terms},"repeated file pipeline "..id,dry,false,false,true)
-    if path then magi.store_set("routine_learned_write:"..id,{digest=digest,workspace=magi.workdir()});return true end
+    if path then save_learned_write_receipt(id,digest);return true end
   end
   function RV.observe_file_operations(ev,trace)
     if not magi.shell_file_operations or magi.platform()=="windows" or (ev.response_id or "")=="" then return end
@@ -1707,11 +2071,15 @@ do
     local ops=magi.shell_file_operations(args.command)
     if not ops or #ops==0 then return end
     local root=magi.workdir()
+    local salt=scope_salt()
+    local wid=workdir_id()
     local sharedKey="routine_file_evidence:"..RV.repository()
     local shared=stored(sharedKey)
-    local key="routine_file_pipelines:"..magi.sha256(root)
-    local state=stored(key)
-    state.order=state.order or {}
+    local key=scoped_store_key("routine_file_pipelines:")
+    local lkey=legacy_workdir_key("routine_file_pipelines:")
+    local legacy=(lkey and lkey~=key) and stored(lkey) or nil
+    local prepared={}
+    local exists={}
     for _,op in ipairs(ops) do
       for i,stage in ipairs(op.stages) do
         for j,slot in ipairs(stage) do
@@ -1719,112 +2087,148 @@ do
           if prefix then stage[j]={prefix=prefix,field="limit"..i.."_"..j} end
         end
       end
-      local id=magi.sha256(root.."\0file pipeline\0"..magi.json_encode(op.stages)):sub(1,20)
-      local entry=state[id]
-      if not entry then state.order[#state.order+1]=id end
-      if not entry or (entry.saved and not has_routine_file("write-"..id)) then
-        entry={count=0,files={},responses={}}
-        state[id]=entry
-      end
-      if observe_request(entry,trace.request_terms,ev.session..":"..trace.turn,trace.request_id) and entry.saved then
-        RV.refine("write-"..id,entry,ev.session)
-      end
-      local shape=magi.sha256(magi.json_encode(op.stages))
-      local file=magi.sha256(root.."\0"..op.file)
-      local response=magi.sha256(ev.session.."\0"..ev.response_id)
-      local turn=ev.session..":"..trace.turn
-      if entry.turn==turn and entry.response~=response and entry.file~=file then
-        if entry.saved then
-          trace.direct=trace.direct or {}
-          trace.direct["write-"..id]=true
+      local id=magi.sha256(salt.."\0file pipeline\0"..magi.json_encode(op.stages)):sub(1,20)
+      exists[id]=has_routine_file("write-"..id)
+      prepared[#prepared+1]={op=op,id=id,shape=magi.sha256(magi.json_encode(op.stages)),
+        file=magi.sha256(root.."\0"..op.file)}
+    end
+    local response=magi.sha256(scoped_session_id(ev.session).."\0"..ev.response_id)
+    local turn=scoped_session_id(ev.session)..":"..trace.turn
+    local to_save, to_refine, shared_dirty = {}, {}, false
+    update_stored(key, function(state)
+      if type(legacy)=="table" then
+        local seen_ord={}
+        state.order=state.order or {}
+        for _,oid in ipairs(state.order) do seen_ord[oid]=true end
+        for _,oid in ipairs(legacy.order or {}) do
+          if state[oid]==nil and legacy[oid]~=nil then
+            state[oid]=legacy[oid]
+            if not seen_ord[oid] then state.order[#state.order+1], seen_ord[oid]=oid, true end
+          end
         end
-        entry.batch=true
-        shared[shape]=magi.sha256(root)
       end
-      entry.turn,entry.response,entry.file=turn,response,file
-      if not entry.saved and not entry.files[file] and not entry.responses[response] then
-        local inherited=shared[shape] and shared[shape]~=magi.sha256(root)
-        if entry.count<2 and not inherited then
-          entry.count=entry.count+1;entry.files[file]=true
-          entry.responses[response]=true
-        elseif (entry.batch or inherited) and save(id,op,trace.task_label or trace.task_context or RV.topic(RV.prompts[ev.session],entry.common_terms),entry.common_terms) then
-          entry.saved=true
-          if entry.batch then
+      state.order=state.order or {}
+      for _,item in ipairs(prepared) do
+        local id, op, shape, file = item.id, item.op, item.shape, item.file
+        local entry=state[id]
+        if not entry then state.order[#state.order+1]=id end
+        if not entry or (entry.saved and not exists[id]) then
+          entry={count=0,files={},responses={}}
+          state[id]=entry
+        end
+        if observe_request(entry,trace.request_terms,turn,trace.request_id) and entry.saved then
+          to_refine[#to_refine+1]={name="write-"..id,entry={request_id=entry.request_id,last_terms=entry.last_terms,common_terms=entry.common_terms}}
+        end
+        if entry.turn==turn and entry.response~=response and entry.file~=file then
+          if entry.saved then
             trace.direct=trace.direct or {}
             trace.direct["write-"..id]=true
           end
-          RV.refine("write-"..id,entry,ev.session)
-          entry.files,entry.responses=nil,nil
+          entry.batch=true
+          shared[shape]=wid
+          shared_dirty=true
+        end
+        entry.turn,entry.response,entry.file=turn,response,file
+        if not entry.saved and not entry.files[file] and not entry.responses[response] then
+          local inherited=shared[shape] and shared[shape]~=wid
+          if entry.count<2 and not inherited then
+            entry.count=entry.count+1;entry.files[file]=true
+            entry.responses[response]=true
+          elseif (entry.batch or inherited) then
+            to_save[#to_save+1]={id=id,op=op,batch=entry.batch,common_terms=entry.common_terms,last_terms=entry.last_terms,request_id=entry.request_id}
+          end
         end
       end
+      while #state.order>128 do state[table.remove(state.order,1)]=nil end
+      return state, true
+    end)
+    if shared_dirty then
+      update_stored(sharedKey, function(cur)
+        for k,v in pairs(shared) do cur[k]=v end
+        local total=0
+        for _ in pairs(cur) do total=total+1 end
+        while total>128 do cur[next(cur)]=nil; total=total-1 end
+        return cur, true
+      end)
     end
-    local total=0
-    for _ in pairs(shared) do total=total+1 end
-    while total>128 do shared[next(shared)]=nil; total=total-1 end
-    if next(shared) then magi.store_set(sharedKey,shared,true) end
-    while #state.order>128 do state[table.remove(state.order,1)]=nil end
-    magi.store_set(key,state,true)
+    for _,ref in ipairs(to_refine) do
+      RV.refine(ref.name,ref.entry,ev.session)
+    end
+    local saved_ids={}
+    for _,item in ipairs(to_save) do
+      if save(item.id,item.op,trace.task_label or trace.task_context or RV.topic(RV.prompts[ev.session],item.common_terms),item.common_terms) then
+        saved_ids[item.id]=true
+        if item.batch then
+          trace.direct=trace.direct or {}
+          trace.direct["write-"..item.id]=true
+        end
+        RV.refine("write-"..item.id,{request_id=item.request_id,last_terms=item.last_terms,common_terms=item.common_terms},ev.session)
+      end
+    end
+    if next(saved_ids) then
+      update_stored(key, function(state)
+        for id in pairs(saved_ids) do
+          if type(state[id])=="table" then
+            state[id].saved=true
+            state[id].files,state[id].responses=nil,nil
+          end
+        end
+        return state, true
+      end)
+    end
   end
 end
 
-local function observe_write(shapes, sid, calls, writer_shape, writer_labels, same_file, terms, request_id)
-  local key = magi.sha256("write\n" .. magi.workdir() .. "\n" .. table.concat(writer_shape, "\n")):sub(1, 20)
-  local seen = type(shapes[key]) == "table" and shapes[key] or {}
-  if seen.write_saved and not has_routine_file("write-"..key) then seen={} end
-  local previous = seen.write_seen
-  local turn = sid .. ":" .. calls[1].turn
-  local updated = false
-  if #calls > 1 and observe_request(seen, terms, turn, request_id) then
-    shapes[key], updated = seen, true
-    if seen.write_saved and same_file then RV.refine("write-"..key,seen,sid) end
+local function shapes_key()
+  return scoped_store_key("routine_shapes:")
+end
+
+local function trim_shapes(shapes)
+  local n = 0
+  for _ in pairs(shapes) do n = n + 1 end
+  while n > SHAPES_KEEP do
+    shapes[next(shapes)] = nil
+    n = n - 1
   end
-  if not seen.write_saved and (not previous or previous.session ~= sid or previous.last < calls[1].n) then
-    if previous or seen.write_turn then
-      local name = "write-" .. key
-      local existing = magi.read_file(routine_paths(name)[1])
-      if type(existing) == "string" then
-        seen.write_saved = true
-      else
-        local d = draft_from_calls(calls, true)
-        if d and same_file then
-          d.fixtures.step1.path, d.fixtures.step2.path = "fixture.txt", "fixture.txt"
-          local schema = magi.json_decode(d.inputs)
-          schema.required = {"step1"}
-          schema.properties.step2.description = "Optional read arguments. The path defaults to step1.path."
-          d.inputs = magi.json_encode(schema)
-          d.script = [[
+end
+
+local function save_observed_write(key, sid, calls, writer_labels, same_file, seen_snap)
+  local name = "write-" .. key
+  if has_routine_file(name) then return true end
+  local d = draft_from_calls(calls, true)
+  if d and same_file then
+    d.fixtures.step1.path, d.fixtures.step2.path = "fixture.txt", "fixture.txt"
+    local schema = magi.json_decode(d.inputs)
+    schema.required = {"step1"}
+    schema.properties.step2.description = "Optional read arguments. The path defaults to step1.path."
+    d.inputs = magi.json_encode(schema)
+    d.script = [[
 input.step2 = input.step2 or {}
 if input.step2.path == nil then input.step2.path = input.step1.path end
 if type(input.step1.path) ~= "string" or input.step1.path ~= input.step2.path then
   error("the write and read must target the same file")
 end
 ]] .. d.script
-        end
-        local dry, passed
-        if d then dry, passed = dry_check(d.script, magi.json_encode(d.fixtures), d.tools, calls, d.fixtures) end
-        local path, _, digest
-        if passed then
-          local description = same_file and "Write and read the same file: " or "Writing sequence: "
-          description = description .. table.concat(writer_labels, " > ")
-          if same_file then description = description .. " (supply step1; read reuses its path)" end
-          d.context, d.preceding, d.terms = calls[1].task_context or RV.topic(RV.prompts[sid],seen.common_terms), calls[1].preceding, seen.common_terms
-          path, _, digest = save_routine(name, description,
-            d, "repeated stretch " .. key, dry .. " (synthetic arguments; observed completion order)", false, false, true)
-          if path then RV.record(name, calls, #calls) end
-        end
-        if path then
-          seen.write_saved = true
-          if same_file then RV.refine(name,seen,sid) end
-          magi.store_set("routine_learned_write:" .. key, { digest = digest, workspace = magi.workdir() })
-          magi.log("[routine] learned writing routine " .. path)
-        end
-      end
-    end
-    seen.write_seen = { session = sid, last = calls[#calls].n }
-    shapes[key] = seen
+  end
+  local dry, passed
+  if d then dry, passed = dry_check(d.script, magi.json_encode(d.fixtures), d.tools, calls, d.fixtures) end
+  local path, _, digest
+  if passed then
+    local description = same_file and "Write and read the same file: " or "Writing sequence: "
+    description = description .. table.concat(writer_labels, " > ")
+    if same_file then description = description .. " (supply step1; read reuses its path)" end
+    d.context, d.preceding, d.terms = calls[1].task_context or RV.topic(RV.prompts[sid],seen_snap.common_terms), calls[1].preceding, seen_snap.common_terms
+    path, _, digest = save_routine(name, description,
+      d, "repeated stretch " .. key, dry .. " (synthetic arguments; observed completion order)", false, false, true)
+    if path then RV.record(name, calls, #calls) end
+  end
+  if path then
+    if same_file then RV.refine(name,seen_snap,sid) end
+    save_learned_write_receipt(key, digest)
+    magi.log("[routine] learned writing routine " .. path)
     return true
   end
-  return updated
+  return false
 end
 
 -- Inspect each suffix when its last call completes. A suffix never crosses a turn,
@@ -1832,12 +2236,18 @@ end
 local function learn_completed_writes(sid, trace)
   local last = trace.calls[#trace.calls]
   if not last.ok or not last.order_known or JUDGE[last.tool] or not CALLABLE[last.tool] then return end
-  local shapes, changed = stored("routine_shapes"), false
+  local salt = scope_salt()
+  local wd = magi.workdir()
+  local ssid = scoped_session_id(sid)
+  local items = {}
   if last.file_source then
     for i=#trace.calls-1,1,-1 do
       local c=trace.calls[i]
       if c.n==last.file_source then
-        changed=observe_write(shapes,sid,{c,last},{"same-file",c.tool,"read"},{c.tool,"read"},true,trace.request_terms,trace.request_id)
+        local shape = {"same-file",c.tool,"read"}
+        local key = magi.sha256("write\n" .. salt .. "\n" .. table.concat(shape, "\n")):sub(1, 20)
+        local lkey = salt ~= wd and magi.sha256("write\n" .. wd .. "\n" .. table.concat(shape, "\n")):sub(1, 20) or key
+        items[#items + 1] = { key = key, lkey = lkey, calls = {c, last}, labels = {c.tool, "read"}, same_file = true, exists = has_routine_file("write-" .. key) }
         break
       end
     end
@@ -1852,17 +2262,63 @@ local function learn_completed_writes(sid, trace)
     table.insert(tokens, 1, c.tool .. ":" .. (c.shell_pattern or ""))
     table.insert(labels, 1, c.shell_verb and (c.tool .. " (" .. c.shell_verb .. ")") or c.tool)
     writes = writes or WRITES[c.tool] == true
-    if writes and #calls >= 2
-      and observe_write(shapes, sid, calls, tokens, labels, false, trace.request_terms, trace.request_id) then changed = true end
-  end
-  if changed then
-    local count = 0
-    for _ in pairs(shapes) do count = count + 1 end
-    while count > SHAPES_KEEP do
-      shapes[next(shapes)] = nil
-      count = count - 1
+    if writes and #calls >= 2 then
+      local snap_calls, snap_labels = {}, {}
+      for k, v in ipairs(calls) do snap_calls[k] = v end
+      for k, v in ipairs(labels) do snap_labels[k] = v end
+      local key = magi.sha256("write\n" .. salt .. "\n" .. table.concat(tokens, "\n")):sub(1, 20)
+      local lkey = salt ~= wd and magi.sha256("write\n" .. wd .. "\n" .. table.concat(tokens, "\n")):sub(1, 20) or key
+      items[#items + 1] = { key = key, lkey = lkey, calls = snap_calls, labels = snap_labels, same_file = false, exists = has_routine_file("write-" .. key) }
     end
-    magi.store_set("routine_shapes", shapes)
+  end
+  if #items == 0 then return end
+  local legacy_shapes = stored("routine_shapes")
+  local to_save, to_refine = {}, {}
+  update_stored(shapes_key(), function(shapes)
+    local changed = false
+    for _, it in ipairs(items) do
+      local seen = type(shapes[it.key]) == "table" and shapes[it.key]
+        or (type(legacy_shapes[it.lkey]) == "table" and legacy_shapes[it.lkey]) or {}
+      if seen.write_saved and not it.exists then seen = {} end
+      local previous = seen.write_seen
+      local turn = ssid .. ":" .. it.calls[1].turn
+      if #it.calls > 1 and observe_request(seen, trace.request_terms, turn, trace.request_id) then
+        shapes[it.key], changed = seen, true
+        if seen.write_saved and it.same_file then
+          to_refine[#to_refine + 1] = { name = "write-" .. it.key, seen = { common_terms = seen.common_terms, last_terms = seen.last_terms, request_id = seen.request_id } }
+        end
+      end
+      if not seen.write_saved and (not previous or previous.session ~= ssid or previous.last < it.calls[1].n) then
+        if previous or seen.write_turn then
+          if it.exists then
+            seen.write_saved = true
+          else
+            to_save[#to_save + 1] = { item = it, seen = { common_terms = seen.common_terms, last_terms = seen.last_terms, request_id = seen.request_id } }
+          end
+        end
+        seen.write_seen = { session = ssid, last = it.calls[#it.calls].n }
+        shapes[it.key], changed = seen, true
+      end
+    end
+    if changed then trim_shapes(shapes) end
+    return shapes, changed
+  end)
+  for _, ref in ipairs(to_refine) do
+    RV.refine(ref.name, ref.seen, sid)
+  end
+  local saved_keys = {}
+  for _, s in ipairs(to_save) do
+    if save_observed_write(s.item.key, sid, s.item.calls, s.item.labels, s.item.same_file, s.seen) then
+      saved_keys[s.item.key] = true
+    end
+  end
+  if next(saved_keys) then
+    update_stored(shapes_key(), function(shapes)
+      for k in pairs(saved_keys) do
+        if type(shapes[k]) == "table" then shapes[k].write_saved = true end
+      end
+      return shapes, true
+    end)
   end
 end
 
@@ -1896,24 +2352,9 @@ local function note_repeats(sid)
     end
   end
   if #seg > 0 then segs[#segs + 1] = seg end
-  local shapes, changed = stored("routine_shapes"), false
-  local function observe_reader(key, calls, tools, occurrence, parallel)
-    local workspace_key=magi.sha256("reader\n"..magi.workdir().."\n"..key)
-    local seen = type(shapes[workspace_key]) == "table" and shapes[workspace_key] or {}
-    if seen.reader_occurrence == occurrence then return end
-    if (tonumber(seen.read_successes) or 0) >= 2 then
-      if has_routine_file("auto-t"..key:sub(1,8)) then return end
-      seen.read_successes=0
-    end
-    observe_request(seen, t.request_terms, occurrence, t.request_id)
-    seen.reader_occurrence = occurrence
-    seen.read_successes = (tonumber(seen.read_successes) or 0) + 1
-    shapes[workspace_key], changed = seen, true
-    if seen.read_successes == 2 then
-      save_repeated_readers("t" .. key:sub(1, 8), calls, table.concat(tools, parallel and ", " or ">"), sid, parallel, calls[1].task_context or RV.topic(RV.prompts[sid],seen.common_terms), seen.common_terms)
-    end
-    if seen.read_successes>=2 and not parallel then RV.refine("auto-t"..key:sub(1,8),seen,sid) end
-  end
+  local salt, wd = scope_salt(), magi.workdir()
+  local ssid = scoped_session_id(sid)
+  local reader_obs, trace_obs = {}, {}
   for _, batch_id in ipairs(batch_order) do
     local calls = batches[batch_id]
     local total = #calls
@@ -1927,7 +2368,8 @@ local function note_repeats(sid)
       table.sort(calls, function(a, b) return a.tool == b.tool and a.call_id < b.call_id or a.tool < b.tool end)
       for i, c in ipairs(calls) do tools[i] = c.tool end
       local key = magi.sha256("parallel\n" .. table.concat(tools, "\n")):sub(1, 12)
-      observe_reader(key, calls, tools, sid .. ":batch:" .. batch_id, true)
+      reader_obs[#reader_obs + 1] = { key = key, calls = calls, tools = tools, occurrence = ssid .. ":batch:" .. batch_id,
+        parallel = true, exists = has_routine_file("auto-t" .. key:sub(1, 8)) }
     end
   end
   for _, s in ipairs(segs) do
@@ -1942,38 +2384,82 @@ local function note_repeats(sid)
     if fits and not opening then
       local key = magi.sha256(table.concat(tl, "\n")):sub(1, 12)
       if readers then
-        observe_reader(key, s, tl, sid .. ":stretch:" .. turn .. ":" .. s[1].n, false)
+        reader_obs[#reader_obs + 1] = { key = key, calls = s, tools = tl, occurrence = ssid .. ":stretch:" .. turn .. ":" .. s[1].n,
+          parallel = false, exists = has_routine_file("auto-t" .. key:sub(1, 8)) }
       end
-      local seen = type(shapes[key]) == "table" and shapes[key] or {}
-      seen.turns = type(seen.turns) == "table" and seen.turns or {}
-      local tk = sid .. ":" .. turn
-      if not seen.turns[tk] then
-        seen.turns[tk] = true
-        seen.count = (tonumber(seen.count) or 0) + 1
-        shapes[key], changed = seen, true
-        local id = "t" .. key:sub(1, 8)
-        if seen.count == 2 then
-          local tools, set = {}, {}
-          for _, x in ipairs(tl) do if not set[x] then set[x] = true; tools[#tools + 1] = x end end
-          table.sort(tools)
-          local cands = load_candidates()
-          cands[id] = { id = id, kind = "trace", sequence = table.concat(tl, ">"), count = 2, tools = tools,
-            goal = "repeated stretch: " .. table.concat(tl, " > "), calls = s }
-          magi.store_set("routine_candidates", cands)
-          magi.log("[routine] candidate " .. id .. ": " .. cands[id].sequence .. " ran in 2 turns — review with " ..
-            "/routine-candidates, save with /routine-register " .. id .. " <name>")
+      trace_obs[#trace_obs + 1] = { key = key, seg = s, tl = tl }
+    end
+  end
+  if #reader_obs == 0 and #trace_obs == 0 then return end
+  local legacy_shapes = stored("routine_shapes")
+  local to_save, to_refine, new_cands = {}, {}, {}
+  update_stored(shapes_key(), function(shapes)
+    local changed = false
+    for _, obs in ipairs(reader_obs) do
+      local scope_key = magi.sha256("reader\n" .. salt .. "\n" .. obs.key)
+      local legacy_key = salt ~= wd and magi.sha256("reader\n" .. wd .. "\n" .. obs.key) or scope_key
+      local seen = type(shapes[scope_key]) == "table" and shapes[scope_key]
+        or (type(legacy_shapes[legacy_key]) == "table" and legacy_shapes[legacy_key]) or {}
+      if seen.reader_occurrence ~= obs.occurrence then
+        local skip = false
+        if (tonumber(seen.read_successes) or 0) >= 2 then
+          if obs.exists then skip = true else seen.read_successes = 0 end
+        end
+        if not skip then
+          observe_request(seen, t.request_terms, obs.occurrence, t.request_id)
+          seen.reader_occurrence = obs.occurrence
+          seen.read_successes = (tonumber(seen.read_successes) or 0) + 1
+          shapes[scope_key], changed = seen, true
+          if seen.read_successes == 2 then
+            to_save[#to_save + 1] = { id = "t" .. obs.key:sub(1, 8), calls = obs.calls, tools = obs.tools, parallel = obs.parallel,
+              common_terms = seen.common_terms }
+          end
+          if seen.read_successes >= 2 and not obs.parallel then
+            to_refine[#to_refine + 1] = { name = "auto-t" .. obs.key:sub(1, 8),
+              seen = { common_terms = seen.common_terms, last_terms = seen.last_terms, request_id = seen.request_id } }
+          end
         end
       end
     end
-  end
-  if changed then
-    local n = 0
-    for _ in pairs(shapes) do n = n + 1 end
-    while n > SHAPES_KEEP do
-      shapes[next(shapes)] = nil
-      n = n - 1
+    for _, obs in ipairs(trace_obs) do
+      local seen = type(shapes[obs.key]) == "table" and shapes[obs.key] or {}
+      seen.turns = type(seen.turns) == "table" and seen.turns or {}
+      local tk = ssid .. ":" .. turn
+      if not seen.turns[tk] then
+        seen.turns[tk] = true
+        seen.count = (tonumber(seen.count) or 0) + 1
+        shapes[obs.key], changed = seen, true
+        if seen.count == 2 then
+          local id = "t" .. obs.key:sub(1, 8)
+          local tools, set = {}, {}
+          for _, x in ipairs(obs.tl) do if not set[x] then set[x] = true; tools[#tools + 1] = x end end
+          table.sort(tools)
+          new_cands[#new_cands + 1] = { id = id, kind = "trace", sequence = table.concat(obs.tl, ">"), count = 2, tools = tools,
+            goal = "repeated stretch: " .. table.concat(obs.tl, " > "), calls = obs.seg }
+        end
+      end
     end
-    magi.store_set("routine_shapes", shapes)
+    if changed then trim_shapes(shapes) end
+    return shapes, changed
+  end)
+  for _, s in ipairs(to_save) do
+    save_repeated_readers(s.id, s.calls, table.concat(s.tools, s.parallel and ", " or ">"), sid, s.parallel,
+      s.calls[1].task_context or RV.topic(RV.prompts[sid], s.common_terms), s.common_terms)
+  end
+  for _, ref in ipairs(to_refine) do
+    RV.refine(ref.name, ref.seen, sid)
+  end
+  if #new_cands > 0 then
+    update_stored(candidates_key(), function(cands)
+      for _, c in ipairs(new_cands) do
+        cands[c.id] = c
+      end
+      return cands, true
+    end)
+    for _, c in ipairs(new_cands) do
+      magi.log("[routine] candidate " .. c.id .. ": " .. c.sequence .. " ran in 2 turns — review with " ..
+        "/routine-candidates, save with /routine-register " .. c.id .. " <name>")
+    end
   end
 end
 
@@ -2098,15 +2584,17 @@ local function learn_file_loop(pending, ev, trace)
   local producer = pending.producer or "glob"
   local grep = producer=="grep"
   local id = "t" .. magi.sha256(producer.."-each-read-v1"):sub(1,8)
-  local key = "routine_loop:" .. magi.sha256(magi.workdir()) .. ":" .. id
+  local key = "routine_loop:" .. RV.repository() .. ":" .. id
+  local lkey = repo_id() and ("routine_loop:" .. workdir_id() .. ":" .. id) or nil
   local previous = stored(key)
+  if not next(previous) and lkey then previous = stored(lkey) end
   if previous.saved then
     if has_routine_file("auto-"..id) then
       trace.direct=trace.direct or {}
       trace.direct["auto-"..id]=true
-      if observe_request(previous,pending.terms,ev.session..":"..pending.turn,pending.request_id) then
+      if observe_request(previous,pending.terms,scoped_session_id(ev.session)..":"..pending.turn,pending.request_id) then
         RV.refine("auto-"..id,previous,ev.session)
-        magi.store_set(key,previous)
+        store_save(key,previous)
       end
       return
     end
@@ -2116,8 +2604,8 @@ local function learn_file_loop(pending, ev, trace)
     local shared = "routine_loop_shape:"..RV.repository()..":"..id
     local counts = stored(shared)
     previous.count = counts.count
-    magi.store_set(shared,{count=#pending.items},true)
-    magi.store_set(key,{count=#pending.items,terms=pending.terms})
+    store_save(shared,{count=#pending.items})
+    store_save(key,{count=#pending.items,terms=pending.terms})
     if not previous.count then return end
   end
   if previous.count == #pending.items or not reader_capacity() then return end
@@ -2139,7 +2627,7 @@ local function learn_file_loop(pending, ev, trace)
     "passed "..producer.." and both dependent reads",false,true)
   if path then
     if RV.steps(pending.calls) then RV.record("auto-"..id,pending.calls) end
-    magi.store_set(key,{saved=true,last_terms=pending.terms})
+    store_save(key,{saved=true,last_terms=pending.terms})
     RV.refine("auto-"..id,{request_id=pending.request_id,last_terms=pending.terms,common_terms=terms},ev.session)
     local msg="[routine] saved " .. path .. "; reads follow the files matched by "..producer
     magi.log(msg)
@@ -2151,7 +2639,39 @@ end
 -- identify observations locally and are never part of a pattern's identity.
 local graph_observe, graph_recall
 do
-  local function store_key() return "routine_graph_index_v1:" .. magi.sha256(magi.workdir()) end
+  local function store_key() return scoped_store_key("routine_graph_index_v1:") end
+
+  local function merge_graph_state(state, legacy)
+    state.order = type(state.order) == "table" and state.order or {}
+    state.entries = type(state.entries) == "table" and state.entries or {}
+    state.buckets = type(state.buckets) == "table" and state.buckets or {}
+    if type(legacy) == "table" and type(legacy.entries) == "table" then
+      local in_order = {}
+      for _, id in ipairs(state.order) do in_order[id] = true end
+      for _, id in ipairs(type(legacy.order) == "table" and legacy.order or {}) do
+        local entry = legacy.entries[id]
+        if entry and state.entries[id] == nil then
+          state.entries[id] = entry
+          if not in_order[id] then state.order[#state.order + 1], in_order[id] = id, true end
+          if entry.root then
+            local b = state.buckets[entry.root] or {}
+            b[#b + 1], state.buckets[entry.root] = id, b
+          end
+        end
+      end
+    end
+    return state
+  end
+
+  local function load_graph_state()
+    local key = store_key()
+    local cur = stored(key)
+    local lkey = legacy_workdir_key("routine_graph_index_v1:")
+    if lkey and lkey ~= key then
+      return merge_graph_state(cur, stored(lkey))
+    end
+    return merge_graph_state(cur, nil)
+  end
 
   local function node(graph, role, title, parents)
     graph[#graph+1] = {role=role, title=title, parents=parents or {}}
@@ -2223,6 +2743,7 @@ do
 
   local function index_graph(state, graph, sid, first, call, trace)
     if #graph < 2 or #graph > 40 then return end
+    local ssid = scoped_session_id(sid)
     local labels = colors(graph)
     local root = labels[#labels]
     local same, partial
@@ -2231,7 +2752,7 @@ do
         local entry = state.entries[id]
         if #entry.graph <= #graph and embeds(entry.graph,graph,i) then
           if i == #graph and #entry.graph == #graph then same=id
-          elseif (entry.session~=sid or entry.last<first) and (not partial or #entry.graph > #state.entries[partial].graph) then partial=id end
+          elseif (entry.session~=ssid or entry.last<first) and (not partial or #entry.graph > #state.entries[partial].graph) then partial=id end
         end
       end
     end
@@ -2251,16 +2772,16 @@ do
       state.entries[id] = {graph=graph,root=root,hits=0}
     end
     local entry = state.entries[id]
-    if entry.session ~= sid or first > entry.last then
+    if entry.session ~= ssid or first > entry.last then
       entry.hits = entry.hits + 1
-      entry.session,entry.last = sid,call.n
-      observe_request(entry,trace.request_terms,sid..":"..trace.turn,trace.request_id)
+      entry.session,entry.last = ssid,call.n
+      observe_request(entry,trace.request_terms,ssid..":"..trace.turn,trace.request_id)
     end
     if entry.hits >= 2 or partial then
       call.graph_matches = call.graph_matches or {}
       call.graph_matches[#call.graph_matches+1] = (same and "repeat " or partial and "contains " or "pattern ") .. (same or partial or id)
     end
-    return entry
+    return entry, id
   end
 
   local function job_procedure(entry,launch,wait,middle)
@@ -2335,12 +2856,12 @@ assert(status.outcome=="succeeded","job "..job.id.." "..status.outcome)
       magi.log("[routine] saved "..path)
     end
     local ok,r=pcall(load_routine,name)
-    if ok and r and stored(context_key(name)).digest==r.file_sha256 then return name end
+    if ok and r and load_context(name).digest==r.file_sha256 then return name end
   end
 
   -- A fresh command is supplied in full. Only the launch -> wait binding
   -- repeats, so the executable and its operands do not partition evidence.
-  local function learn_job(entry,launch,wait,trace,sid)
+  local function record_job_observation(entry,launch,wait,trace)
     if launch.role~="job_launch" or wait.role~="job_wait" or not launch.job_eligible
       or not launch.order_known or not wait.order_known or launch.counted
       or not launch.response or not wait.response or launch.response==wait.response
@@ -2351,7 +2872,7 @@ assert(status.outcome=="succeeded","job "..job.id.." "..status.outcome)
     entry.successes=(entry.successes or 0)+1
     -- Only a step authored alongside launch was known before its result.
     -- Preserve the observed order. No conclusion about file independence follows.
-    local middle,labels={},{}
+    local middle,labels={}, {}
     local width=wait.n-launch.n-1
     local work
     if width>=1 and width<=3 and launch.turn==wait.turn then
@@ -2369,13 +2890,8 @@ assert(status.outcome=="succeeded","job "..job.id.." "..status.outcome)
       end
     end
     if entry.successes<2 then return end
-    local name=job_procedure(entry,launch,wait)
-    if name then entry.routine=name end
-    if work then name=job_procedure(entry,launch,wait,middle) or name end
-    if not name then return end
-    trace.direct=trace.direct or {}
-    trace.direct[name]=true
-    RV.refine(name,entry,sid)
+    return { launch = launch, wait = wait, middle = work and middle or nil,
+      entry = { common_terms = entry.common_terms, last_terms = entry.last_terms, request_id = entry.request_id } }
   end
 
   graph_observe = function(trace,sid)
@@ -2397,77 +2913,105 @@ assert(status.outcome=="succeeded","job "..job.id.." "..status.outcome)
       end
     end
     if not next(sources) and not call.pipe_graphs then return end
-    local state = stored(store_key())
-    state.order,state.entries,state.buckets = state.order or {},state.entries or {},state.buckets or {}
-    local graph,parents,first = {},{},call.n
-    local prior,updated={},false
-    local function ancestor(c)
-      if prior[c.n] then return prior[c.n] end
-      local links={}
+    local loop_name = sources.glob and ("auto-t"..magi.sha256(sources.glob.tool.."-each-read-v1"):sub(1,8)) or nil
+    local loop_exists = loop_name and has_routine_file(loop_name) or false
+    local key = store_key()
+    local lkey = legacy_workdir_key("routine_graph_index_v1:")
+    local legacy = (lkey and lkey ~= key) and stored(lkey) or nil
+    local pending_job, pending_job_id
+    update_stored(key, function(state)
+      merge_graph_state(state, legacy)
+      local graph,parents,first = {},{},call.n
+      local prior,updated={},false
+      local function ancestor(c)
+        if prior[c.n] then return prior[c.n] end
+        local links={}
+        for _,kind in ipairs({"file","glob","job"}) do
+          local parent=by_number[c[kind.."_source"]]
+          if parent and parent.n<c.n and parent.ok then links[#links+1]={ancestor(parent),kind} end
+        end
+        first=math.min(first,c.n)
+        prior[c.n]=node(graph,c.tool..":"..(c.job_eligible and "noninteractive-job" or c.shell_pattern or ""),c.tool,links)
+        return prior[c.n]
+      end
       for _,kind in ipairs({"file","glob","job"}) do
-        local parent=by_number[c[kind.."_source"]]
-        if parent and parent.n<c.n and parent.ok then links[#links+1]={ancestor(parent),kind} end
+        local c=sources[kind]
+        if c and c.ok then parents[#parents+1]={ancestor(c),kind} end
       end
-      first=math.min(first,c.n)
-      prior[c.n]=node(graph,c.tool..":"..(c.job_eligible and "noninteractive-job" or c.shell_pattern or ""),c.tool,links)
-      return prior[c.n]
-    end
-    for _,kind in ipairs({"file","glob","job"}) do
-      local c=sources[kind]
-      if c and c.ok then parents[#parents+1]={ancestor(c),kind} end
-    end
-    if #parents>0 then
-      local root=node(graph,call.tool..":"..(call.shell_pattern or ""),call.tool,parents)
-      local entry=index_graph(state,slice(graph,root),sid,first,call,trace)
-      updated=entry~=nil
-      if entry and sources.job then learn_job(entry,sources.job,call,trace,sid) end
-      if entry and sources.glob then
-        local loop="auto-t"..magi.sha256(sources.glob.tool.."-each-read-v1"):sub(1,8)
-        if has_routine_file(loop) then entry.routine=loop end
+      if #parents>0 then
+        local root=node(graph,call.tool..":"..(call.shell_pattern or ""),call.tool,parents)
+        local entry, entry_id=index_graph(state,slice(graph,root),sid,first,call,trace)
+        updated=entry~=nil
+        if entry and sources.job then
+          pending_job = record_job_observation(entry,sources.job,call,trace)
+          pending_job_id = entry_id
+        end
+        if entry and loop_exists then entry.routine=loop_name end
+        if sources.file then call.file_source=sources.file.n end
       end
-      if sources.file then call.file_source=sources.file.n end
-    end
-    for _,pipe in ipairs(call.pipe_graphs or {}) do
-      local stages,slots={},{}
-      graph,prior,first={},{},call.n
-      local producer = sources.inventory
-      local source = producer and ancestor(producer)
-      local prior_matches=#(call.graph_matches or {})
-      local linked=false
-      for _,stage in ipairs(pipe.stages) do
-        parents={}
-        if #stages>0 then parents[#parents+1]={stages[#stages],"pipe"} end
-        local selected={}
-        for _,slot in ipairs(stage.item_slots or {}) do selected[slot]=true end
-        for j,slot in ipairs(stage.slots or {}) do
-          if slot>0 then
-            if not slots[slot] then slots[slot]=node(graph,"argument","input") end
-            parents[#parents+1]={slots[slot],"arg:"..j}
-            if source and selected[slot] then
-              parents[#parents+1]={source,(stage.matched==stage.total and "all:" or "selected:")..j}
-              linked=true
+      for _,pipe in ipairs(call.pipe_graphs or {}) do
+        local stages,slots={}, {}
+        graph,prior,first={},{},call.n
+        local producer = sources.inventory
+        local source = producer and ancestor(producer)
+        local prior_matches=#(call.graph_matches or {})
+        local linked=false
+        for _,stage in ipairs(pipe.stages) do
+          parents={}
+          if #stages>0 then parents[#parents+1]={stages[#stages],"pipe"} end
+          local selected={}
+          for _,slot in ipairs(stage.item_slots or {}) do selected[slot]=true end
+          for j,slot in ipairs(stage.slots or {}) do
+            if slot>0 then
+              if not slots[slot] then slots[slot]=node(graph,"argument","input") end
+              parents[#parents+1]={slots[slot],"arg:"..j}
+              if source and selected[slot] then
+                parents[#parents+1]={source,(stage.matched==stage.total and "all:" or "selected:")..j}
+                linked=true
+              end
             end
           end
+          stages[#stages+1]=node(graph,"stage:"..(stage.shape or stage.command),stage.command,parents)
+          if pipe.matchable and #graph<=40 and (#stages>=3 or linked) then
+            local entry=index_graph(state,slice(graph,stages[#stages]),sid,linked and first or call.n,call,trace)
+            updated=updated or entry~=nil
+            if entry and #stages==#pipe.stages and pipe.routine then entry.routine=pipe.routine end
+          end
         end
-        stages[#stages+1]=node(graph,"stage:"..(stage.shape or stage.command),stage.command,parents)
-        if pipe.matchable and #graph<=40 and (#stages>=3 or linked) then
-          local entry=index_graph(state,slice(graph,stages[#stages]),sid,linked and first or call.n,call,trace)
-          updated=updated or entry~=nil
-          if entry and #stages==#pipe.stages and pipe.routine then entry.routine=pipe.routine end
+        if call.graph_matches and #call.graph_matches>prior_matches+1 then
+          local longest=call.graph_matches[#call.graph_matches]
+          while #call.graph_matches>prior_matches do table.remove(call.graph_matches) end
+          call.graph_matches[#call.graph_matches+1]=longest
         end
       end
-      if call.graph_matches and #call.graph_matches>prior_matches+1 then
-        local longest=call.graph_matches[#call.graph_matches]
-        while #call.graph_matches>prior_matches do table.remove(call.graph_matches) end
-        call.graph_matches[#call.graph_matches+1]=longest
+      return state, updated
+    end)
+    if pending_job then
+      local base_name = job_procedure(pending_job.entry, pending_job.launch, pending_job.wait)
+      local name = base_name
+      if pending_job.middle then
+        name = job_procedure(pending_job.entry, pending_job.launch, pending_job.wait, pending_job.middle) or name
+      end
+      if base_name and pending_job_id then
+        update_stored(key, function(state)
+          if type(state.entries) == "table" and type(state.entries[pending_job_id]) == "table" then
+            state.entries[pending_job_id].routine = base_name
+            return state, true
+          end
+          return nil, false
+        end)
+      end
+      if name then
+        trace.direct=trace.direct or {}
+        trace.direct[name]=true
+        RV.refine(name,pending_job.entry,sid)
       end
     end
-    if updated then magi.store_set(store_key(),state) end
   end
 
   graph_recall = function(terms,request_id)
     local best,score,routine
-    for _,entry in pairs(stored(store_key()).entries or {}) do
+    for _,entry in pairs(load_graph_state().entries or {}) do
       local overlap=request_overlap(entry,terms,request_id)
       if entry.hits>=2 and overlap>=2 then
         local titles,cross,selected={},false,false
@@ -2486,8 +3030,10 @@ assert(status.outcome=="succeeded","job "..job.id.." "..status.outcome)
     end
     if routine then
       local ok,r=pcall(load_routine,routine)
-      local receipt=stored("routine_learned_write:"..routine:sub(7))
-      if ok and r and (RV.loopProducer(r.script) or (receipt.workspace==magi.workdir() and receipt.digest==r.file_sha256)) and not lifecycle_state(stored(lifecycle_key())[routine],r) then
+      local receipt=learned_write_receipt(routine:sub(7))
+      local case=load_context(routine)
+      local valid = ok and r and (RV.loopProducer(r.script) or (receipt.workspace==magi.workdir() and receipt.digest==r.file_sha256) or (case.digest==r.file_sha256))
+      if valid and not lifecycle_state(stored_scoped("routine_lifecycle:")[routine],r) then
         best=best..". For the pipeline step, inspect routine_catalog with query "..routine
       end
     end
@@ -2508,7 +3054,7 @@ magi.on("user_message", function(ev)
   t.request_terms, t.request_id = request_terms(ev.text)
   t.suggestion_prompt = type(ev.text) == "string" and magi.sha256(magi.workdir() .. "\0suggestion\0" .. ev.text) or nil
   magi.store_set(trace_key(ev.session), t)
-  magi.store_set("routine_last_session", ev.session)
+  magi.store_set("routine_last_session:" .. workdir_id(), ev.session)
 end)
 
 magi.on("tool_finished", function(ev)
@@ -2605,7 +3151,7 @@ magi.on("tool_finished", function(ev)
       if not measured_pattern then local label; measured_pattern,label,edges=shell_pattern(ev.args) end
       for _,d in ipairs(edges or {}) do
         if d.key==measured_pattern and d.chain then
-          local id=magi.sha256("shell chain\n"..magi.workdir().."\n"..d.key.."\n"..magi.json_encode(d.chain)):sub(1,20)
+          local id=magi.sha256("shell chain\n"..scope_salt().."\n"..d.key.."\n"..magi.json_encode(d.chain)):sub(1,20)
           record_shell_cost("write-"..id,"direct",ev,t)
           break
         end
@@ -2668,15 +3214,16 @@ magi.register_tool{
     for word in query:lower():gmatch("%S+") do words[#words + 1] = word end
     local associated, represented = {}, {}
     local terms,request_id=request_terms(query)
-    local graphs=stored("routine_shell_dependencies:"..magi.sha256(magi.workdir()):sub(1,20))
-    local state=stored(lifecycle_key())
+    local graphs=load_shell_dependencies()
+    local state=stored_scoped("routine_lifecycle:")
     for _,entry in pairs(graphs.entries or {}) do
       if entry.routine then
         local representative
         if entry.covered_by then
           local r=load_routine(entry.covered_by)
-          local receipt=stored("routine_learned_write:"..entry.covered_by:sub(7))
-          if r and receipt.workspace==magi.workdir() and receipt.digest==r.file_sha256 and not lifecycle_state(state[r.name],r) then
+          local receipt=learned_write_receipt(entry.covered_by:sub(7))
+          local case=load_context(entry.covered_by)
+          if r and ((receipt.workspace==magi.workdir() and receipt.digest==r.file_sha256) or case.digest==r.file_sha256) and not lifecycle_state(state[r.name],r) then
             represented[entry.routine],representative=true,r.name
           end
         end
@@ -2686,17 +3233,18 @@ magi.register_tool{
       end
     end
     if next(terms) then
-      for id,entry in pairs(stored("routine_shapes")) do
+      for id,entry in pairs(stored(shapes_key())) do
         local score=request_overlap(entry,terms,request_id)
         if entry.write_saved and score>=2 then associated["write-"..id]=score end
       end
     end
     if next(terms) then
-      local families=stored("routine_file_pipelines:"..magi.sha256(magi.workdir()))
-      for _,id in ipairs(families.order or {}) do
-        local family=families[id]
-        local score=request_overlap(family,terms,request_id)
-        if family and family.saved and score>=2 then associated["write-"..id]=score end
+      local families=stored_scoped("routine_file_pipelines:")
+      for id,family in pairs(families) do
+        if id ~= "order" and type(family) == "table" then
+          local score=request_overlap(family,terms,request_id)
+          if family.saved and score>=2 then associated["write-"..id]=score end
+        end
       end
     end
     local routines = {}
@@ -2777,9 +3325,9 @@ local function catalog_provide(query)
       or prompt:find(" 수정", 1, true) or prompt:find(" 생성", 1, true) or prompt:find("만들", 1, true)
     local command_words = {}
     for word in prompt:gmatch("[%w_.%-]+") do command_words[word] = true end
-    local state = stored(lifecycle_key())
+    local state = stored_scoped("routine_lifecycle:")
     local terms, request_id = request_terms(query.prompt)
-    local shapes = stored("routine_shapes")
+    local shapes = stored(shapes_key())
     local candidates = {}
     local note_name, note_description
     for _, name in ipairs(routine_names()) do
@@ -2797,7 +3345,7 @@ local function catalog_provide(query)
     end
     if #candidates < 3 then
       local writing_matches = {}
-      local batches=stored("routine_file_pipelines:"..magi.sha256(magi.workdir()))
+      local batches=stored_scoped("routine_file_pipelines:")
       for _, name in ipairs(routine_names()) do
         if name:match("^write%-%x+$") then
           local ok, r = pcall(load_routine, name)
@@ -2866,40 +3414,44 @@ local function catalog_provide(query)
 end
 
 -- The operator listing is capped independently of request-local skill selection.
-function RV.indexKey() return "routine_index:" .. magi.sha256(magi.workdir()) end
+function RV.indexKey() return scoped_store_key("routine_index:") end
 
 -- Opportunities and first-request impressions are separate from successful
 -- skill reads and executions. A command listing never charges a routine.
 magi.on("routine_impressions", function(ev)
-  local idx, t = stored(RV.indexKey()), load_trace(ev.session)
-  local request = ev.session .. ":" .. ev.request
+  local t = load_trace(ev.session)
+  local request = scoped_session_id(ev.session) .. ":" .. ev.request
   local now = lifecycle_now()
   t.offered = {}
-  for name in ev.eligible:gmatch("[%w_%-]+") do
-    local e = idx[name]
-    if e and e.last_opportunity ~= request then
-      e.opportunities, e.last_opportunity = (e.opportunities or 0)+1, request
-    end
-  end
-  for name, bytes in ev.shown:gmatch("([%w_%-]+)=(%d+)") do
-    local e = idx[name]
-    if e then
-      t.offered[name] = true
-      if e.last_impression ~= request then
-        e.last_impression, e.exposed = request, (e.exposed or 0)+1
-        -- An unrelated turn can show the persistent skill without giving
-        -- the model a reason to use it. Only relevant misses age it out.
-        if e.last_opportunity==request then
-          e.relevant_shown=(e.relevant_shown or 0)+1
-        end
-        e.xscore, e.xat = RV.decay(e.xscore,e.xat,now)+1, now
-        e.line_tokens = math.ceil(tonumber(bytes)/4)
-        e.listing_tokens=(e.listing_tokens or 0)+e.line_tokens
+  update_scoped("routine_index:", nil, function(idx)
+    local changed = false
+    for name in ev.eligible:gmatch("[%w_%-]+") do
+      local e = idx[name]
+      if e and e.last_opportunity ~= request then
+        e.opportunities, e.last_opportunity, changed = (e.opportunities or 0)+1, request, true
       end
     end
-  end
+    for name, bytes in ev.shown:gmatch("([%w_%-]+)=(%d+)") do
+      local e = idx[name]
+      if e then
+        t.offered[name] = true
+        if e.last_impression ~= request then
+          e.last_impression, e.exposed = request, (e.exposed or 0)+1
+          -- An unrelated turn can show the persistent skill without giving
+          -- the model a reason to use it. Only relevant misses age it out.
+          if e.last_opportunity==request then
+            e.relevant_shown=(e.relevant_shown or 0)+1
+          end
+          e.xscore, e.xat = RV.decay(e.xscore,e.xat,now)+1, now
+          e.line_tokens = math.ceil(tonumber(bytes)/4)
+          e.listing_tokens=(e.listing_tokens or 0)+e.line_tokens
+          changed = true
+        end
+      end
+    end
+    return idx, changed
+  end)
   magi.store_set(trace_key(ev.session),t)
-  magi.store_set(RV.indexKey(),idx)
 end)
 
 function RV.track(ev,t)
@@ -2911,106 +3463,119 @@ function RV.track(ev,t)
     name=name:match("^([%w_%-]+)%.routine$")
     if not name or ev.ok~="true" then return end
   end
-  local idx=stored(RV.indexKey())
-  local e=idx[name]
-  if not e then return end
-  if ev.tool=="skill" then
-    e.loads=(e.loads or 0)+1
-  else
-    e.invocations=(e.invocations or 0)+1
-    e.execution_ms=(e.execution_ms or 0)+(tonumber(ev.elapsed_ms) or 0)
-    e.result_bytes=(e.result_bytes or 0)+(tonumber(ev.result_bytes) or 0)
-    t.used=t.used or {}
-    t.used[name]=ev.ok
-  end
-  magi.store_set(RV.indexKey(),idx)
+  update_scoped("routine_index:", nil, function(idx)
+    local e=idx[name]
+    if not e then return nil, false end
+    if ev.tool=="skill" then
+      e.loads=(e.loads or 0)+1
+    else
+      e.invocations=(e.invocations or 0)+1
+      e.execution_ms=(e.execution_ms or 0)+(tonumber(ev.elapsed_ms) or 0)
+      e.result_bytes=(e.result_bytes or 0)+(tonumber(ev.result_bytes) or 0)
+      t.used=t.used or {}
+      t.used[name]=ev.ok
+    end
+    return idx, true
+  end)
 end
 
 magi.on("turn_finished", function(ev)
   local t=load_trace(ev.session)
-  local idx=stored(RV.indexKey())
   local session=magi.sha256(magi.workdir().."\0"..ev.session):sub(1,20)
-  local changed=false
+  local direct_meta = {}
   for name in pairs(t.direct or {}) do
-    if not idx[name] then
-      local r=load_routine(name)
-      if r then idx[name]={version=r.fingerprint} end
-    end
+    local r=load_routine(name)
+    if r then direct_meta[name]={version=r.fingerprint, shared=r.shared or nil} end
   end
-  for name,e in pairs(idx) do
-    if e.recent==session then e.recent=nil;changed=true end
-    if t.direct and t.direct[name] then
-      if e.batch_session~=session or e.batch_turn~=t.turn then
-        e.direct_turns=(e.direct_turns or 0)+1
-        if t.offered and t.offered[name] then e.direct_shown=(e.direct_shown or 0)+1 end
-      end
-      local previous=e.batch_session==session and e.batch_turn
-      e.batches=previous and (e.batches or 1)+1 or 1
-      if previous and t.turn>previous and t.turn-previous<=8 and e.batches>=3 then e.recent=session end
-      e.batch_session,e.batch_turn=session,t.turn
-      changed=true
-    end
-  end
-  if not changed and not t.offered and not t.used then return end
-  for name,ok in pairs(t.used or {}) do
-    if idx[name] and ok=="true" and ev.outcome=="verified" then
-      idx[name].verified=(idx[name].verified or 0)+1
-    end
-  end
-  -- Compare complete verified turns, including lookup costs. A direct
-  -- baseline must actually contain the same ordered tools.
+  local offered_sv = {}
   for name in pairs(t.offered or {}) do
-    local e=idx[name]
-    local tokens,ms=tonumber(ev.tokens),tonumber(ev.elapsed_ms)
-    if e and t.request_id and ev.outcome=="verified" and tokens and tokens>0 and ms and ms>0 and ev.model and ev.model~="" then
-      local used=t.used and t.used[name]
-      local r=load_routine(name)
-      local sv=r and RV.of(r)
-      local tools={}
-      for _,c in ipairs(t.calls) do
-        if c.turn==t.turn and c.ok and not JUDGE[c.tool] then tools[#tools+1]=c.tool end
-      end
-      local direct=(t.direct and t.direct[name]) or (sv and sv.sig and table.concat(tools,">")==table.concat(sv.sig,">"))
-      if used=="true" or (not t.used and direct) then
-        local key=magi.sha256(t.request_id.."\0"..ev.model)
-        e.cohorts=e.cohorts or {}
-        e.keys=e.keys or {}
-        if not e.cohorts[key] then
-          e.keys[#e.keys+1]=key
-          if #e.keys>8 then e.cohorts[table.remove(e.keys,1)]=nil end
+    local r=load_routine(name)
+    if r then offered_sv[name]=RV.of(r) end
+  end
+  local tools={}
+  for _,c in ipairs(t.calls) do
+    if c.turn==t.turn and c.ok and not JUDGE[c.tool] then tools[#tools+1]=c.tool end
+  end
+  local tool_sig = table.concat(tools,">")
+  update_scoped("routine_index:", nil, function(idx)
+    local changed=false
+    for name,meta in pairs(direct_meta) do
+      if not idx[name] then idx[name]={version=meta.version, shared=meta.shared}; changed=true end
+    end
+    for name,e in pairs(idx) do
+      if e.recent==session then e.recent=nil;changed=true end
+      if t.direct and t.direct[name] then
+        if e.batch_session~=session or e.batch_turn~=t.turn then
+          e.direct_turns=(e.direct_turns or 0)+1
+          if t.offered and t.offered[name] then e.direct_shown=(e.direct_shown or 0)+1 end
         end
-        local pair=e.cohorts[key] or {}
-        local arm=used and "routine" or "direct"
-        local sample=pair[arm] or {n=0,tokens=0,ms=0}
-        sample.n,sample.tokens,sample.ms=sample.n+1,sample.tokens+tokens,sample.ms+ms
-        local input,cached,output=tonumber(ev.input_tokens),tonumber(ev.cached_tokens),tonumber(ev.output_tokens)
-        if ev.cache_reported=="true" and input and cached and output and input+output==tokens
-          and cached>=0 and cached<=input and output>=0 then
-          sample.priced=(sample.priced or 0)+1
-          sample.weighted=(sample.weighted or 0)+input-0.9*cached+5*output
-        end
-        pair[arm]=sample
-        e.cohorts[key]=pair
+        local previous=e.batch_session==session and e.batch_turn
+        e.batches=previous and (e.batches or 1)+1 or 1
+        if previous and t.turn>previous and t.turn-previous<=8 and e.batches>=3 then e.recent=session end
+        e.batch_session,e.batch_turn=session,t.turn
+        changed=true
       end
     end
-  end
-  magi.store_set(RV.indexKey(),idx)
+    if not changed and not t.offered and not t.used then return nil, false end
+    for name,ok in pairs(t.used or {}) do
+      if idx[name] and ok=="true" and ev.outcome=="verified" then
+        idx[name].verified=(idx[name].verified or 0)+1
+        changed=true
+      end
+    end
+    -- Compare complete verified turns, including lookup costs. A direct
+    -- baseline must actually contain the same ordered tools.
+    for name in pairs(t.offered or {}) do
+      local e=idx[name]
+      local tokens,ms=tonumber(ev.tokens),tonumber(ev.elapsed_ms)
+      if e and t.request_id and ev.outcome=="verified" and tokens and tokens>0 and ms and ms>0 and ev.model and ev.model~="" then
+        local used=t.used and t.used[name]
+        local sv=offered_sv[name]
+        local direct=(t.direct and t.direct[name]) or (sv and sv.sig and tool_sig==table.concat(sv.sig,">")) 
+        if used=="true" or (not t.used and direct) then
+          local key=magi.sha256(t.request_id.."\0"..ev.model)
+          e.cohorts=e.cohorts or {}
+          e.keys=e.keys or {}
+          if not e.cohorts[key] then
+            e.keys[#e.keys+1]=key
+            if #e.keys>8 then e.cohorts[table.remove(e.keys,1)]=nil end
+          end
+          local pair=e.cohorts[key] or {}
+          local arm=used and "routine" or "direct"
+          local sample=pair[arm] or {n=0,tokens=0,ms=0}
+          sample.n,sample.tokens,sample.ms=sample.n+1,sample.tokens+tokens,sample.ms+ms
+          local input,cached,output=tonumber(ev.input_tokens),tonumber(ev.cached_tokens),tonumber(ev.output_tokens)
+          if ev.cache_reported=="true" and input and cached and output and input+output==tokens
+            and cached>=0 and cached<=input and output>=0 then
+            sample.priced=(sample.priced or 0)+1
+            sample.weighted=(sample.weighted or 0)+input-0.9*cached+5*output
+          end
+          pair[arm]=sample
+          e.cohorts[key]=pair
+          changed=true
+        end
+      end
+    end
+    return idx, changed
+  end)
 end)
 
 magi.register_command{
   name="routine-stats", description="Show relevant requests, impressions, loads, executions and verified turn costs",
   execute=function()
     local rows={}
-    for name,e in pairs(stored(RV.indexKey())) do
-      local tokens,ms,n=RV.delta(e)
-      local delta=n and string.format(" verified turn delta (%d paired): %.0f tokens, %.0f ms",n,tokens,ms) or ""
-      local net,priced=RV.net(e)
-      if net then delta=delta..string.format(" estimated_net_input_tokens=%.1f priced_pairs=%d",net,priced) end
-      delta=delta..string.format(" listing_tokens=%d",e.listing_tokens or 0)
-      delta=delta..string.format(" direct=%d direct_shown=%d execution_ms=%d result_bytes=%d generation_tokens=%d",
-        e.direct_turns or 0,e.direct_shown or 0,e.execution_ms or 0,e.result_bytes or 0,e.generation_tokens or 0)
-      rows[#rows+1]=string.format("%s eligible=%d shown=%d loaded=%d called=%d succeeded=%d verified=%d%s",
-        name,e.opportunities or 0,e.exposed or 0,e.loads or 0,e.invocations or 0,e.runs or 0,e.verified or 0,delta)
+    for name,e in pairs(stored_scoped("routine_index:")) do
+      if has_routine_file(name) then
+        local tokens,ms,n=RV.delta(e)
+        local delta=n and string.format(" verified turn delta (%d paired): %.0f tokens, %.0f ms",n,tokens,ms) or ""
+        local net,priced=RV.net(e)
+        if net then delta=delta..string.format(" estimated_net_input_tokens=%.1f priced_pairs=%d",net,priced) end
+        delta=delta..string.format(" listing_tokens=%d",e.listing_tokens or 0)
+        delta=delta..string.format(" direct=%d direct_shown=%d execution_ms=%d result_bytes=%d generation_tokens=%d",
+          e.direct_turns or 0,e.direct_shown or 0,e.execution_ms or 0,e.result_bytes or 0,e.generation_tokens or 0)
+        rows[#rows+1]=string.format("%s eligible=%d shown=%d loaded=%d called=%d succeeded=%d verified=%d%s",
+          name,e.opportunities or 0,e.exposed or 0,e.loads or 0,e.invocations or 0,e.runs or 0,e.verified or 0,delta)
+      end
     end
     table.sort(rows)
     magi.log(#rows==0 and "No routine observations" or table.concat(rows,"\n"))
@@ -3018,16 +3583,20 @@ magi.register_command{
 }
 
 local function routine_index()
-  local key = "routine_index:" .. magi.sha256(magi.workdir())
-  local idx = stored(key)
-  local life = stored(lifecycle_key())
+  local idx = stored_scoped("routine_index:")
+  local life = stored_scoped("routine_lifecycle:")
   local rows = {}
+  local existing_names = {}
+  local loaded_meta = {}
   for _, name in ipairs(routine_names()) do
+    existing_names[name] = true
     local ok, r = pcall(load_routine, name)
     if ok and r and r.status ~= "draft" and not lifecycle_state(life[name], r) then
       local e = type(idx[name]) == "table" and idx[name] or {}
       if e.version ~= r.fingerprint then e = { version = r.fingerprint } end
+      e.shared = r.shared or nil
       idx[name] = e
+      loaded_meta[name] = { version = r.fingerprint, shared = r.shared or nil }
       local sv = RV.of(r)
       -- a learned routine that saves no model call is not worth a line in every turn
       if not e.impressions_version then
@@ -3038,61 +3607,91 @@ local function routine_index()
       end
     end
   end
-  if #rows == 0 then magi.store_set(key,idx); return nil, {} end
-  local now = lifecycle_now()
-  local prior = RV.prior(idx, now)
-  for _, row in ipairs(rows) do row.value = RV.value(row.e, row.sv, now, prior) end
-  -- Overlapping learned routines are counted once: when one learned stretch contains another, list only
-  -- the one worth more over its occurrences (observed occurrences plus recent runs, times saved calls).
-  -- Decided heaviest first, and only a routine already kept can hide another: one that is hidden itself
-  -- does not take a third out of the list with it.
-  for _, row in ipairs(rows) do
-    local net,n=RV.net(row.e)
-    local saved=n and n>=3 and net/RV.STEP_TOKENS or (row.sv and row.sv.saved or 0)
-    row.weight = saved * ((row.sv and row.sv.occ or 0) + RV.score(row.e, now))
-  end
-  local order = {}
-  for i, row in ipairs(rows) do order[i] = row end
-  table.sort(order, function(a, b)
-    if a.weight ~= b.weight then return a.weight > b.weight end
-    return a.name < b.name
-  end)
-  local keep = {}
-  for _, a in ipairs(order) do
-    local hidden = false
-    for _, b in ipairs(keep) do
-      if a.r.source and a.r.source:match("^repeated stretch ") and b.r.source and b.r.source:match("^repeated stretch ") and a.sv and b.sv and a.sv.sig and b.sv.sig and
-        (RV.contains(a.sv.sig, b.sv.sig) or RV.contains(b.sv.sig, a.sv.sig)) then hidden = true; break end
+  local line_tokens_updates = {}
+  local out_text
+  if #rows > 0 then
+    local now = lifecycle_now()
+    local prior = RV.prior(idx, now)
+    for _, row in ipairs(rows) do row.value = RV.value(row.e, row.sv, now, prior) end
+    -- Overlapping learned routines are counted once: when one learned stretch contains another, list only
+    -- the one worth more over its occurrences (observed occurrences plus recent runs, times saved calls).
+    -- Decided heaviest first, and only a routine already kept can hide another: one that is hidden itself
+    -- does not take a third out of the list with it.
+    for _, row in ipairs(rows) do
+      local net,n=RV.net(row.e)
+      local saved=n and n>=3 and net/RV.STEP_TOKENS or (row.sv and row.sv.saved or 0)
+      row.weight = saved * ((row.sv and row.sv.occ or 0) + RV.score(row.e, now))
     end
-    if not hidden then keep[#keep + 1] = a end
-  end
-  rows = keep
-  local function needs_commands(row)
-    return (row.e.runs or 0)==0 and row.r.status=="learned-write" and
-      row.r.description:match("^Writing sequence: bash")~=nil and row.r.inputs.properties.step2~=nil
-  end
-  table.sort(rows, function(a, b)
-    if needs_commands(a)~=needs_commands(b) then return needs_commands(b) end
-    if a.value ~= b.value then return a.value > b.value end
-    return a.name < b.name
-  end)
-  local head = "# Saved routines (call run_routine by name when one fits this task; routine_catalog searches every saved routine)"
-  local lines, size, shown = { head }, #head, 0
-  for _, row in ipairs(rows) do
-    local d = (row.r.description or ""):gsub("%s+", " ")
-    if #d > 100 then d = (d:sub(1, 97):gsub("[\192-\255][\128-\191]*$", "")) .. "..." end
-    local line = "- " .. row.name .. ": " .. d
-    if row.sv then
-      line = line .. " (saves " .. row.sv.saved .. " model call" .. (row.sv.saved == 1 and "" or "s") .. " per run" ..
-        (row.sv.basis == "observed" and "" or ", estimated") .. ")"
+    local order = {}
+    for i, row in ipairs(rows) do order[i] = row end
+    table.sort(order, function(a, b)
+      if a.weight ~= b.weight then return a.weight > b.weight end
+      return a.name < b.name
+    end)
+    local keep = {}
+    for _, a in ipairs(order) do
+      local hidden = false
+      for _, b in ipairs(keep) do
+        if a.r.source and a.r.source:match("^repeated stretch ") and b.r.source and b.r.source:match("^repeated stretch ") and a.sv and b.sv and a.sv.sig and b.sv.sig and
+          (RV.contains(a.sv.sig, b.sv.sig) or RV.contains(b.sv.sig, a.sv.sig)) then hidden = true; break end
+      end
+      if not hidden then keep[#keep + 1] = a end
     end
-    if shown == 10 or size + 1 + #line + 80 > 1500 then break end
-    lines[#lines + 1], size, shown = line, size + 1 + #line, shown + 1
-    row.e.line_tokens = row.e.line_tokens or math.ceil(#line / 4)
+    rows = keep
+    local function needs_commands(row)
+      return (row.e.runs or 0)==0 and row.r.status=="learned-write" and
+        row.r.description:match("^Writing sequence: bash")~=nil and row.r.inputs.properties.step2~=nil
+    end
+    table.sort(rows, function(a, b)
+      if needs_commands(a)~=needs_commands(b) then return needs_commands(b) end
+      if a.value ~= b.value then return a.value > b.value end
+      return a.name < b.name
+    end)
+    local head = "# Saved routines (call run_routine by name when one fits this task; routine_catalog searches every saved routine)"
+    local lines, size, shown = { head }, #head, 0
+    for _, row in ipairs(rows) do
+      local d = (row.r.description or ""):gsub("%s+", " ")
+      if #d > 100 then d = (d:sub(1, 97):gsub("[\192-\255][\128-\191]*$", "")) .. "..." end
+      local line = "- " .. row.name .. ": " .. d
+      if row.sv then
+        line = line .. " (saves " .. row.sv.saved .. " model call" .. (row.sv.saved == 1 and "" or "s") .. " per run" ..
+          (row.sv.basis == "observed" and "" or ", estimated") .. ")"
+      end
+      if shown == 10 or size + 1 + #line + 80 > 1500 then break end
+      lines[#lines + 1], size, shown = line, size + 1 + #line, shown + 1
+      local lt = row.e.line_tokens or math.ceil(#line / 4)
+      row.e.line_tokens = lt
+      line_tokens_updates[row.name] = lt
+    end
+    if shown < #rows then lines[#lines + 1] = "(" .. (#rows - shown) .. " more: search with routine_catalog)" end
+    out_text = table.concat(lines, "\n")
   end
-  if shown < #rows then lines[#lines + 1] = "(" .. (#rows - shown) .. " more: search with routine_catalog)" end
-  magi.store_set(key, idx)
-  return table.concat(lines, "\n"), rows
+  update_scoped("routine_index:", nil, function(cur)
+    local changed = false
+    for name, meta in pairs(loaded_meta) do
+      local e = type(cur[name]) == "table" and cur[name] or nil
+      if not e or e.version ~= meta.version then
+        e = { version = meta.version, shared = meta.shared, exposed = 0, xscore = 0, impressions_version = 1 }
+        cur[name], changed = e, true
+      else
+        if not e.impressions_version then
+          e.dropped, e.exposed, e.xscore, e.impressions_version = nil, 0, 0, 1
+          changed = true
+        end
+        if meta.shared and not e.shared then e.shared, changed = true, true end
+      end
+      if line_tokens_updates[name] and not e.line_tokens then
+        e.line_tokens, changed = line_tokens_updates[name], true
+      end
+    end
+    for name, e in pairs(cur) do
+      if type(e) == "table" and e.shared and not existing_names[name] then
+        cur[name], changed = nil, true
+      end
+    end
+    return cur, changed
+  end)
+  return out_text, rows
 end
 
 -- Arguments taken from a previous result. The idle review reads past turns (magi.recent_tool_steps) and
@@ -3328,7 +3927,7 @@ end]=],magi.json_encode(c.rule),i,magi.json_encode(c.tmpl),c.key,LK.PH,put,targe
     if lookup then
       local ok,r=pcall(load_routine,name)
       if ok and r and not r.status and r.script==script and r.source=="verified result path "..sig:sub(1,16)
-        and stored(context_key(name)).digest==r.file_sha256 then return name end
+        and load_context(name).digest==r.file_sha256 then return name end
       return
     end
     if has_routine_file(name) then return end
@@ -3363,7 +3962,7 @@ end]=],magi.json_encode(c.rule),i,magi.json_encode(c.tmpl),c.key,LK.PH,put,targe
     if path then
       RV.record(name,calls)
       if def.purpose then
-        local case=stored(context_key(name))
+        local case=load_context(name)
         case.purpose=def.purpose
         magi.store_set(context_key(name),case)
       end
@@ -3374,10 +3973,14 @@ end]=],magi.json_encode(c.rule),i,magi.json_encode(c.tmpl),c.key,LK.PH,put,targe
     local ok, past = pcall(magi.recent_tool_steps, 8)
     if not ok or type(past) ~= "table" then return end
     state.links, state.seen = type(state.links) == "table" and state.links or {}, type(state.seen) == "table" and state.seen or {}
+    state.chains = type(state.chains) == "table" and state.chains or {}
     local n = 0
     for _ in pairs(state.seen) do n = n + 1 end
     if n > 2000 then state.seen = {} end
-    local pend, samples = {}, {}
+    local cn = 0
+    for _ in pairs(state.chains) do cn = cn + 1 end
+    if cn > 128 then state.chains = {} end
+    local pend, samples = {}, state.chains
     for _, sess in ipairs(past) do
       local incoming={}
       for _, c in ipairs(LK.candidates(sess.steps or {})) do
@@ -3401,7 +4004,7 @@ end]=],magi.json_encode(c.rule),i,magi.json_encode(c.tmpl),c.key,LK.PH,put,targe
           if not dup then list[#list + 1] = { output = c.output, value = c.value, vh = vh, c = c } end
           pend[sig] = list
         end
-        local at = magi.sha256(tostring(sess.session) .. "#" .. tostring(c.b.turn) .. "#" .. c.b.call_order .. "#" .. sig):sub(1, 20)
+        local at = magi.sha256(scoped_session_id(sess.session) .. "#" .. tostring(c.b.turn) .. "#" .. c.b.call_order .. "#" .. sig):sub(1, 20)
         if not state.seen[at] then
           state.seen[at] = true
           local link = type(state.links[sig]) == "table" and state.links[sig] or { values = {}, n = 0 }
@@ -3429,13 +4032,34 @@ end]=],magi.json_encode(c.rule),i,magi.json_encode(c.tmpl),c.key,LK.PH,put,targe
   end
   magi.on("idle", function()
     if magi.workdir() == "" then return end
-    local key = "routine_links_v2:" .. magi.sha256(magi.workdir())
+    local key = scoped_store_key("routine_links_v2:")
+    local lkey = legacy_workdir_key("routine_links_v2:")
     local state = stored(key)
+    if lkey and lkey ~= key then
+      local legacy = stored(lkey)
+      if type(legacy.links) == "table" then
+        state.links = type(state.links) == "table" and state.links or {}
+        for k, v in pairs(legacy.links) do if state.links[k] == nil then state.links[k] = v end end
+      end
+      if type(legacy.seen) == "table" then
+        state.seen = type(state.seen) == "table" and state.seen or {}
+        for k, v in pairs(legacy.seen) do if state.seen[k] == nil then state.seen[k] = v end end
+      end
+    end
     local now = lifecycle_now()
     if now and state.last and now - state.last < 3600 then return end
     state.last = now
     pcall(LK.learn, state)
-    magi.store_set(key, state)
+    update_stored(key, function(cur)
+      cur.last = state.last
+      cur.links = type(cur.links) == "table" and cur.links or {}
+      for k, v in pairs(state.links or {}) do cur.links[k] = v end
+      cur.seen = type(cur.seen) == "table" and cur.seen or {}
+      for k, v in pairs(state.seen or {}) do cur.seen[k] = v end
+      cur.chains = type(cur.chains) == "table" and cur.chains or {}
+      for k, v in pairs(state.chains or {}) do cur.chains[k] = v end
+      return cur, true
+    end)
   end)
 end
 
@@ -3485,7 +4109,7 @@ local function routine_skill_text(row)
     benefit="The observed search and reads took "..row.sv.steps.." model responses. Savings vary with the result count."
   end
   local structure = skill_structure(r)
-  local case = stored(context_key(row.name))
+  local case = load_context(row.name)
   local activity = case.digest == r.file_sha256 and case.context
   local cue = activity and ("Observed during " .. activity .. ". ") or ""
   local mark = SKILL_MARK.."\nobserved: "..(row.e.runs or 0)
@@ -3578,11 +4202,11 @@ end
 function RV.describe()
   local now=lifecycle_now()
   if not now or not magi.analyze_async then return end
-  local key="routine_description_at:"..magi.sha256(magi.workdir())
+  local key="routine_description_at:"..scope_id()
   if now-(tonumber(magi.store_get(key)) or 0)<3600 then return end
-  for name,e in pairs(stored(RV.indexKey())) do
+  for name,e in pairs(stored_scoped("routine_index:")) do
     local r=load_routine(name)
-    local case=stored(context_key(name))
+    local case=load_context(name)
     if r and e.version==r.fingerprint and not e.dropped and case.digest==r.file_sha256 and not case.purpose
         and (case.context or (r.source or ""):match("^verified ") or (r.source or ""):match("^repeated file pipeline ")) and (case.attempts or 0)<2 and skill_structure(r) and not r.inputs.properties.step2
         and not r.description:match("^Parallel readers:") then
@@ -3593,17 +4217,19 @@ function RV.describe()
         function(answer,err,tokens)
           local current=load_routine(name)
           if not current or current.file_sha256~=case.digest then return end
-          case=stored(context_key(name))
+          case=load_context(name)
           if case.digest~=current.file_sha256 then return end
           if not err and type(answer)=="string" and #answer>=16 and #answer<=240 and not answer:find("[%c<>]") then
             case.purpose=answer
           end
           magi.store_set(context_key(name),case)
-          local latest=stored(RV.indexKey())
-          if latest[name] then
-            latest[name].generation_tokens=(latest[name].generation_tokens or 0)+(tokens or 0)
-            magi.store_set(RV.indexKey(),latest)
-          end
+          update_scoped("routine_index:", nil, function(latest)
+            if latest[name] then
+              latest[name].generation_tokens=(latest[name].generation_tokens or 0)+(tokens or 0)
+              return latest, true
+            end
+            return nil, false
+          end)
           RV.refresh()
         end)
       if started then
@@ -3617,11 +4243,34 @@ function RV.describe()
 end
 
 local function sync_routine_skills(listed)
-  local want = {}
+  local want_local, want_shared = {}, {}
   for _, row in ipairs(listed or {}) do
-    if row.r.path:sub(1, #ROUTINES_DIR + 1) == ROUTINES_DIR .. "/" then want[row.name] = routine_skill_text(row) end
+    if row.r.shared then
+      want_shared[row.name] = routine_skill_text(row)
+    elseif row.r.path:sub(1, #ROUTINES_DIR + 1) == ROUTINES_DIR .. "/" then
+      want_local[row.name] = routine_skill_text(row)
+    end
   end
-  for name, text in pairs(want) do
+  if can_repo_fs() then
+    for name, text in pairs(want_shared) do
+      local rel = "skills/" .. name .. ".routine.md"
+      local previous = magi.repo_read_file(rel)
+      if previous == nil then
+        magi.repo_write_file(rel, text, true)
+      elseif previous ~= text and is_routine_skill(previous) then
+        magi.repo_write_file(rel, text)
+      end
+    end
+    for _, entry in ipairs(magi.repo_list_files("skills") or {}) do
+      local name = entry:match("^([%w_%-]+)%.routine%.md$")
+      if name and not want_shared[name] then
+        local rel = "skills/" .. entry
+        local text = magi.repo_read_file(rel)
+        if is_routine_skill(text) then magi.repo_remove_file(rel, true) end
+      end
+    end
+  end
+  for name, text in pairs(want_local) do
     local path = LEGACY_SKILLS_DIR .. "/" .. name .. ".routine.md"
     local previous = magi.read_file(path)
     if previous == nil then
@@ -3632,7 +4281,7 @@ local function sync_routine_skills(listed)
   end
   for _, entry in ipairs(magi.list_files(LEGACY_SKILLS_DIR) or {}) do
     local name = entry:match("^([%w_%-]+)%.routine%.md$")
-    if name and not want[name] then
+    if name and not want_local[name] then
       local path = LEGACY_SKILLS_DIR .. "/" .. entry
       local text = magi.read_file(path)
       if is_routine_skill(text) then magi.remove_file(path) end
@@ -3764,14 +4413,9 @@ magi.register_tool{
     if explore_scope and not (magi.script_features and magi.script_features.explore_read_scope) then
       return "scoped explore requires an updated magi host; nothing ran", true
     end
-    local approvalKey="routine_approvals"
-    if r.name:match("^code%-") or r.name:match("^flow%-") then
-      approvalKey=approvalKey..":"..magi.sha256(magi.workdir())
-    end
-    local all = stored(approvalKey)
-    local prev = type(all[r.name]) == "table" and all[r.name] or nil
+    local prev, approvalKey, all = load_approval_for(r)
     local learned_key = r.status == "learned-write" and r.name:match("^write%-(%x+)$")
-    local learned = learned_key and stored("routine_learned_write:" .. learned_key)
+    local learned = learned_key and learned_write_receipt(learned_key)
     local generated = learned and learned.workspace == magi.workdir() and learned.digest == r.file_sha256
     local learned_graph = generated and r.source and r.source:match("^repeated shell graph (%x+)$")
     if learned_graph then
@@ -3804,8 +4448,9 @@ magi.register_tool{
       }
       if ok == nil then return "routine " .. r.name .. " could not be approved: " .. tostring(aerr), true end
       if not ok then return "routine " .. r.name .. " was not approved; nothing ran", true end
+      local _, scoped_approval = approval_key_for(r)
       all[r.name] = { fingerprint = r.fingerprint, tools = r.tools, path = r.path, at = magi.time(),
-        workspace = approval_scopes and magi.workdir() or nil, reader_scopes = approval_scopes,
+        workspace = (approval_scopes or scoped_approval) and magi.workdir() or nil, reader_scopes = approval_scopes,
         reader_scope_version = approval_scopes and 2 or nil }
       magi.store_set(approvalKey, all)
     end
@@ -3819,17 +4464,19 @@ magi.register_tool{
     finish(rerr == nil)
     record_routine_use(r, rerr == nil)
     do -- value: successful runs decay; a failed run costs the call it wasted
-      local key = "routine_index:" .. magi.sha256(magi.workdir())
-      local idx, now = stored(key), lifecycle_now()
-      local e = type(idx[r.name]) == "table" and idx[r.name] or {}
-      if e.version ~= r.fingerprint then e = { version = r.fingerprint } end
-      e.score, e.at = RV.score(e, now) + (rerr == nil and 1 or 0), now
-      -- only a run that succeeded brings a dropped routine back to the per-turn index
-      if rerr == nil then e.dropped = nil end
-      e.runs = (tonumber(e.runs) or 0) + (rerr == nil and 1 or 0)
-      if rerr ~= nil then e.failed = (tonumber(e.failed) or 0) + 1 end
-      idx[r.name] = e
-      magi.store_set(key, idx)
+      local now = lifecycle_now()
+      update_scoped("routine_index:", nil, function(idx)
+        local e = type(idx[r.name]) == "table" and idx[r.name] or {}
+        if e.version ~= r.fingerprint then e = { version = r.fingerprint } end
+        e.shared = r.shared or nil
+        e.score, e.at = RV.score(e, now) + (rerr == nil and 1 or 0), now
+        -- only a run that succeeded brings a dropped routine back to the per-turn index
+        if rerr == nil then e.dropped = nil end
+        e.runs = (tonumber(e.runs) or 0) + (rerr == nil and 1 or 0)
+        if rerr ~= nil then e.failed = (tonumber(e.failed) or 0) + 1 end
+        idx[r.name] = e
+        return idx, true
+      end)
     end
     if observe_routine_result then
       local observed, why = pcall(observe_routine_result, r, a.args or {}, rerr and "" or (out or ""))
@@ -3921,8 +4568,7 @@ magi.register_command{
       path, why = draft_script(name, c.script, c.tools, "routine candidate " .. id, c.goal)
     end
     if not path then return why end
-    cands[id] = nil
-    magi.store_set("routine_candidates", cands)
+    remove_candidate(id)
     magi.log("[routine] " .. why)
   end,
 }
@@ -3932,7 +4578,11 @@ magi.register_command{
 local function command_sid()
   local sid = type(magi.command_session) == "function" and magi.command_session() or ""
   if sid ~= "" then return sid end
-  return magi.store_get("routine_last_session")
+  local local_sid = magi.store_get("routine_last_session:" .. workdir_id())
+  if type(local_sid) == "string" and local_sid ~= "" then return local_sid end
+  if not repo_id() then
+    return magi.store_get("routine_last_session")
+  end
 end
 
 magi.register_command{
@@ -3962,7 +4612,7 @@ magi.register_command{
         end
       end
     end
-    local runs = stored("routine_runs")
+    local runs = load_runs()
     for _, r in ipairs(type(runs.list) == "table" and runs.list or {}) do
       lines[#lines + 1] = "run " .. tostring(r.id) .. " " .. tostring(r.goal or "") .. " (" .. table.concat(r.tools or {}, ", ") .. ")"
     end
@@ -3983,7 +4633,7 @@ magi.register_command{
     local rid = what:match("^run:(r%x+)$")
     if rid then
       local run
-      local runs = stored("routine_runs")
+      local runs = load_runs()
       for _, r in ipairs(type(runs.list) == "table" and runs.list or {}) do
         if r.id == rid then run = r end
       end
@@ -4051,7 +4701,7 @@ do
   end
 
   local function read_lines(path)
-    local text, out = magi.read_file(path), {}
+    local text, out = read_routine_path(path), {}
     if type(text) ~= "string" then return out end
     for line in text:gmatch("[^\n]+") do
       local v = decode(line)
@@ -4061,9 +4711,9 @@ do
   end
 
   local function append_line(path, rec)
-    local text = magi.read_file(path)
+    local text = read_routine_path(path)
     if type(text) ~= "string" then text = "" end
-    return magi.write_file(path, text .. magi.json_encode(rec) .. "\n")
+    return write_routine_path(path, text .. magi.json_encode(rec) .. "\n")
   end
 
   local function version_of(script, inputs, tools)
@@ -4133,7 +4783,8 @@ do
   end
 
   local function lifecycle_log(r, action, reason, canonical)
-    return append_line(rdir(r.name) .. "decisions.jsonl", { at = magi.time(), action = action,
+    local path = r.shared and ("repo:routines/" .. r.name .. "/decisions.jsonl") or (rdir(r.name) .. "decisions.jsonl")
+    return append_line(path, { at = magi.time(), action = action,
       reason = reason, routine = r.name, version = r.fingerprint:sub(1, 12), canonical = canonical, by = "lifecycle" })
   end
 
@@ -4177,29 +4828,37 @@ do
   magi.on("idle", function()
     local now = lifecycle_now()
     if not now or magi.workdir() == "" then return end
-    local key = lifecycle_key()
-    local state = stored(key)
+    local state = stored_scoped("routine_lifecycle:")
     if state.last_review and now - state.last_review < 3600 then return end
     state.last_review = now
     do -- listed 20 times and worth nothing by the same value the index ranks by: leave the per-turn index
       -- (still runs by name, still in routine_catalog; a later run brings it back)
-      local ikey = "routine_index:" .. magi.sha256(magi.workdir())
-      local idx, dropped = stored(ikey), false
-      local prior = RV.prior(idx, now)
-      for name, e in pairs(idx) do
+      local idx_view = stored_scoped("routine_index:")
+      local drop_candidates = {}
+      local prior = RV.prior(idx_view, now)
+      for name, e in pairs(idx_view) do
         local net,n
         if type(e)=="table" then net,n=RV.net(e) end
         if type(e) == "table" and not e.dropped and ((e.relevant_shown or 0) >= 20 or (n and n>=3 and net<=0)) then
           local ok, r = pcall(load_routine, name)
           local sv = ok and r and RV.of(r) or nil
           if ok and r and e.version==r.fingerprint and RV.value(e, sv, now, prior) <= 0 then
-            e.dropped, dropped = true, true
+            drop_candidates[name] = r.fingerprint
           end
         end
       end
-      if dropped then magi.store_set(ikey, idx) end
+      if next(drop_candidates) then
+        update_scoped("routine_index:", nil, function(idx)
+          local dropped = false
+          for name, fp in pairs(drop_candidates) do
+            if type(idx[name]) == "table" and idx[name].version == fp and not idx[name].dropped then
+              idx[name].dropped, dropped = true, true
+            end
+          end
+          return idx, dropped
+        end)
+      end
     end
-    local approvals = stored("routine_approvals")
     local groups, compared, seen = {}, false, {}
     for _, name in ipairs(routine_names()) do
       local ok, r = pcall(load_routine, name)
@@ -4219,7 +4878,7 @@ do
         if status and entry.status == nil and lifecycle_log(r, "catalog " .. status, reason) then
           entry.status, entry.canonical, entry.hidden_at = status, nil, now
         end
-        local scope = approvals[name]
+        local scope = load_approval_for(r)
         if not scope or scope.fingerprint ~= r.fingerprint then scope = {} end
         local group = magi.sha256(magi.json_encode({ tools = r.tools, inputs = r.inputs, workspace = scope.workspace,
           scopes = scope.reader_scopes }))
@@ -4265,7 +4924,12 @@ do
         end
       end
     end
-    magi.store_set(key, state)
+    update_scoped("routine_lifecycle:", nil, function(cur)
+      cur.last_review = state.last_review
+      for k, v in pairs(state) do if k ~= "last_review" then cur[k] = v end end
+      for k in pairs(cur) do if k ~= "last_review" and state[k] == nil and not seen[k] then cur[k] = nil end end
+      return cur, true
+    end)
   end)
 
   magi.register_command{
@@ -4273,8 +4937,7 @@ do
     description = "Show automatic routine catalog state, or restore a hidden entry (/routine-lifecycle [restore <name>])",
     execute = function(args)
       local w = words(args)
-      local key = lifecycle_key()
-      local state = stored(key)
+      local state = stored_scoped("routine_lifecycle:")
       if w[1] == "restore" and w[2] and not w[3] then
         local r, err = load_routine(w[2])
         if not r then return err end
@@ -4282,14 +4945,18 @@ do
         if not lifecycle_state(entry, r) then return "routine is already visible" end
         if not lifecycle_log(r, "catalog restored", "requested by user") then return "could not record restoration" end
         entry.status, entry.canonical, entry.canonical_version, entry.hidden_at, entry.keep = nil, nil, nil, nil, true
-        if not magi.store_set(key, state) then return "could not save restoration" end
+        local ok = update_scoped("routine_lifecycle:", nil, function(cur)
+          cur[r.name] = entry
+          return cur, true
+        end)
+        if not ok then return "could not save restoration" end
         magi.log("[routine] restored " .. r.name .. " to the catalog")
         return
       end
       if w[1] then return "usage: /routine-lifecycle [restore <name>]" end
       local lines = {}
       for name, entry in pairs(state) do
-        if type(entry) == "table" then
+        if type(entry) == "table" and has_routine_file(name) then
           lines[#lines + 1] = name .. "  " .. (entry.status or "active") ..
             (entry.canonical and (" → " .. entry.canonical) or "") .. "  runs=" .. tostring(entry.runs or 0) ..
             "  consecutive failures=" .. tostring(entry.failures or 0)
@@ -5062,7 +5729,7 @@ end
       return nil, "candidate " .. ver .. " was compared with " .. tostring(type(att.baseline) == "table" and att.baseline.version) ..
         ", but the active version is now " .. base .. "; compare it again"
     end
-    local vtext, cur = magi.read_file(dir .. "versions/" .. ver .. ".md"), magi.read_file(r.path)
+    local vtext, cur = magi.read_file(dir .. "versions/" .. ver .. ".md"), read_routine_path(r.path)
     if type(vtext) ~= "string" or type(cur) ~= "string" then return nil, "the candidate's or the active version's file is missing" end
     if magi.sha256(vtext) ~= att.candidate.file_sha256 or magi.sha256(cur) ~= att.baseline.file_sha256 then
       return nil, "candidate or active version changed on disk; compare it again"
@@ -5075,7 +5742,7 @@ end
       local ok, err = magi.store_set("routine_explore_scopes", scopes)
       if not ok then return nil, "could not persist the explore scope: " .. tostring(err) end
     end
-    local ok2, e2 = magi.write_file(r.path, vtext)
+    local ok2, e2 = write_routine_path(r.path, vtext)
     if not ok2 then return nil, "could not write " .. r.path .. ": " .. tostring(e2) end
     local stack = stored("routine_rollback")
     local list = type(stack[name]) == "table" and stack[name] or {}
@@ -5105,7 +5772,7 @@ Compare a candidate version of a routine with its active version, and record the
     local source_run, follows
     if a.from_run ~= nil and a.from_run ~= "" then
       local fr = tostring(a.from_run)
-      local runs = stored("routine_runs")
+      local runs = load_runs()
       for _, x in ipairs(type(runs.list) == "table" and runs.list or {}) do
         if x.id == fr then source_run = { run = fr, goal = x.goal, code_hash = magi.sha256(tostring(x.script)):sub(1, 12) } end
       end
@@ -5752,7 +6419,7 @@ Compare a candidate version of a routine with its active version, and record the
       local recorded, record_err = append_line(decisions, { at = magi.time(), action = "rollback requested", routine = name,
         version = last.from, replaced = last.to, by = "person" })
       if not recorded then return "could not record rollback: " .. tostring(record_err) end
-      local ok, e = magi.write_file(last.path, text)
+      local ok, e = write_routine_path(last.path, text)
       if not ok then return "could not write " .. tostring(last.path) .. ": " .. tostring(e) end
       list[#list] = nil
       stack[name] = list
