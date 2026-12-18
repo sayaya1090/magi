@@ -453,6 +453,118 @@ function RV.value(e, sv, now, prior)
   if sv then base = sv.saved * (score + RV.SHRINK * (prior or 0) / (1 + (tonumber(e.runs) or 0))) end
   return base - (tonumber(e.failed) or 0) - listing
 end
+-- Whether a saved file-pipeline routine only slices/reads file ranges (duplicating the built-in read tool).
+local function is_pure_file_range_routine(r)
+  if type(r) ~= "table" or not (r.source or ""):match("^repeated file pipeline ") then return false end
+  local layout = (r.description or ""):match("^Process each supplied file with (.+)$")
+  if not layout or layout == "" then return false end
+  local has_reader = false
+  for stage in (layout .. " | "):gmatch("(.-) | ") do
+    local exe = stage:match("^%s*(%S+)")
+    if not exe then return false end
+    if exe == "cat" or exe == "nl" or exe == "head" or exe == "tail" or exe == "less" or exe == "more" then
+      has_reader = true
+    elseif exe == "sed" then
+      local slice_only = false
+      for tok in stage:gmatch("%S+") do
+        if tok == "-n" or tok == "--quiet" or tok == "--silent" or (tok:match("^%-[^%-]") and tok:find("n", 2, true)) then
+          slice_only = true
+        end
+        if tok == "-i" or tok:match("^%-i") or (tok:match("^%-[^%-]") and tok:find("i", 2, true)) then
+          return false
+        end
+      end
+      if not slice_only then return false end
+      has_reader = true
+    elseif exe == "cut" then
+      if not has_reader then return false end
+      local char_only = false
+      for tok in stage:gmatch("%S+") do
+        if tok == "-c" or tok:match("^%-c") then char_only = true end
+        if tok == "-f" or tok:match("^%-f") or tok == "-d" or tok:match("^%-d") then return false end
+      end
+      if not char_only then return false end
+    else
+      return false
+    end
+  end
+  return has_reader
+end
+
+local function is_simple_wrapper(r)
+  if type(r) ~= "table" then return false end
+  if is_pure_file_range_routine(r) then return true end
+  local props = type(r.inputs) == "table" and type(r.inputs.properties) == "table" and r.inputs.properties or {}
+  return props.step2 ~= nil and not (r.description or ""):match("^Write and read the same file:")
+end
+
+-- Deterministic estimate of output tokens needed to author run_routine args vs direct calls.
+function RV.authoring_tokens(r, sv)
+  local steps = (sv and tonumber(sv.steps)) or math.max(1, #(r.tools or {}))
+  local props = type(r.inputs) == "table" and type(r.inputs.properties) == "table" and r.inputs.properties or {}
+  local req_count = type(r.inputs) == "table" and type(r.inputs.required) == "table" and #r.inputs.required or 0
+  if req_count == 0 then
+    for _ in pairs(props) do req_count = req_count + 1 end
+  end
+  local has_items = props.items ~= nil
+  local base = math.ceil((#(r.name or "") + 24) / 4)
+  local direct = steps * 16
+  local routine
+  if is_simple_wrapper(r) then
+    -- Unbound manual wrappers still require authoring every step's args plus step wrappers.
+    routine = base + steps * 20
+  else
+    routine = base + req_count * 10 + (has_items and 12 or 0)
+  end
+  return { routine = routine, direct = direct, delta = routine - direct }
+end
+
+-- Separate replay/structure estimates from actual measured execution records.
+function RV.compare_savings(r, e, sv)
+  local saved_calls = (sv and tonumber(sv.saved)) or 0
+  local line_tokens = (e and tonumber(e.line_tokens)) or math.ceil((#(r.description or "") + #(r.name or "") + 16) / 4)
+  local exposure_tokens = (e and tonumber(e.listing_tokens)) or 0
+  local auth = RV.authoring_tokens(r, sv)
+  local gross = saved_calls * RV.STEP_TOKENS
+  -- Input-equivalent token comparison using the same 5x output weight as RV.net.
+  local est_net_per_run = gross - line_tokens - 5 * auth.delta
+  local est_net_cumulative = gross - math.max(line_tokens, exposure_tokens) - 5 * auth.delta
+  local actual_runs = e and math.max(tonumber(e.runs) or 0, tonumber(e.call_succeeded) or 0) or 0
+  local actual_failed = e and math.max(tonumber(e.failed) or 0, tonumber(e.call_failed) or 0) or 0
+  local actual_authoring = (e and tonumber(e.actual_args_bytes) and tonumber(e.actual_args_bytes) > 0)
+    and math.ceil(tonumber(e.actual_args_bytes) / 4) or 0
+  local actual_net, actual_priced = nil, 0
+  local actual_tokens, actual_ms, actual_paired = nil, nil, 0
+  if e then
+    actual_net, actual_priced = RV.net(e)
+    actual_tokens, actual_ms, actual_paired = RV.delta(e)
+  end
+  return {
+    estimated = {
+      basis = (sv and sv.basis) or "estimated",
+      saved_calls = saved_calls,
+      gross_tokens = gross,
+      line_tokens = line_tokens,
+      exposure_tokens = exposure_tokens,
+      routine_authoring_tokens = auth.routine,
+      direct_authoring_tokens = auth.direct,
+      authoring_delta_tokens = auth.delta,
+      net_per_run_tokens = est_net_per_run,
+      net_with_exposure_tokens = est_net_cumulative,
+    },
+    actual = {
+      runs = actual_runs,
+      failed = actual_failed,
+      paired = actual_paired or 0,
+      priced_pairs = actual_priced or 0,
+      turn_delta_tokens = actual_tokens,
+      turn_delta_ms = actual_ms,
+      net_input_tokens = actual_net,
+      authoring_tokens = actual_authoring,
+    },
+  }
+end
+
 -- Whether the tool sequence short occurs contiguously inside the longer one.
 function RV.contains(long, short)
   if #short >= #long then return false end
@@ -677,9 +789,17 @@ end
 -- Derive the help shown for old receipts from their saved template too. This
 -- keeps the execution fingerprint independent of changes to catalog wording.
 local function routine_usage(description, schema, source)
+  schema = type(schema) == "table" and schema or {}
   local filter = pipeline_filter(description)
   local variable = (source or ""):match("^repeated variable%-width pipeline ") ~= nil
-  local roles, example = {}, {}
+  local roles, example, required, required_set = {}, {}, {}, {}
+  for _, k in ipairs(schema.required or {}) do
+    if type(k) == "string" and not required_set[k] then
+      required_set[k] = true
+      required[#required + 1] = k
+    end
+  end
+  table.sort(required)
   for k,p in pairs(schema.properties or {}) do roles[k] = p.description or p.type end
   for k,v in pairs(filter and filter.roles or {}) do roles[k]=v end
   local revision = description:match("^Shell pipeline: git show %-%-format= {(s%d+_arg%d+)} %-%- {items%.%.%.}")
@@ -690,6 +810,8 @@ local function routine_usage(description, schema, source)
   local usage = {
     when = filter and filter.purpose or description,
     parameters = roles,
+    required = required,
+    required_set = required_set,
     output = "Text printed by the routine; output is bounded by run_routine's output limit.",
     errors = "Missing, unknown or mistyped inputs are rejected. Each tool call uses the current permission policy."
   }
@@ -702,9 +824,31 @@ local function routine_usage(description, schema, source)
     usage.output="Fresh job ID, completion status and last 4000 bytes of output on exit."
     usage.errors=usage.errors.." A nonzero exit fails the run. If pending, use wait_for with the printed ID. Do not relaunch."
     usage.example={command="printf done",wait_seconds=10}
+  elseif (source or ""):match("^verified result path ") then
+    usage.when=description..". Provide only the starting call arguments; downstream inputs are derived from intermediate outputs."
+    usage.output="Final tool output from the last step of the linked chain (intermediate results are consumed internally)."
+    usage.errors=usage.errors.." Missing or mistyped start inputs, an extraction mismatch on an intermediate result, or any step failure stops the chain."
+  elseif (source or ""):match("^result value reused v2 ") then
+    usage.when=description..". Supply the starting input once; the routine extracts the bound field for the next step."
+    usage.output="Output of the downstream tool after extracting the saved field from the first step's result."
+    usage.errors=usage.errors.." Missing expected field in the first output, invalid inputs, or a tool error stops execution."
+  elseif (source or ""):match("^verified code template ") then
+    usage.when=description..". Supply only the task-specific parameters to replay the verified Lua workflow."
+    usage.output="Printed summary from the saved Lua workflow; bounded by run_routine's output limit."
+    usage.errors=usage.errors.." Missing or invalid parameters or any failed inner tool call stops the run."
   end
   if description:match("^Shell pipeline:") or description:match("^Conditional shell workflow:") then
     usage.output="Bash result with exit status and command output; tool failures are reported to the caller."
+    usage.errors=usage.errors.." Non-zero exit status, shell structure mismatch, or permission denial stops execution."
+  end
+  if description:match("^Write and read the same file:") then
+    usage.when=description..". Use when you want to write or edit a file and immediately read it back in one call."
+    usage.output="Write result followed by the updated file contents from read."
+    usage.errors=usage.errors.." Missing step1 path, mismatched step2.path, permission denial, or tool error stops the sequence; earlier writes may already have taken effect."
+  elseif description:match("^Writing sequence:") then
+    usage.when="Use when every step's arguments are already known up front. "..description
+    usage.output="Labelled tool results from each step in saved execution order."
+    usage.errors=usage.errors.." Any step failure or permission denial stops the sequence; earlier writes may already have taken effect."
   end
   if description:match("^Parallel readers:") or description:match("^Read%-only sequence:") then
     usage.when="Use when the requested reads and all their arguments are already known. "..description
@@ -766,12 +910,25 @@ local function routine_usage(description, schema, source)
   return usage, review and revision, review and include
 end
 
-local function usage_markdown(u)
-  local lines={"**When to use.** "..u.when,"","**Inputs**",""}
+local function usage_markdown(u, steps_saved)
+  local lines={"**When to use.** "..u.when}
+  if steps_saved and steps_saved ~= "" then
+    lines[#lines+1]="\n**Steps saved.** "..steps_saved
+  end
+  lines[#lines+1]=""
+  lines[#lines+1]="**Inputs**"
+  lines[#lines+1]=""
   local keys={}
-  for k in pairs(u.parameters) do keys[#keys+1]=k end
+  for k in pairs(u.parameters or {}) do keys[#keys+1]=k end
   table.sort(keys)
-  for _,k in ipairs(keys) do lines[#lines+1]="- `"..k.."` — "..u.parameters[k] end
+  if #keys == 0 then
+    lines[#lines+1]="- none (no arguments required)"
+  else
+    for _,k in ipairs(keys) do
+      local req = u.required_set and u.required_set[k] and " (required)" or " (optional)"
+      lines[#lines+1]="- `"..k.."`"..req.." — "..u.parameters[k]
+    end
+  end
   lines[#lines+1]="\n**Output.** "..u.output
   lines[#lines+1]="\n**Errors.** "..u.errors
   if u.example then lines[#lines+1]="\nExample arguments: `"..magi.json_encode(u.example).."`" end
@@ -1008,9 +1165,29 @@ local function shell_pattern(args)
 end
 
 -- Repeated observations can refine the topic even after the executable
--- was saved. Retain a bounded set of terms common to separate requests.
+-- was saved. Retain a bounded set of terms and stems common to separate requests.
+local function append_bounded(list, value, limit)
+  if not value or value == "" then return list end
+  list = type(list) == "table" and list or {}
+  for _, existing in ipairs(list) do
+    if existing == value then return list end
+  end
+  list[#list + 1] = value
+  while #list > (limit or 6) do table.remove(list, 2) end
+  return list
+end
+
+local function sorted_hash_sample(map)
+  if type(map) ~= "table" or not next(map) then return nil end
+  local hashes = {}
+  for hash in pairs(map) do hashes[#hashes + 1] = hash end
+  table.sort(hashes)
+  return table.concat(hashes, " ")
+end
+
 function RV.refine(name,entry,sid)
-  if not next(entry.common_terms or {}) and not entry.request_id then return end
+  if type(entry) ~= "table" then return end
+  if not next(entry.common_terms or {}) and not next(entry.common_stems or {}) and not entry.request_id and not entry.norm_request_id and not (entry.pending_requests and #entry.pending_requests > 0) then return end
   local key=context_key(name)
   local case=stored(key)
   local r=load_routine(name)
@@ -1022,38 +1199,59 @@ function RV.refine(name,entry,sid)
     if total<48 and not terms[hash] then terms[hash]=true;total=total+1 end
   end
   case.terms=terms
+  local stems=case.stems or {}
+  local stotal=0
+  for _ in pairs(stems) do stotal=stotal+1 end
+  for hash in pairs(entry.common_stems or {}) do
+    if stotal<48 and not stems[hash] then stems[hash]=true;stotal=stotal+1 end
+  end
+  case.stems=stems
   -- Keep co-occurrence by request. Two words from unrelated jobs do
   -- not together establish a match.
-  if entry.last_terms and entry.request_id then
-    local hashes={}
-    for hash in pairs(entry.last_terms) do hashes[#hashes+1]=hash end
-    table.sort(hashes)
-    local sample=table.concat(hashes," ")
-    case.examples=case.examples or {}
-    if sample~=case.examples[#case.examples] then
-      case.examples[#case.examples+1]=sample
-      if #case.examples>6 then table.remove(case.examples,2) end
-    end
+  for _, sample in ipairs(entry.pending_examples or {}) do
+    case.examples = append_bounded(case.examples, sample, 6)
+  end
+  for _, sample in ipairs(entry.pending_stem_examples or {}) do
+    case.stem_examples = append_bounded(case.stem_examples, sample, 6)
+  end
+  for _, req in ipairs(entry.pending_requests or {}) do
+    case.requests = append_bounded(case.requests, req, 12)
+  end
+  if entry.last_terms and (entry.request_id or entry.norm_request_id) then
+    case.examples = append_bounded(case.examples, sorted_hash_sample(entry.last_terms), 6)
+  end
+  if entry.last_stems and (entry.request_id or entry.norm_request_id) then
+    case.stem_examples = append_bounded(case.stem_examples, sorted_hash_sample(entry.last_stems), 6)
   end
   if entry.request_id then
-    case.requests=case.requests or {}
-    if case.requests[#case.requests]~=entry.request_id then
-      case.requests[#case.requests+1]=entry.request_id
-      if #case.requests>6 then table.remove(case.requests,2) end
-    end
+    case.requests = append_bounded(case.requests, entry.request_id, 12)
+  end
+  if entry.norm_request_id then
+    case.requests = append_bounded(case.requests, entry.norm_request_id, 12)
   end
   case.context=case.context or RV.topic(RV.prompts[sid],entry.common_terms)
   magi.store_set(key,case)
 end
 
-local function observe_request(entry, terms, turn, request_id)
+local function observe_request(entry, terms, turn, request_id, stems, norm_request_id)
   if not terms or not next(terms) or entry.request_turn == turn then return false end
   local common = {}
   for term in pairs(terms) do
     if entry.last_terms and entry.last_terms[term] then common[term] = true end
   end
-  entry.last_terms, entry.request_turn, entry.request_id = terms, turn, request_id
+  local common_stems = {}
+  for stem in pairs(stems or {}) do
+    if entry.last_stems and entry.last_stems[stem] then common_stems[stem] = true end
+  end
+  if request_id or norm_request_id then
+    entry.pending_examples = append_bounded(entry.pending_examples, sorted_hash_sample(terms), 2)
+    entry.pending_stem_examples = append_bounded(entry.pending_stem_examples, sorted_hash_sample(stems), 2)
+    if request_id then entry.pending_requests = append_bounded(entry.pending_requests, request_id, 4) end
+    if norm_request_id then entry.pending_requests = append_bounded(entry.pending_requests, norm_request_id, 4) end
+  end
+  entry.last_terms, entry.last_stems, entry.request_turn, entry.request_id, entry.norm_request_id = terms, stems, turn, request_id, norm_request_id
   if next(common) then entry.common_terms = common end
+  if next(common_stems) then entry.common_stems = common_stems end
   return true
 end
 
@@ -1564,7 +1762,7 @@ function RV.learnScript(script, seq)
     magi.store_set(trace_key(magi.session_id()),current)
     local k="routine_code_terms:"..magi.sha256(magi.workdir()..name)
     local evidence=stored(k)
-    if observe_request(evidence,current.request_terms,magi.session_id()..":"..current.turn,current.request_id) then
+    if observe_request(evidence,current.request_terms,magi.session_id()..":"..current.turn,current.request_id,current.request_stems,current.norm_request_id) then
       RV.refine(name,evidence,magi.session_id())
       magi.store_set(k,evidence)
     end
@@ -1584,7 +1782,7 @@ function RV.learnScript(script, seq)
   local value=magi.sha256(encoded)
   local old=state[sig]
   if not old then
-    state[sig]={value=value,terms=trace.request_terms}
+    state[sig]={value=value,terms=trace.request_terms,stems=trace.request_stems,request_id=trace.request_id,norm_request_id=trace.norm_request_id}
     local n=0
     for _ in pairs(state) do n=n+1 end
     if n>128 then state[next(state)]=nil end
@@ -1592,15 +1790,23 @@ function RV.learnScript(script, seq)
     return
   end
   if old.value==value then return end
-  local common={}
+  local common, common_stems={}, {}
   for hash in pairs(trace.request_terms or {}) do if (old.terms or {})[hash] then common[hash]=true end end
+  for hash in pairs(trace.request_stems or {}) do if (old.stems or {})[hash] then common_stems[hash]=true end end
   local def={script=code,tools=tools,terms=common,context=trace.task_label or trace.task_context or RV.topic(RV.prompts[magi.session_id()],common),
     inputs=magi.json_encode({type="object",properties=properties,required=required})}
   local label="Reuse "..table.concat(tools," then ").." with "..table.concat(required,", ")
   local path=save_routine(name,label,def,"verified code template "..sig:sub(1,16),
     "matched original calls and output in dry replay on two distinct inputs",false,false,false)
   if path then
-    RV.refine(name,{request_id=trace.request_id,last_terms=trace.request_terms,common_terms=common},magi.session_id())
+    local pending_examples, pending_stem_examples, pending_requests = {}, {}, {}
+    if old.request_id or old.norm_request_id then
+      pending_examples = append_bounded(pending_examples, sorted_hash_sample(old.terms), 2)
+      pending_stem_examples = append_bounded(pending_stem_examples, sorted_hash_sample(old.stems), 2)
+      if old.request_id then pending_requests = append_bounded(pending_requests, old.request_id, 4) end
+      if old.norm_request_id then pending_requests = append_bounded(pending_requests, old.norm_request_id, 4) end
+    end
+    RV.refine(name,{request_id=trace.request_id,norm_request_id=trace.norm_request_id,last_terms=trace.request_terms,last_stems=trace.request_stems,common_terms=common,common_stems=common_stems,pending_examples=pending_examples,pending_stem_examples=pending_stem_examples,pending_requests=pending_requests},magi.session_id())
     magi.log("[routine] saved "..path)
     return true
   end
@@ -1622,22 +1828,103 @@ local function note_run(goal, script, seq)
   return id
 end
 
+local KOREAN_SUFFIXES = {
+  "에서는", "으로는", "에서도", "부터는", "까지는", "해줘요", "하세요", "합니다", "들에게",
+  "들을", "들이", "들은", "들의",
+  "에서", "으로", "에게", "한테", "까지", "부터", "처럼", "보다", "하고", "하는", "하여", "해줘", "해요", "하기", "한다", "했다", "되는", "된다",
+  "들", "은", "는", "이", "가", "을", "를", "의", "에", "로", "와", "과", "도", "만",
+}
+
+local UNICODE_PUNCT = { "·", "—", "–", "…", "“", "”", "‘", "’", "「", "」", "『", "』", "【", "】", "、", "。", "，", "：" }
+
+local function utf8_rune_len(s)
+  local _, n = s:gsub("[^\128-\191]", "")
+  return n
+end
+
+local function has_hangul(s)
+  local i, n = 1, #s
+  while i <= n - 2 do
+    local b1, b2, b3 = s:byte(i, i + 2)
+    if b1 >= 0xEA and b1 <= 0xED and b2 >= 0x80 and b2 <= 0xBF and b3 >= 0x80 and b3 <= 0xBF then
+      local cp = (b1 - 0xE0) * 4096 + (b2 - 0x80) * 64 + (b3 - 0x80)
+      if cp >= 0xAC00 and cp <= 0xD7A3 then return true end
+      i = i + 3
+    else
+      i = i + 1
+    end
+  end
+  return false
+end
+
+-- Deterministic lightweight stemmer matching internal/app/routine_hints.go:routineStem.
+local function routine_stem(word)
+  local w = (word or ""):lower():match("^%s*(.-)%s*$")
+  if #w < 4 or #w > 40 then return "" end
+  if has_hangul(w) then
+    for _, suf in ipairs(KOREAN_SUFFIXES) do
+      if #w > #suf and w:sub(-#suf) == suf then
+        local base = w:sub(1, #w - #suf)
+        if utf8_rune_len(base) >= 2 and #base >= 6 then return base end
+      end
+    end
+    return w
+  end
+  if not w:match("^[a-z]+$") then return w end
+  local stem = w
+  if #w >= 7 and w:sub(-4) == "ings" then
+    stem = w:sub(1, -5)
+  elseif #w >= 6 and w:sub(-3) == "ing" then
+    stem = w:sub(1, -4)
+  elseif #w >= 6 and (w:sub(-3) == "ied" or w:sub(-3) == "ies") then
+    stem = w:sub(1, -4) .. "y"
+  elseif #w >= 6 and w:sub(-2) == "ed" then
+    stem = w:sub(1, -3)
+  elseif #w >= 6 and w:sub(-2) == "es" then
+    stem = w:sub(1, -3)
+  elseif #w >= 5 and w:sub(-1) == "s" and w:sub(-2) ~= "ss" then
+    stem = w:sub(1, -2)
+  end
+  if #stem >= 5 and stem:sub(-1) == "e" then
+    stem = stem:sub(1, -2)
+  end
+  return stem
+end
+
 local function request_terms(text)
-  local terms, count = {}, 0
+  local terms, stems, count, stem_count = {}, {}, 0, 0
   if type(text) ~= "string" then return terms end
-  local prefix = magi.workdir() .. "\0request\0"
-  for word in text:sub(1, 4096):lower():gmatch("[^%s%p]+") do
+  local wd = magi.workdir()
+  local prefix = wd .. "\0request\0"
+  local stem_prefix = wd .. "\0stem\0"
+  local cleaned = text:sub(1, 4096):lower()
+  for _, p in ipairs(UNICODE_PUNCT) do
+    cleaned = cleaned:gsub(p, " ")
+  end
+  for word in cleaned:gmatch("[^%s%p]+") do
     if #word >= 4 and #word <= 40 then
       local key = magi.sha256(prefix .. word):sub(1, 20)
       if not terms[key] then
         terms[key], count = true, count + 1
+        local stem = routine_stem(word)
+        if stem ~= "" then
+          local skey = magi.sha256(stem_prefix .. stem):sub(1, 20)
+          if not stems[skey] then stems[skey], stem_count = true, stem_count + 1 end
+        end
         if count == 48 then break end
       end
     end
   end
-  local request_id
-  if count >= 2 then request_id = magi.sha256(prefix .. text):sub(1, 24) end
-  return terms, request_id
+  local request_id, norm_request_id
+  if count >= 2 then
+    request_id = magi.sha256(prefix .. text):sub(1, 24)
+    local norm = text:lower():gsub("%s+", " "):match("^%s*(.-)%s*$")
+    if #norm >= 4 then
+      if #norm > 4096 then norm = norm:sub(1, 4096) end
+      norm_request_id = magi.sha256(wd .. "\0request_norm\0" .. norm):sub(1, 24)
+    end
+  end
+  return terms, request_id, stems, norm_request_id
 end
 
 -- Learn a reusable pipeline on several files, even when setup or unrelated work
@@ -1726,7 +2013,7 @@ do
         entry={count=0,files={},responses={}}
         state[id]=entry
       end
-      if observe_request(entry,trace.request_terms,ev.session..":"..trace.turn,trace.request_id) and entry.saved then
+      if observe_request(entry,trace.request_terms,ev.session..":"..trace.turn,trace.request_id,trace.request_stems,trace.norm_request_id) and entry.saved then
         RV.refine("write-"..id,entry,ev.session)
       end
       local shape=magi.sha256(magi.json_encode(op.stages))
@@ -1767,16 +2054,16 @@ do
   end
 end
 
-local function observe_write(shapes, sid, calls, writer_shape, writer_labels, same_file, terms, request_id)
+local function observe_write(shapes, sid, calls, writer_shape, writer_labels, same_file, terms, request_id, stems, norm_request_id)
   local key = magi.sha256("write\n" .. magi.workdir() .. "\n" .. table.concat(writer_shape, "\n")):sub(1, 20)
   local seen = type(shapes[key]) == "table" and shapes[key] or {}
   if seen.write_saved and not has_routine_file("write-"..key) then seen={} end
   local previous = seen.write_seen
   local turn = sid .. ":" .. calls[1].turn
   local updated = false
-  if #calls > 1 and observe_request(seen, terms, turn, request_id) then
+  if #calls > 1 and observe_request(seen, terms, turn, request_id, stems, norm_request_id) then
     shapes[key], updated = seen, true
-    if seen.write_saved and same_file then RV.refine("write-"..key,seen,sid) end
+    if seen.write_saved then RV.refine("write-"..key,seen,sid) end
   end
   if not seen.write_saved and (not previous or previous.session ~= sid or previous.last < calls[1].n) then
     if previous or seen.write_turn then
@@ -1814,7 +2101,7 @@ end
         end
         if path then
           seen.write_saved = true
-          if same_file then RV.refine(name,seen,sid) end
+          RV.refine(name,seen,sid)
           magi.store_set("routine_learned_write:" .. key, { digest = digest, workspace = magi.workdir() })
           magi.log("[routine] learned writing routine " .. path)
         end
@@ -1837,7 +2124,7 @@ local function learn_completed_writes(sid, trace)
     for i=#trace.calls-1,1,-1 do
       local c=trace.calls[i]
       if c.n==last.file_source then
-        changed=observe_write(shapes,sid,{c,last},{"same-file",c.tool,"read"},{c.tool,"read"},true,trace.request_terms,trace.request_id)
+        changed=observe_write(shapes,sid,{c,last},{"same-file",c.tool,"read"},{c.tool,"read"},true,trace.request_terms,trace.request_id,trace.request_stems,trace.norm_request_id)
         break
       end
     end
@@ -1853,7 +2140,7 @@ local function learn_completed_writes(sid, trace)
     table.insert(labels, 1, c.shell_verb and (c.tool .. " (" .. c.shell_verb .. ")") or c.tool)
     writes = writes or WRITES[c.tool] == true
     if writes and #calls >= 2
-      and observe_write(shapes, sid, calls, tokens, labels, false, trace.request_terms, trace.request_id) then changed = true end
+      and observe_write(shapes, sid, calls, tokens, labels, false, trace.request_terms, trace.request_id, trace.request_stems, trace.norm_request_id) then changed = true end
   end
   if changed then
     local count = 0
@@ -1905,7 +2192,7 @@ local function note_repeats(sid)
       if has_routine_file("auto-t"..key:sub(1,8)) then return end
       seen.read_successes=0
     end
-    observe_request(seen, t.request_terms, occurrence, t.request_id)
+    observe_request(seen, t.request_terms, occurrence, t.request_id, t.request_stems, t.norm_request_id)
     seen.reader_occurrence = occurrence
     seen.read_successes = (tonumber(seen.read_successes) or 0) + 1
     shapes[workspace_key], changed = seen, true
@@ -2045,7 +2332,7 @@ local function observe_file_loop(t, ev, digest)
     local ok, items = pcall(magi.json_decode, ev.glob_items)
     if ok and type(items) == "table" and #items >= 2 and #items <= 64 then
       -- Even an unordered result can make attribution to an older search ambiguous.
-      sources[#sources + 1] = {n=t.next, turn=t.turn, producer=ev.tool, terms=t.request_terms, request_id=t.request_id, task_context=t.task_label or t.task_context, items=items, index=1, ordered=ordered,
+      sources[#sources + 1] = {n=t.next, turn=t.turn, producer=ev.tool, terms=t.request_terms, stems=t.request_stems, request_id=t.request_id, norm_request_id=t.norm_request_id, task_context=t.task_label or t.task_context, items=items, index=1, ordered=ordered,
         calls={{tool=ev.tool,response=ev.response_id~="" and ev.response_id or nil}}}
       if #sources > 16 then table.remove(sources, 1) end
     end
@@ -2104,7 +2391,7 @@ local function learn_file_loop(pending, ev, trace)
     if has_routine_file("auto-"..id) then
       trace.direct=trace.direct or {}
       trace.direct["auto-"..id]=true
-      if observe_request(previous,pending.terms,ev.session..":"..pending.turn,pending.request_id) then
+      if observe_request(previous,pending.terms,ev.session..":"..pending.turn,pending.request_id,pending.stems,pending.norm_request_id) then
         RV.refine("auto-"..id,previous,ev.session)
         magi.store_set(key,previous)
       end
@@ -2117,12 +2404,13 @@ local function learn_file_loop(pending, ev, trace)
     local counts = stored(shared)
     previous.count = counts.count
     magi.store_set(shared,{count=#pending.items},true)
-    magi.store_set(key,{count=#pending.items,terms=pending.terms})
+    magi.store_set(key,{count=#pending.items,terms=pending.terms,stems=pending.stems,request_id=pending.request_id,norm_request_id=pending.norm_request_id})
     if not previous.count then return end
   end
   if previous.count == #pending.items or not reader_capacity() then return end
-  local terms={}
+  local terms, common_stems={}, {}
   for hash in pairs(pending.terms or {}) do if (previous.terms or {})[hash] then terms[hash]=true end end
+  for hash in pairs(pending.stems or {}) do if (previous.stems or {})[hash] then common_stems[hash]=true end end
   local def = {script=grep and EACH_HIT or EACH_FILE, terms=terms,
     context=pending.task_context or RV.topic(RV.prompts[ev.session],terms), tools={producer,"read"}, inputs=magi.json_encode{
     type="object", properties={search={type="object",description=producer.." arguments including a subdirectory path and pattern"},
@@ -2139,8 +2427,15 @@ local function learn_file_loop(pending, ev, trace)
     "passed "..producer.." and both dependent reads",false,true)
   if path then
     if RV.steps(pending.calls) then RV.record("auto-"..id,pending.calls) end
-    magi.store_set(key,{saved=true,last_terms=pending.terms})
-    RV.refine("auto-"..id,{request_id=pending.request_id,last_terms=pending.terms,common_terms=terms},ev.session)
+    magi.store_set(key,{saved=true,last_terms=pending.terms,last_stems=pending.stems,request_id=pending.request_id,norm_request_id=pending.norm_request_id})
+    local pending_examples, pending_stem_examples, pending_requests = {}, {}, {}
+    if previous.request_id or previous.norm_request_id then
+      pending_examples = append_bounded(pending_examples, sorted_hash_sample(previous.terms), 2)
+      pending_stem_examples = append_bounded(pending_stem_examples, sorted_hash_sample(previous.stems), 2)
+      if previous.request_id then pending_requests = append_bounded(pending_requests, previous.request_id, 4) end
+      if previous.norm_request_id then pending_requests = append_bounded(pending_requests, previous.norm_request_id, 4) end
+    end
+    RV.refine("auto-"..id,{request_id=pending.request_id,norm_request_id=pending.norm_request_id,last_terms=pending.terms,last_stems=pending.stems,common_terms=terms,common_stems=common_stems,pending_examples=pending_examples,pending_stem_examples=pending_stem_examples,pending_requests=pending_requests},ev.session)
     local msg="[routine] saved " .. path .. "; reads follow the files matched by "..producer
     magi.log(msg)
     pcall(magi.notify,ev.session,msg)
@@ -2254,7 +2549,7 @@ do
     if entry.session ~= sid or first > entry.last then
       entry.hits = entry.hits + 1
       entry.session,entry.last = sid,call.n
-      observe_request(entry,trace.request_terms,sid..":"..trace.turn,trace.request_id)
+      observe_request(entry,trace.request_terms,sid..":"..trace.turn,trace.request_id,trace.request_stems,trace.norm_request_id)
     end
     if entry.hits >= 2 or partial then
       call.graph_matches = call.graph_matches or {}
@@ -2332,6 +2627,7 @@ assert(status.outcome=="succeeded","job "..job.id.." "..status.outcome)
       local path=save_routine(name,description,def,source,"replayed a synthetic launch and checked the issued handle",false,false,false)
       if not path then return end
       RV.record(name,calls)
+      RV.refine(name,entry,magi.session_id())
       magi.log("[routine] saved "..path)
     end
     local ok,r=pcall(load_routine,name)
@@ -2504,8 +2800,8 @@ magi.on("user_message", function(ev)
   if count>=64 then RV.prompts[next(RV.prompts)]=nil end
   RV.prompts[ev.session] = (ev.text or ""):sub(1,4096)
   t.task_context, t.task_label = nil, nil
-  t.offered, t.used, t.direct = nil, nil, nil
-  t.request_terms, t.request_id = request_terms(ev.text)
+  t.offered, t.used, t.direct, t.loaded = nil, nil, nil, nil
+  t.request_terms, t.request_id, t.request_stems, t.norm_request_id = request_terms(ev.text)
   t.suggestion_prompt = type(ev.text) == "string" and magi.sha256(magi.workdir() .. "\0suggestion\0" .. ev.text) or nil
   magi.store_set(trace_key(ev.session), t)
   magi.store_set("routine_last_session", ev.session)
@@ -2877,12 +3173,20 @@ magi.on("routine_impressions", function(ev)
   t.offered = {}
   for name in ev.eligible:gmatch("[%w_%-]+") do
     local e = idx[name]
+    if not e then
+      local ok, r = pcall(load_routine, name)
+      if ok and r then e = { version = r.fingerprint }; idx[name] = e end
+    end
     if e and e.last_opportunity ~= request then
       e.opportunities, e.last_opportunity = (e.opportunities or 0)+1, request
     end
   end
   for name, bytes in ev.shown:gmatch("([%w_%-]+)=(%d+)") do
     local e = idx[name]
+    if not e then
+      local ok, r = pcall(load_routine, name)
+      if ok and r then e = { version = r.fingerprint }; idx[name] = e end
+    end
     if e then
       t.offered[name] = true
       if e.last_impression ~= request then
@@ -2913,11 +3217,28 @@ function RV.track(ev,t)
   end
   local idx=stored(RV.indexKey())
   local e=idx[name]
+  if not e then
+    local ok, r = pcall(load_routine, name)
+    if ok and r then e = { version = r.fingerprint }; idx[name] = e end
+  end
   if not e then return end
   if ev.tool=="skill" then
     e.loads=(e.loads or 0)+1
+    t.loaded=t.loaded or {}
+    t.loaded[name]=true
   else
     e.invocations=(e.invocations or 0)+1
+    if t.loaded and t.loaded[name] then
+      e.loaded_exec=(e.loaded_exec or 0)+1
+    else
+      e.direct_exec=(e.direct_exec or 0)+1
+    end
+    if ev.ok=="true" then
+      e.call_succeeded=(e.call_succeeded or 0)+1
+    else
+      e.call_failed=(e.call_failed or 0)+1
+    end
+    e.actual_args_bytes=(e.actual_args_bytes or 0)+#(ev.args or "")
     e.execution_ms=(e.execution_ms or 0)+(tonumber(ev.elapsed_ms) or 0)
     e.result_bytes=(e.result_bytes or 0)+(tonumber(ev.result_bytes) or 0)
     t.used=t.used or {}
@@ -3002,15 +3323,25 @@ magi.register_command{
   execute=function()
     local rows={}
     for name,e in pairs(stored(RV.indexKey())) do
+      local ok, r = pcall(load_routine, name)
+      local sv = ok and r and RV.of(r) or nil
+      local cmp = ok and r and RV.compare_savings(r, e, sv) or nil
       local tokens,ms,n=RV.delta(e)
       local delta=n and string.format(" verified turn delta (%d paired): %.0f tokens, %.0f ms",n,tokens,ms) or ""
       local net,priced=RV.net(e)
       if net then delta=delta..string.format(" estimated_net_input_tokens=%.1f priced_pairs=%d",net,priced) end
-      delta=delta..string.format(" listing_tokens=%d",e.listing_tokens or 0)
+      delta=delta..string.format(" relevant_shown=%d direct_exec=%d failed=%d listing_tokens=%d",
+        e.relevant_shown or 0,e.direct_exec or 0,math.max(e.failed or 0, e.call_failed or 0),e.listing_tokens or 0)
+      if cmp then
+        delta=delta..string.format(" est_saved_calls=%d est_exposure_tokens=%d est_authoring_tokens=%d est_net_per_run_tokens=%d actual_runs=%d measured_cohorts=%d actual_authoring_tokens=%d",
+          cmp.estimated.saved_calls, cmp.estimated.line_tokens, cmp.estimated.routine_authoring_tokens, cmp.estimated.net_per_run_tokens,
+          cmp.actual.runs, cmp.actual.paired, cmp.actual.authoring_tokens)
+      end
       delta=delta..string.format(" direct=%d direct_shown=%d execution_ms=%d result_bytes=%d generation_tokens=%d",
         e.direct_turns or 0,e.direct_shown or 0,e.execution_ms or 0,e.result_bytes or 0,e.generation_tokens or 0)
+      local succeeded = math.max(e.runs or 0, e.call_succeeded or 0)
       rows[#rows+1]=string.format("%s eligible=%d shown=%d loaded=%d called=%d succeeded=%d verified=%d%s",
-        name,e.opportunities or 0,e.exposed or 0,e.loads or 0,e.invocations or 0,e.runs or 0,e.verified or 0,delta)
+        name,e.opportunities or 0,e.exposed or 0,e.loads or 0,e.invocations or 0,succeeded,e.verified or 0,delta)
     end
     table.sort(rows)
     magi.log(#rows==0 and "No routine observations" or table.concat(rows,"\n"))
@@ -3033,7 +3364,7 @@ local function routine_index()
       if not e.impressions_version then
         e.dropped, e.exposed, e.xscore, e.impressions_version = nil, 0, 0, 1
       end
-      if not e.dropped and not (sv and sv.saved <= 0) and not (r.status=="auto-review" and r.description:match("^Parallel readers:")) then
+      if not e.dropped and not (sv and sv.saved <= 0) and not is_pure_file_range_routine(r) and not (r.status=="auto-review" and r.description:match("^Parallel readers:")) then
         rows[#rows + 1] = { name = name, r = r, e = e, sv = sv }
       end
     end
@@ -3067,12 +3398,21 @@ local function routine_index()
     if not hidden then keep[#keep + 1] = a end
   end
   rows = keep
+  local function is_bound_learned(row)
+    return row.sv ~= nil and (row.sv.saved or 0) > 0 and not is_simple_wrapper(row.r)
+  end
   local function needs_commands(row)
     return (row.e.runs or 0)==0 and row.r.status=="learned-write" and
       row.r.description:match("^Writing sequence: bash")~=nil and row.r.inputs.properties.step2~=nil
   end
   table.sort(rows, function(a, b)
     if needs_commands(a)~=needs_commands(b) then return needs_commands(b) end
+    if (a.e.runs or 0) == 0 and (b.e.runs or 0) == 0 then
+      local ab, bb = is_bound_learned(a), is_bound_learned(b)
+      local as, bs = is_simple_wrapper(a.r), is_simple_wrapper(b.r)
+      if ab and bs then return true end
+      if bb and as then return false end
+    end
     if a.value ~= b.value then return a.value > b.value end
     return a.name < b.name
   end)
@@ -3488,23 +3828,38 @@ local function routine_skill_text(row)
   local case = stored(context_key(row.name))
   local activity = case.digest == r.file_sha256 and case.context
   local cue = activity and ("Observed during " .. activity .. ". ") or ""
+  local simple = is_simple_wrapper(r)
+  local steps_saved = ""
+  if simple then
+    local step_count = (row.sv and row.sv.steps) or math.max(1, #(r.tools or {}))
+    steps_saved = "Runs " .. step_count .. " steps in 1 call when all arguments are known up front (manual inputs; no downstream argument derivation)."
+  elseif benefit ~= "" then
+    steps_saved = benefit
+  else
+    steps_saved = "Reuses the saved workflow in 1 run_routine call."
+  end
   local mark = SKILL_MARK.."\nobserved: "..(row.e.runs or 0)
   local net,paired=RV.net(row.e)
   if paired and paired>=3 then
     mark=mark.."\npriority: "..(net>0 and "11" or "-1")
-  elseif row.sv and row.sv.saved>=3 then mark=mark.."\npriority: "..math.min(10,row.sv.saved) end
+  elseif not simple and row.sv and row.sv.saved>=1 then mark=mark.."\npriority: "..math.min(10,row.sv.saved) end
   if row.e.recent then mark=mark.."\nrecent: "..row.e.recent.." "..row.e.batches end
   if case.digest == r.file_sha256 then
     local terms = {}
     for hash in pairs(case.terms or {}) do terms[#terms+1]=hash end
     table.sort(terms)
     if #terms>0 then mark=mark.."\nterms: "..table.concat(terms," ") end
-    if case.examples then mark=mark.."\nexamples: "..table.concat(case.examples,"|") end
-    if case.requests then mark=mark.."\nrequests: "..table.concat(case.requests," ") end
+    local stems = {}
+    for hash in pairs(case.stems or {}) do stems[#stems+1]=hash end
+    table.sort(stems)
+    if #stems>0 then mark=mark.."\nstems: "..table.concat(stems," ") end
+    if case.examples and #case.examples>0 then mark=mark.."\nexamples: "..table.concat(case.examples,"|") end
+    if case.stem_examples and #case.stem_examples>0 then mark=mark.."\nstem_examples: "..table.concat(case.stem_examples,"|") end
+    if case.requests and #case.requests>0 then mark=mark.."\nrequests: "..table.concat(case.requests," ") end
     if case.purpose then cue=case.purpose.." " end
   end
-  if r.inputs.properties.step2 and not r.description:match("^Write and read the same file:") then
-    mark=mark.."\nbinding: manual"
+  if simple then
+    mark=mark.."\nbinding: manual\nwrapper: simple"
     benefit=""
   end
   local evidence = ""
@@ -3533,9 +3888,15 @@ local function routine_skill_text(row)
       args[key] = {command = "echo step-" .. i}
       schema.properties[key] = {type = "object", required = {"command"}, properties = {command = {type = "string"}}}
     end
+    local input_lines = {}
+    for i = 1, count do
+      input_lines[#input_lines + 1] = "- `step" .. i .. "` (required) — Bash command object `{command}` for step " .. i
+    end
     return "---\ndescription: " .. summary .. "\n" .. mark .. "\n---\n\n" ..
-      evidence .. "Supply the current task's commands in `step1` through `step" .. count .. "`. The routine fixes their order and returns labelled results for each command. " ..
-      "Use separate calls if you need to inspect an earlier result before choosing the next command.\n\n" ..
+      evidence .. "**When to use.** Run " .. count .. " Bash commands in fixed order in one call when every command is known up front. Use separate calls if you need to inspect an earlier result before choosing the next command.\n\n" ..
+      "**Steps saved.** " .. steps_saved .. "\n\n" ..
+      "**Inputs**\n\n" .. table.concat(input_lines, "\n") .. "\n\n" ..
+      "Supply the current task's commands in `step1` through `step" .. count .. "`. The routine fixes their order and returns labelled results for each command.\n\n" ..
       "**Example.** Call `run_routine` with these arguments to print one label per step.\n\n```json\n" ..
       magi.json_encode({name = row.name, args = args}) .. "\n```\n\n" ..
       "**Output.** Each Bash result is printed in order, followed by `done: " .. count .. "`.\n\n" ..
@@ -3552,22 +3913,30 @@ local function routine_skill_text(row)
   local summary = cue .. usage.when:gsub("%s+", " ")
   -- Keep the task visible even for long generated command descriptions.
   local detail = structure or benefit
-  local limit = 240 - #detail - 1
+  if not simple and usage.required and #usage.required > 0 then
+    local req_note = "Requires: " .. table.concat(usage.required, ", ") .. "."
+    if row.sv and row.sv.saved > 0 then
+      req_note = "Saves " .. row.sv.saved .. " call" .. (row.sv.saved == 1 and "" or "s") .. ". " .. req_note
+    end
+    if detail ~= "" then detail = detail .. " " .. req_note else detail = req_note end
+  end
+  local limit = 260 - #detail - 1
+  if limit < 40 then limit = 40 end
   if #summary > limit then summary = summary:sub(1, limit - 3):gsub("[\192-\255][\128-\191]*$", "") .. "..." end
   if detail ~= "" then summary = summary .. " " .. detail end
   local headline = guide and summary or (summary .. " " .. call)
   if (r.inputs.properties or {}).count_only and RV.loopProducer(r.script) then
-    headline="Read every "..RV.loopProducer(r.script).." match. Filter lines with contains or return counts with count_only."
+    headline="Read every "..RV.loopProducer(r.script).." match. Filter lines with contains or return counts with count_only. Requires: search."
   end
   -- Keep the full contract in the loadable body. A stable short line is
   -- paid for on every request, including unrelated tasks.
   if r.source=="verified job wait v1" then
-    headline="Start a new background command and wait for status and logs. Resume existing jobs with wait_for."
+    headline="Start a new background command and wait for status and logs. Resume existing jobs with wait_for. Requires: command."
   elseif (r.source or ""):match("^verified job work ") then
-    headline=r.description..". Only if safe to overlap."
+    headline=r.description..". Only if safe to overlap. Requires: "..table.concat(usage.required or {"command"},", ").."."
   end
   return "---\ndescription: " .. headline .. "\n" .. mark .. "\n---\n\n" ..
-    evidence .. usage_markdown(usage) .. (structure and ("\n**Why use this routine?** " .. structure .. " " .. benefit .. "\n") or "") .. "\n" .. call .. "\n" .. (guide or "")
+    evidence .. usage_markdown(usage, steps_saved) .. (structure and ("\n**Why use this routine?** " .. structure .. " " .. benefit .. "\n") or "") .. "\n" .. call .. "\n" .. (guide or "")
 end
 local function is_routine_skill(text)
   local fm = type(text) == "string" and frontmatter(text)
@@ -4189,10 +4558,12 @@ do
       for name, e in pairs(idx) do
         local net,n
         if type(e)=="table" then net,n=RV.net(e) end
-        if type(e) == "table" and not e.dropped and ((e.relevant_shown or 0) >= 20 or (n and n>=3 and net<=0)) then
+        if type(e) == "table" and not e.dropped then
           local ok, r = pcall(load_routine, name)
           local sv = ok and r and RV.of(r) or nil
-          if ok and r and e.version==r.fingerprint and RV.value(e, sv, now, prior) <= 0 then
+          local simple_stale = ok and r and is_simple_wrapper(r) and (e.runs or 0) == 0 and (e.loads or 0) == 0
+            and ((e.relevant_shown or 0) >= 5 or (e.exposed or 0) >= 8)
+          if ok and r and e.version==r.fingerprint and (simple_stale or (((e.relevant_shown or 0) >= 20 or (n and n>=3 and net<=0)) and RV.value(e, sv, now, prior) <= 0)) then
             e.dropped, dropped = true, true
           end
         end

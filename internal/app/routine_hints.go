@@ -347,6 +347,25 @@ func (a *App) routineHints(sid session.SessionID, wd, query string, seq int64) s
 		eligible = append(eligible, m.name)
 		scores[m.name+".routine"] = m.score
 	}
+	// Simple/manual wrappers should not be passively exposed on unrelated turns.
+	filtered := make([]port.Skill, 0, len(routines))
+	for _, s := range routines {
+		manual := strings.Contains(s.Body, "\nbinding: manual\n") || strings.Contains(s.Body, "\nwrapper: simple\n")
+		if manual && scores[s.Name] == 0 {
+			continue
+		}
+		filtered = append(filtered, s)
+	}
+	routines = filtered
+	if len(routines) == 0 {
+		if o, ok := a.cfg.Observer.(interface {
+			RoutineImpressions(string, string, string, string)
+		}); ok && seq > 0 && len(eligible) > 0 {
+			o.RoutineImpressions(string(sid), fmt.Sprint(seq), strings.Join(eligible, ","), "")
+		}
+		return ""
+	}
+	overflow = limit > 0 && len(routines) > limit
 	omitted := 0
 	if overflow {
 		priority := map[string]int{}
@@ -366,7 +385,8 @@ func (a *App) routineHints(sid session.SessionID, wd, query string, seq int64) s
 			if priority[x.Name] != priority[y.Name] {
 				return priority[x.Name] > priority[y.Name]
 			}
-			manualX, manualY := strings.Contains(x.Body, "\nbinding: manual\n"), strings.Contains(y.Body, "\nbinding: manual\n")
+			manualX := strings.Contains(x.Body, "\nbinding: manual\n") || strings.Contains(x.Body, "\nwrapper: simple\n")
+			manualY := strings.Contains(y.Body, "\nbinding: manual\n") || strings.Contains(y.Body, "\nwrapper: simple\n")
 			if manualX != manualY {
 				return !manualX
 			}

@@ -141,31 +141,51 @@ func isPureFileRangePipeline(calls []*syntax.CallExpr) bool {
 	if len(calls) == 0 {
 		return false
 	}
+	hasReader := false
 	for _, call := range calls {
 		exe := call.Args[0].Lit()
 		switch exe {
 		case "cat", "nl", "head", "tail", "less", "more":
-			continue
+			hasReader = true
 		case "sed":
 			// Treat sed print-only slicing (-n) as a plain file-range reader.
 			sliceOnly := false
 			for _, arg := range call.Args[1:] {
 				w := arg.Lit()
-				if w == "-n" || w == "--quiet" || w == "--silent" {
+				if w == "-n" || w == "--quiet" || w == "--silent" || (strings.HasPrefix(w, "-") && !strings.HasPrefix(w, "--") && strings.Contains(w[1:], "n")) {
 					sliceOnly = true
 				}
-				if w == "-i" || strings.HasPrefix(w, "-i") {
+				if w == "-i" || strings.HasPrefix(w, "-i") || (strings.HasPrefix(w, "-") && !strings.HasPrefix(w, "--") && strings.Contains(w[1:], "i")) {
 					return false
 				}
 			}
 			if !sliceOnly {
 				return false
 			}
+			hasReader = true
+		case "cut":
+			// Pure width truncation (-c) after a file-range reader is still a file-range read.
+			if !hasReader {
+				return false
+			}
+			charOnly := false
+			for _, arg := range call.Args[1:] {
+				w := arg.Lit()
+				if w == "-c" || strings.HasPrefix(w, "-c") {
+					charOnly = true
+				}
+				if w == "-f" || strings.HasPrefix(w, "-f") || w == "-d" || strings.HasPrefix(w, "-d") {
+					return false
+				}
+			}
+			if !charOnly {
+				return false
+			}
 		default:
 			return false
 		}
 	}
-	return true
+	return hasReader
 }
 
 func fileOperationWord(w *syntax.Word, vars map[string]string) string {
