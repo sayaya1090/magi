@@ -52,6 +52,17 @@ func stepsOfMode(evs []event.Event, turnOnly, includeSuccess bool) []port.ChildS
 			out, answered, at = nil, nil, map[string]int{}
 			continue
 		}
+		if e.Type == event.TypePermissionDecided {
+			var pd event.PermissionDecidedData
+			if json.Unmarshal(e.Data, &pd) == nil && pd.CallID != "" {
+				if pd.Decision == "deny" || pd.Origin == "user" || pd.Origin == "recovery" || pd.Origin == "headless" || pd.Origin == "cancelled" {
+					if i, ok := at[pd.CallID]; ok {
+						out[i].ApprovalBoundary = true
+					}
+				}
+			}
+			continue
+		}
 		if e.Type != event.TypePartAppended {
 			continue
 		}
