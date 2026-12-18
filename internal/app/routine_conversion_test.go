@@ -99,7 +99,15 @@ func (o *funnelObserver) RoutineImpressions(_, request, eligible, shown string) 
 }
 
 func (o *funnelObserver) ToolFinished(_, tool, args string, ok bool) {
-	o.r.fire("tool_finished", "tool", tool, "args", args, "ok", fmt.Sprint(ok), "order_known", "true")
+	// Mirror pluginObserver.ToolFinishedWithDispatch: enqueue asynchronously without
+	// draining so inner calls from run_routine (which holds the plugin lock) cannot deadlock.
+	o.r.host.FireEventWith("tool_finished", map[string]string{
+		"session":     string(o.r.sid),
+		"tool":        tool,
+		"args":        args,
+		"ok":          fmt.Sprint(ok),
+		"order_known": "true",
+	})
 }
 
 // Criterion 1: distinguish eligible opportunity, actual prompt exposure, detail view (skill),
