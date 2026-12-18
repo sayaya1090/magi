@@ -24,6 +24,43 @@ func eventsForReplay(q string, turn int) []event.Event {
 	return []event.Event{{Type: event.TypePromptSubmitted, Actor: event.Actor{Kind: event.ActorUser}, Seq: int64(turn), Data: data}}
 }
 
+type replayRoutineReport struct {
+	Name                  string
+	FirstTurn             int
+	FollowupTurns         int
+	NaturalEligible       int
+	NaturalShown          int
+	NaturalRelevantShown  int
+	NaturalRepeated       int
+	NaturalMatched        int
+	Loaded                int
+	Called                int
+	DirectExec            int
+	Succeeded             int
+	Failed                int
+	OriginQuery           bool
+	OriginRank            int
+	EstSavedCalls         int
+	EstExposureTokens     int
+	EstAuthoringTokens    int
+	EstNetPerRunTokens    int
+	ActualRuns            int
+	ActualFailed          int
+	MeasuredCohorts       int
+	ActualAuthoringTokens int
+	ActualNetTokens       string
+}
+
+type routineReplaySummary struct {
+	Turns     int
+	Steps     int
+	Saved     int
+	Skills    int
+	PeakBytes int
+	Routines  map[string]*replayRoutineReport
+	StatsLog  string
+}
+
 type replaySkillStats struct {
 	First                    int
 	Shown, Repeated, Matched int
@@ -65,6 +102,8 @@ type replaySummary struct {
 	TotalSavedRoundTrips int
 	TotalRequiredInputs  int
 	Routines             []replayRoutine
+	Reports              map[string]*replayRoutineReport
+	StatsLog             string
 	Diagnostics          []replayDiagnostic
 	DropReasons          map[string]int
 	Observed             map[string]*replaySkillStats
@@ -72,6 +111,22 @@ type replaySummary struct {
 	DataDir              string
 	Workdir              string
 	Rig                  *routineRig
+}
+
+func parseStatsKV(line string) map[string]string {
+	out := map[string]string{}
+	for _, field := range strings.Fields(line) {
+		if k, v, ok := strings.Cut(field, "="); ok {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func parseStatsInt(m map[string]string, key string) int {
+	var v int
+	fmt.Sscanf(m[key], "%d", &v)
+	return v
 }
 
 func parseRoutineSummary(path string, savings map[string]struct{ Steps int }) replayRoutine {
@@ -117,6 +172,20 @@ func parseRoutineSummary(path string, savings map[string]struct{ Steps int }) re
 	}
 }
 
+func replayRoutineEvents(t *testing.T, events []event.Event) routineReplaySummary {
+	t.Helper()
+	sum := replaySessionEvents(t, events, nil)
+	return routineReplaySummary{
+		Turns:     sum.Turns,
+		Steps:     sum.Steps,
+		Saved:     sum.Saved,
+		Skills:    sum.Skills,
+		PeakBytes: sum.PeakBytes,
+		Routines:  sum.Reports,
+		StatsLog:  sum.StatsLog,
+	}
+}
+
 // replaySessionEvents performs a forward-only, observation-only replay of a
 // recorded event stream. No recorded command or external write is ever run.
 func replaySessionEvents(t *testing.T, events []event.Event, readOnlyTools map[string]bool) replaySummary {
@@ -129,7 +198,12 @@ func replaySessionEvents(t *testing.T, events []event.Event, readOnlyTools map[s
 	}
 	steps := stepsOfMode(events, false, true)
 	if len(steps) == 0 {
-		return replaySummary{Prompts: prompts, DropReasons: map[string]int{}, Observed: map[string]*replaySkillStats{}}
+		return replaySummary{
+			Prompts:     prompts,
+			Reports:     map[string]*replayRoutineReport{},
+			DropReasons: map[string]int{},
+			Observed:    map[string]*replaySkillStats{},
+		}
 	}
 	for i := range steps {
 		if readOnlyTools[steps[i].Name] {
@@ -177,6 +251,7 @@ func replaySessionEvents(t *testing.T, events []event.Event, readOnlyTools map[s
 	t.Cleanup(func() { r.host.Unload("dummy-plug") })
 
 	observed := map[string]*replaySkillStats{}
+	reports := map[string]*replayRoutineReport{}
 	count, peakBytes := 0, 0
 	maxTurn := len(prompts)
 	for _, st := range steps {
@@ -189,9 +264,32 @@ func replaySessionEvents(t *testing.T, events []event.Event, readOnlyTools map[s
 		q := prompts[turn]
 		r.fire("user_message", "text", q)
 		r.a.resetTurnPrompt(r.sid)
+		allSkills := r.a.availableSkills(r.s.Workdir)
+		ranked := r.a.rankRoutines(r.sid, r.s.Workdir, q, allSkills)
+		eligibleSet := map[string]bool{}
+		for _, m := range ranked {
+			eligibleSet[m.name] = true
+		}
 		hints := r.a.stepSystemFor(r.sid, AgentSpec{Name: "main"}, r.s.Workdir, eventsForReplay(q, turn), map[string]bool{"skill": true, "run_routine": true}, 0)
 		if start := strings.LastIndex(hints, "\n\n# Available routine skills"); start >= 0 {
 			peakBytes = max(peakBytes, len(hints)-start)
+		}
+		var shownPairs []string
+		var eligibleNames []string
+		for name := range reports {
+			if eligibleSet[name] {
+				eligibleNames = append(eligibleNames, name)
+			}
+			if idx := strings.Index(hints, "\n- "+name+".routine:"); idx >= 0 {
+				rest := hints[idx+1:]
+				if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
+					rest = rest[:nl]
+				}
+				shownPairs = append(shownPairs, fmt.Sprintf("%s=%d", name, len(rest)+1))
+			}
+		}
+		if len(eligibleNames) > 0 || len(shownPairs) > 0 {
+			r.fire("routine_impressions", "request", fmt.Sprint(turn), "eligible", strings.Join(eligibleNames, ","), "shown", strings.Join(shownPairs, ","))
 		}
 		for _, st := range steps {
 			if st.Turn != turn || st.Pending || st.ResponseID == "" {
@@ -239,6 +337,26 @@ func replaySessionEvents(t *testing.T, events []event.Event, readOnlyTools map[s
 		if err := json.Unmarshal(state["routine_trace:"+string(r.sid)], &trace); err != nil {
 			t.Fatal(err)
 		}
+		for name, item := range reports {
+			item.FollowupTurns++
+			eligible := eligibleSet[name]
+			shown := strings.Contains(hints, name+".routine:")
+			if eligible {
+				item.NaturalEligible++
+			}
+			if shown {
+				item.NaturalShown++
+			}
+			if eligible && shown {
+				item.NaturalRelevantShown++
+			}
+			if trace.Direct[name] {
+				item.NaturalRepeated++
+				if shown {
+					item.NaturalMatched++
+				}
+			}
+		}
 		for name, item := range observed {
 			shown := strings.Contains(hints, name+".routine:")
 			if shown {
@@ -253,13 +371,64 @@ func replaySessionEvents(t *testing.T, events []event.Event, readOnlyTools map[s
 		}
 		for _, sk := range r.a.availableSkills(r.s.Workdir) {
 			name := strings.TrimSuffix(sk.Name, ".routine")
-			if routineSkillFile(sk) && observed[name] == nil {
-				observed[name] = &replaySkillStats{First: turn}
+			if routineSkillFile(sk) {
+				if reports[name] == nil {
+					reports[name] = &replayRoutineReport{Name: name, FirstTurn: turn, ActualNetTokens: "none"}
+				}
+				if observed[name] == nil {
+					observed[name] = &replaySkillStats{First: turn}
+				}
 			}
 		}
 	}
 	if strings.Contains(r.logs.text(), "on(tool_finished):") || strings.Contains(r.logs.text(), "on(turn_finished):") {
 		t.Fatalf("plugin observer error: %s", r.logs.text())
+	}
+
+	// Probe originating requests separately after natural replay ends.
+	finalSkills := r.a.availableSkills(r.s.Workdir)
+	for name, item := range reports {
+		ranked := r.a.rankRoutines(r.sid, r.s.Workdir, prompts[item.FirstTurn], finalSkills)
+		for idx, h := range ranked {
+			if h.name == name {
+				item.OriginQuery = true
+				item.OriginRank = idx + 1
+				break
+			}
+		}
+	}
+	// Collect routine-stats to separate replay estimates from actual execution records.
+	statsLog := ""
+	if err := r.command(t, "routine-stats"); err == nil {
+		statsLog = r.logs.text()
+		for _, line := range strings.Split(statsLog, "\n") {
+			line = strings.TrimPrefix(strings.TrimSpace(line), "[dummy-plug] ")
+			fields := strings.Fields(line)
+			if len(fields) < 2 {
+				continue
+			}
+			item := reports[fields[0]]
+			if item == nil {
+				continue
+			}
+			kv := parseStatsKV(line)
+			item.Loaded = parseStatsInt(kv, "loaded")
+			item.Called = parseStatsInt(kv, "called")
+			item.DirectExec = parseStatsInt(kv, "direct_exec")
+			item.Succeeded = parseStatsInt(kv, "succeeded")
+			item.Failed = parseStatsInt(kv, "failed")
+			item.EstSavedCalls = parseStatsInt(kv, "est_saved_calls")
+			item.EstExposureTokens = parseStatsInt(kv, "est_exposure_tokens")
+			item.EstAuthoringTokens = parseStatsInt(kv, "est_authoring_tokens")
+			item.EstNetPerRunTokens = parseStatsInt(kv, "est_net_per_run_tokens")
+			item.ActualRuns = parseStatsInt(kv, "actual_runs")
+			item.ActualFailed = parseStatsInt(kv, "failed")
+			item.MeasuredCohorts = parseStatsInt(kv, "measured_cohorts")
+			item.ActualAuthoringTokens = parseStatsInt(kv, "actual_authoring_tokens")
+			if v, ok := kv["estimated_net_input_tokens"]; ok {
+				item.ActualNetTokens = v
+			}
+		}
 	}
 
 	// Read argument-free diagnostics and savings from plugin store.
@@ -327,11 +496,13 @@ func replaySessionEvents(t *testing.T, events []event.Event, readOnlyTools map[s
 		Saved:                len(routines),
 		BoundSaved:           boundSaved,
 		ManualSaved:          manualSaved,
-		Skills:               len(observed),
+		Skills:               len(reports),
 		PeakBytes:            peakBytes,
 		TotalSavedRoundTrips: totalRT,
 		TotalRequiredInputs:  totalReq,
 		Routines:             routines,
+		Reports:              reports,
+		StatsLog:             statsLog,
 		Diagnostics:          diags,
 		DropReasons:          dropReasons,
 		Observed:             observed,
@@ -378,14 +549,20 @@ func TestRoutineReplayLocal(t *testing.T) {
 				t.Logf("routine=%s binding=%s saved_round_trips=%d required_inputs=%d tools=%s",
 					rr.Name, rr.Binding, rr.SavedRoundTrips, rr.RequiredInputs, rr.Tools)
 			}
-			for name, item := range sum.Observed {
-				probe := false
-				for _, h := range sum.Rig.a.rankRoutines(sum.Rig.sid, sum.Workdir, sum.Prompts[item.First], sum.Rig.a.availableSkills(sum.Workdir)) {
-					if h.name == name {
-						probe = true
-					}
-				}
-				t.Logf("%s first=%d shown=%d repeated=%d matched=%d origin_query=%t", name, item.First, item.Shown, item.Repeated, item.Matched, probe)
+			names := make([]string, 0, len(sum.Reports))
+			for name := range sum.Reports {
+				names = append(names, name)
+			}
+			sort.Strings(names)
+			for _, name := range names {
+				item := sum.Reports[name]
+				t.Logf("%s first=%d followup_turns=%d natural_eligible=%d natural_shown=%d natural_relevant_shown=%d natural_repeated=%d natural_matched=%d loaded=%d called=%d direct_exec=%d succeeded=%d failed=%d origin_query=%t origin_rank=%d est_saved_calls=%d est_exposure_tokens=%d est_authoring_tokens=%d est_net_per_run_tokens=%d actual_runs=%d measured_cohorts=%d actual_net_tokens=%s",
+					name, item.FirstTurn, item.FollowupTurns,
+					item.NaturalEligible, item.NaturalShown, item.NaturalRelevantShown, item.NaturalRepeated, item.NaturalMatched,
+					item.Loaded, item.Called, item.DirectExec, item.Succeeded, item.Failed,
+					item.OriginQuery, item.OriginRank,
+					item.EstSavedCalls, item.EstExposureTokens, item.EstAuthoringTokens, item.EstNetPerRunTokens,
+					item.ActualRuns, item.MeasuredCohorts, item.ActualNetTokens)
 			}
 			if len(sum.DropReasons) > 0 {
 				var reasons []string

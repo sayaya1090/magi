@@ -529,7 +529,29 @@ func (a *App) searchSkills(workdir, query string, limit int) []port.Skill {
 	}
 	for _, s := range all {
 		if routineSkillFile(s) {
-			_, s.Body, _ = strings.Cut(s.Body, "\n---")
+			header, body, _ := strings.Cut(s.Body, "\n---")
+			s.Body = body
+			sc := routineScores[s.Name]
+			if strings.Contains(header, "\nbinding: manual") || strings.Contains(header, "\nwrapper: simple") {
+				nameL := strings.ToLower(s.Name)
+				for _, tok := range tokens {
+					if strings.Contains(nameL, tok) {
+						sc += 6
+					}
+				}
+			} else {
+				var meaningful []string
+				for _, tok := range tokens {
+					if !routineDescStopwords[tok] {
+						meaningful = append(meaningful, tok)
+					}
+				}
+				sc += skillMatchScore(s, meaningful, true)
+			}
+			if sc > 0 {
+				hits = append(hits, scored{skill: s, score: sc})
+			}
+			continue
 		}
 		if sc := skillMatchScore(s, tokens, true) + routineScores[s.Name]; sc > 0 {
 			hits = append(hits, scored{skill: s, score: sc})
