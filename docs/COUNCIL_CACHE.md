@@ -24,6 +24,14 @@ The native path uses `/apply-template` and `/completion`. The server renders its
 
 `MAGI_COUNCIL_PREFILL_PREEMPT` defaults to `0`: in-flight preparation may finish, while new preparation waits for foreground requests. Set it to `1` when shared resources make that remaining work delay the main model; foreground requests through the same client then cancel preparation. Already processed work is not refunded, and retaining partial KV state depends on the server. Neither policy controls other clients, other processes, server scheduling or cache eviction. Repeated preparation of the same unchanged prefix is skipped; a busy provider is retried after 250 ms. Turn cancellation stops the worker.
 
+## Optional review during a turn
+
+Set `MAGI_COUNCIL_PROGRESS=1` to try an interim review. It is off by default. During a top-level agent turn, MAGI asks the first council member's backend to check direction, alternatives and blind spots in one request. It waits for 12 foreground tool results before the first check and 24 more before a second. A delivered observation ends the checks for that loop. Each request has a 60-second deadline and a 128-token output limit.
+
+When the journal extends a successfully prepared prefix by at most 8 KiB, the review keeps that prefix. Otherwise MAGI puts the instructions and goal first and limits recent evidence to 8 KiB. The ceiling applies to excerpts alone. Preparation cannot guarantee a cache hit. Check the provider's cached input tokens separately from the `council_progress` event, which reports the history mode, bytes, time and delivery status.
+
+Only a finding with quotes from the active goal or an assistant claim and a recent tool result can reach the next model request. The observation has no vote and stays out of the journal. Final review still reads the recorded evidence.
+
 ## Verification and measurement
 
 HTTP contract tests check zero-generation requests, template suffix removal and foreground cancellation. Council adapter tests compare the prepared prefix with the actual judging request and its closing call. Core tests cover chronological judgments, turn isolation and short final reports ending without another model call. These tests do not establish cache hits or speed on a real model.

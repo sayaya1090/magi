@@ -19,6 +19,8 @@ import (
 // councilPrefixCap is the history cap when the main model's window is unknown.
 const councilPrefixCap = 64 * 1024
 
+const councilHistoryOmitted = "[Earlier history omitted to keep the cache prefix within its size limit.]\n"
+
 // councilFixedReserve leaves room for what a council call carries besides the history
 // (guidance, actions, diff, snapshot). Measured 2026-11-11 over 225 council calls: median
 // 22,472 B, p90 61,107 B.
@@ -52,18 +54,45 @@ func (a *App) councilHistoryCap(ctx context.Context, sid session.SessionID) int 
 // Overflow starts a new cache prefix. Current-state evidence is always supplied
 // separately by councilAdvice, so this history never replaces fresh observations.
 func councilPrefix(evs []event.Event, limit int) string {
+	const header = "# Chronological turn history\nHistorical state may be superseded by later results and the current review snapshot.\n"
+	const omitted = councilHistoryOmitted
+	dropped := false
+	var entries []string
+	size := len(header) + len(omitted)
+	walkCouncilHistory(evs, evidenceLine, func(seq int64, label, body string) {
+		line := fmt.Sprintf("\n## %d %s\n%s\n", seq, label, text.HeadTail(body, councilActionCap))
+		entries = append(entries, line)
+		size += len(line)
+		// Trim to half the cap at once, not one entry per append: the head then stays fixed
+		// for many appends, so a prefill or council call extends the prefix it already cached
+		// instead of rewriting all of it each time the oldest entry slides off.
+		if size > limit {
+			for size > limit/2 && len(entries) > 1 {
+				dropped = true
+				size -= len(entries[0])
+				entries = entries[1:]
+			}
+		}
+	})
+	if dropped {
+		return header + omitted + strings.Join(entries, "")
+	}
+	return header + strings.Join(entries, "")
+}
+
+type councilPreparer interface {
+	Prepare(context.Context, port.DeliberationRequest) error
+}
+
+// Render from canonical events before applying either review's budget.
+func walkCouncilHistory(evs []event.Event, render func(toolCallBrief, string, string) string, visit func(int64, string, string)) {
 	start := 0
 	for i, e := range evs {
 		if e.Type == event.TypeTurnFinished {
 			start = i + 1
 		}
 	}
-	const header = "# Chronological turn history\nHistorical state may be superseded by later results and the current review snapshot.\n"
-	const omitted = "[Earlier history omitted to keep the cache prefix within its size limit.]\n"
-	dropped := false
-	var entries []string
 	calls := map[string]toolCallBrief{}
-	size := len(header) + len(omitted)
 	for _, e := range evs[start:] {
 		label, body := "", ""
 		switch e.Type {
@@ -93,7 +122,7 @@ func councilPrefix(evs []event.Event, limit int) string {
 					if b.name == "council" {
 						label = "Previous council response (judgment, not execution evidence)"
 					}
-					body = evidenceLine(b, status, toolResultText(r.Content))
+					body = render(b, status, toolResultText(r.Content))
 				}
 			case session.PartText:
 				if d.Role == session.RoleAssistant {
@@ -111,38 +140,19 @@ func councilPrefix(evs []event.Event, limit int) string {
 		if strings.TrimSpace(body) == "" {
 			continue
 		}
-		line := fmt.Sprintf("\n## %d %s\n%s\n", e.Seq, label, text.HeadTail(body, councilActionCap))
-		entries = append(entries, line)
-		size += len(line)
-		// Trim to half the cap at once, not one entry per append: the head then stays fixed
-		// for many appends, so a prefill or council call extends the prefix it already cached
-		// instead of rewriting all of it each time the oldest entry slides off.
-		if size > limit {
-			for size > limit/2 && len(entries) > 1 {
-				dropped = true
-				size -= len(entries[0])
-				entries = entries[1:]
-			}
-		}
+		visit(e.Seq, label, body)
 	}
-	if dropped {
-		return header + omitted + strings.Join(entries, "")
-	}
-	return header + strings.Join(entries, "")
-}
-
-type councilPreparer interface {
-	Prepare(context.Context, port.DeliberationRequest) error
 }
 
 // A single worker per turn coalesces notifications and is cancelled with the turn.
 // It never generates, writes conversation events, or blocks appendFact.
 type councilPreparation struct {
-	wake   chan struct{}
-	stop   context.CancelFunc
-	done   chan struct{}
-	mu     sync.Mutex
-	closed bool
+	wake     chan struct{}
+	stop     context.CancelFunc
+	done     chan struct{}
+	mu       sync.Mutex
+	closed   bool
+	prepared string // last successfully prepared history, guarded by mu
 }
 
 func (a *App) startCouncilPreparation(ctx context.Context, s session.Session) *councilPreparation {
@@ -199,6 +209,9 @@ func (a *App) startCouncilPreparation(ctx context.Context, s session.Session) *c
 			case err != nil && ctx.Err() == nil:
 				log.Printf("magi: council prefix preparation failed after %s: %v", time.Since(started).Round(time.Millisecond), err)
 			case err == nil:
+				w.mu.Lock()
+				w.prepared = prefix
+				w.mu.Unlock()
 				last = prefix
 			}
 		}
