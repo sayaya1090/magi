@@ -34,6 +34,14 @@ Only a finding with quotes from the active goal or an assistant claim and a rece
 
 Interim and final reviews wait up to six seconds for an in-flight preparation that matches the beginning of their journal. This counts toward the interim deadline. They skip queued work, divergent history and, for interim reviews, updates beyond the growth limit. `MAGI_COUNCIL_PREFILL_PREEMPT=1` bypasses the wait.
 
+## Batch reviews every 3½ minutes
+
+For a backend such as oMLX, a short review can warm the cache while work continues. This costs a generation. Set `MAGI_COUNCIL_PROGRESS=batched` for the default backend or set `council_review_prefill = true` under the selected `[llm.profiles.<name>]`. Each route opts in separately. All members must use the same provider and model. Mixed panels, `-no-cache` and `MAGI_COUNCIL_PREFILL=off` or `0` disable batching.
+
+The first foreground tool result starts a 210-second timer. Later results join the batch without resetting it. One background request reviews all three lenses using the cumulative journal followed by the goal and instructions. Previous interim questions and answers stay out of the next journal. The same 60-second deadline, 128-token output request and evidence checks apply. The next main request can receive a validated observation once. Final deliberation or turn cancellation stops the worker. Idle periods generate no repeat requests.
+
+Batching replaces native preparation and the count-based interim checks on that route. A longer interval can reduce calls while adding more new evidence per call. Compare uncached input and elapsed time alongside the hit rate.
+
 ## Verification and measurement
 
 The `phase` field in `council usage` logs separates preparation (`prefill`), interim review (`interim`) and final review including closing calls (`final`). MAGI adds usage reported by a dedicated preparation endpoint to the session and process totals. Some adapters generate a short acknowledgment, so include those output tokens when comparing costs. Divide the sum of cached tokens by the sum of input tokens for requests that reported cache usage. Count requests with missing data separately.

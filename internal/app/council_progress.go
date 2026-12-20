@@ -29,10 +29,20 @@ func (r *progressReview) due(evs []event.Event) map[int64]bool {
 	if r.attempts >= 2 || r.alerted {
 		return nil
 	}
+	fresh := freshResults(evs, r.last)
+	if len(fresh) < 12*(r.attempts+1) {
+		return nil
+	}
+	r.attempts++
+	r.last = evs[len(evs)-1].Seq
+	return fresh
+}
+
+func freshResults(evs []event.Event, last int64) map[int64]bool {
 	fresh := map[int64]bool{}
 	for i := len(evs) - 1; i >= 0; i-- {
 		e := evs[i]
-		if e.Seq <= r.last || e.Type == event.TypeTurnFinished || (e.Type == event.TypePromptSubmitted && e.Actor.Kind == event.ActorUser) {
+		if e.Seq <= last || e.Type == event.TypeTurnFinished || (e.Type == event.TypePromptSubmitted && e.Actor.Kind == event.ActorUser) {
 			break
 		}
 		if e.Type == event.TypeCouncilDecided {
@@ -52,11 +62,6 @@ func (r *progressReview) due(evs []event.Event) map[int64]bool {
 			fresh[e.Seq] = true
 		}
 	}
-	if len(fresh) < 12*(r.attempts+1) {
-		return nil
-	}
-	r.attempts++
-	r.last = evs[len(evs)-1].Seq
 	return fresh
 }
 

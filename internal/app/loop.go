@@ -392,7 +392,7 @@ func (a *App) runLoop(ctx context.Context, s session.Session, agent AgentSpec, d
 	st.preexistingDirt = preDirt
 	a.mu.Unlock()
 	var preparation *councilPreparation
-	if depth == 0 && !a.cfg.Workflow {
+	if depth == 0 && !a.cfg.Workflow && !agent.isolated() {
 		preparation = a.startCouncilPreparation(ctx, s)
 	}
 	defer func() {
@@ -551,7 +551,11 @@ func (a *App) runLoop(ctx context.Context, s session.Session, agent AgentSpec, d
 		// a context too large to send, and a backend that goes silent (see generateStep).
 		stepCtx := tc
 		if step > 0 && depth == 0 && !a.cfg.Workflow && !ts.declared && !agent.isolated() {
-			stepCtx.progressHint = progress.check(ctx, a, s, evs, turnTask, preparation)
+			if preparation != nil && preparation.batch != nil {
+				stepCtx.progressHint = preparation.batch.take(turnTask, evs)
+			} else {
+				stepCtx.progressHint = progress.check(ctx, a, s, evs, turnTask, preparation)
+			}
 		}
 		sr, gerr := a.generateStep(ctx, stepCtx, agent, agentActor, evs, step, cumOut)
 		if gerr != nil {

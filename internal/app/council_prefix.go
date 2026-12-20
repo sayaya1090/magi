@@ -146,8 +146,10 @@ func walkCouncilHistory(evs []event.Event, render func(toolCallBrief, string, st
 }
 
 // A single worker per turn coalesces notifications and is cancelled with the turn.
-// It never generates, writes conversation events, or blocks appendFact.
+// Native preparation does not ask for a judgment. Explicit batched review
+// replaces it with one disposable generation per active window.
 type councilPreparation struct {
+	batch    *reviewBatch
 	wake     chan struct{}
 	stop     context.CancelFunc
 	done     chan struct{}
@@ -159,17 +161,26 @@ type councilPreparation struct {
 }
 
 func (a *App) startCouncilPreparation(ctx context.Context, s session.Session) *councilPreparation {
-	prep, ok := a.councilFor(s.ID).(councilPreparer)
-	if !ok {
+	c := a.councilFor(s.ID)
+	prep, native := c.(councilPreparer)
+	_, reviews := c.(progressReviewer)
+	if (a.cfg.CouncilReviewPrefill && !reviews) || (!a.cfg.CouncilReviewPrefill && !native) {
 		return nil
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	w := &councilPreparation{wake: make(chan struct{}, 1), stop: cancel, done: make(chan struct{})}
+	if a.cfg.CouncilReviewPrefill {
+		w.batch = &reviewBatch{results: make(chan time.Time, 1)}
+	}
 	a.mu.Lock()
 	a.stateLocked(s.ID).councilPreparation = w
 	a.mu.Unlock()
 	go func() {
 		defer close(w.done)
+		if w.batch != nil {
+			w.batch.run(ctx, a, s, 210*time.Second)
+			return
+		}
 		var last string
 		for {
 			select {
@@ -252,8 +263,21 @@ func (w *councilPreparation) close() {
 	<-w.done
 }
 
-func (a *App) notifyCouncilPreparation(sid session.SessionID) {
-	a.turnPreparation(sid).notify()
+func (a *App) notifyCouncilPreparation(sid session.SessionID, ev event.Event) {
+	w := a.turnPreparation(sid)
+	if w != nil && w.batch != nil {
+		if ev.Type == event.TypePartAppended {
+			var d event.PartAppendedData
+			if json.Unmarshal(ev.Data, &d) == nil && d.Role == session.RoleTool && d.Part.ToolResult != nil && !d.Part.ToolResult.Background {
+				select {
+				case w.batch.results <- time.Now():
+				default:
+				}
+			}
+		}
+		return
+	}
+	w.notify()
 }
 
 func (a *App) turnPreparation(sid session.SessionID) *councilPreparation {

@@ -406,8 +406,9 @@ type Config struct {
 	CouncilInitiallyEnabled *bool
 	// CouncilRule is the consensus rule (default majority); CouncilMembers overrides
 	// the default MAGI trio.
-	CouncilRule    council.Rule
-	CouncilMembers []council.Member
+	CouncilRule          council.Rule
+	CouncilMembers       []council.Member
+	CouncilReviewPrefill bool // coalesce evidence and use a disposable review instead of native preparation
 	// ContextWindowProber, when set, asks the LLM backend for a model's real context
 	// window the first time an unseeded model is used (e.g. after a runtime /route
 	// switch). Injected by the wiring layer (openai.Client.ProbeContextWindow) so the
