@@ -170,7 +170,7 @@ func (a *App) startCouncilPreparation(ctx context.Context, s session.Session) *c
 	ctx, cancel := context.WithCancel(ctx)
 	w := &councilPreparation{wake: make(chan struct{}, 1), stop: cancel, done: make(chan struct{})}
 	if a.cfg.CouncilReviewPrefill {
-		w.batch = &reviewBatch{results: make(chan time.Time, 1)}
+		w.batch = &reviewBatch{results: make(chan time.Time, 1), hybrid: os.Getenv("MAGI_COUNCIL_PROGRESS") == "hybrid", started: time.Now()}
 	}
 	a.mu.Lock()
 	a.stateLocked(s.ID).councilPreparation = w
@@ -178,7 +178,7 @@ func (a *App) startCouncilPreparation(ctx context.Context, s session.Session) *c
 	go func() {
 		defer close(w.done)
 		if w.batch != nil {
-			w.batch.run(ctx, a, s, 210*time.Second)
+			w.batch.run(ctx, a, s)
 			return
 		}
 		var last string
@@ -266,10 +266,7 @@ func (a *App) notifyCouncilPreparation(sid session.SessionID, ev event.Event) {
 		if ev.Type == event.TypePartAppended {
 			var d event.PartAppendedData
 			if json.Unmarshal(ev.Data, &d) == nil && d.Role == session.RoleTool && d.Part.ToolResult != nil && !d.Part.ToolResult.Background {
-				select {
-				case w.batch.results <- time.Now():
-				default:
-				}
+				w.batch.notify()
 			}
 		}
 		return

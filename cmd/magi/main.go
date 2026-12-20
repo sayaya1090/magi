@@ -2239,7 +2239,8 @@ func reviewPrefill(cfg config.Config, noCache bool) bool {
 	if route != "" {
 		return cfg.LLM.Profiles[route].CouncilReviewPrefill
 	}
-	return os.Getenv("MAGI_COUNCIL_PROGRESS") == "batched"
+	mode := os.Getenv("MAGI_COUNCIL_PROGRESS")
+	return mode == "batched" || mode == "hybrid"
 }
 
 // councilMembers resolves the effective member set: explicit [[council.member]]

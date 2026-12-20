@@ -12,6 +12,10 @@ func TestReviewPrefillRoute(t *testing.T) {
 	if !reviewPrefill(cfg, false) || reviewPrefill(cfg, true) {
 		t.Fatal("default route or no-cache")
 	}
+	t.Setenv("MAGI_COUNCIL_PROGRESS", "hybrid")
+	if !reviewPrefill(cfg, false) || reviewPrefill(cfg, true) {
+		t.Fatal("hybrid default or no-cache")
+	}
 	cfg.LLM.Profiles = map[string]config.LLMProfile{"local": {CouncilReviewPrefill: true}, "other": {}}
 	cfg.Council.Members = []config.CouncilMember{{Provider: "other"}}
 	if reviewPrefill(cfg, false) {

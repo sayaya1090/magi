@@ -95,3 +95,76 @@ func TestBatchedReviewHintIsTransient(t *testing.T) {
 		t.Fatal("stale hint")
 	}
 }
+
+type heldReview struct {
+	batchCouncil
+	release chan struct{}
+}
+
+func (c *heldReview) ReviewProgress(ctx context.Context, r port.DeliberationRequest) (string, error) {
+	c.reviews <- r
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case <-c.release:
+		return `{"status":"ok"}`, nil
+	}
+}
+
+func TestHybridReviewCountDeadlineAndCoalescing(t *testing.T) {
+	t.Setenv("MAGI_COUNCIL_PROGRESS", "hybrid")
+	synctest.Test(t, func(t *testing.T) {
+		c := &heldReview{release: make(chan struct{}, 4)}
+		c.reviews = make(chan port.DeliberationRequest, 5)
+		a, wd := newApp(t, &fakeLLM{}, Config{Council: c, CouncilReviewPrefill: true})
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		sid, err := a.CreateSession(ctx, command.CreateSession{Workdir: wd})
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.setLiveTurnTask(sid, "goal")
+		w := a.startCouncilPreparation(ctx, a.sessionInfo(ctx, sid))
+		defer w.close()
+		add := func(n int, bg bool) {
+			for range n {
+				p := resultPart("id", "evidence")
+				p.ToolResult.Background = bg
+				data, _ := json.Marshal(event.PartAppendedData{Role: session.RoleTool, Part: p})
+				if err := a.appendFact(ctx, sid, event.TypePartAppended, event.Actor{Kind: event.ActorAgent}, data); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		check := func(d time.Duration, n int) {
+			t.Helper()
+			time.Sleep(d)
+			synctest.Wait()
+			if len(c.reviews) != n {
+				t.Fatalf("got %d calls, want %d", len(c.reviews), n)
+			}
+		}
+		add(1, true)
+		add(11, false)
+		check(time.Minute, 0)
+		add(1, false)
+		check(0, 1)
+		add(15, false)
+		check(30*time.Second, 1)
+		c.release <- struct{}{}
+		check(0, 2)
+		check(time.Minute, 2)
+		c.release <- struct{}{}
+		check(0, 2)
+		add(1, false)
+		check(179*time.Second, 2)
+		check(time.Second, 3)
+		c.release <- struct{}{}
+		check(0, 3)
+		check(5*time.Minute, 3)
+		add(1, false)
+		check(0, 4)
+		cancel()
+		check(5*time.Minute, 4)
+	})
+}

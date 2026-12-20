@@ -44,6 +44,12 @@ Batching replaces native preparation and the count-based interim checks on that 
 
 Cumulative reviews inherit the reasoning setting of the final panel. Some templates insert that setting before the system message. Changing it can invalidate the entire cached journal. Explicit prefill memory guard refusals use the bounded main request retry budget. Genuine context overflow still triggers compaction.
 
+## Review after 12 results or four minutes
+
+Set `MAGI_COUNCIL_PROGRESS=hybrid` for the default backend. Named profiles also require `council_review_prefill = true`. The same routing and cache restrictions as batched reviews apply. A single background worker checks the cumulative journal after 12 new foreground results or four minutes from turn start or the previous request, whichever comes first. New results do not reset the clock. If the deadline passes without evidence, the first new result triggers the review. Results arriving during a review wait for it to finish.
+
+Checks continue after a finding, without the two-check cap. The worker stops at final deliberation or turn cancellation. The `council_progress` event reports `history=hybrid` and `trigger=count` or `trigger=timer`. Four minutes leaves a nominal minute for a five-minute cache lifetime. Eviction, scheduling and backend policy can still prevent reuse.
+
 ## Verification and measurement
 
 The `phase` field in `council usage` logs separates preparation (`prefill`), interim review (`interim`) and final review including closing calls (`final`). MAGI adds usage reported by a dedicated preparation endpoint to the session and process totals. Some adapters generate a short acknowledgment, so include those output tokens when comparing costs. Divide the sum of cached tokens by the sum of input tokens for requests that reported cache usage. Count requests with missing data separately.
