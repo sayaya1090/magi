@@ -42,6 +42,8 @@ The first foreground tool result starts a 210-second timer. Later results join t
 
 Batching replaces native preparation and the count-based interim checks on that route. A longer interval can reduce calls while adding more new evidence per call. Compare uncached input and elapsed time alongside the hit rate.
 
+Cumulative reviews inherit the reasoning setting of the final panel. Some templates insert that setting before the system message. Changing it can invalidate the entire cached journal. Excerpt reviews still request reasoning off. Explicit prefill memory guard refusals use the bounded main request retry budget. Genuine context overflow still triggers compaction.
+
 ## Verification and measurement
 
 The `phase` field in `council usage` logs separates preparation (`prefill`), interim review (`interim`) and final review including closing calls (`final`). MAGI adds usage reported by a dedicated preparation endpoint to the session and process totals. Some adapters generate a short acknowledgment, so include those output tokens when comparing costs. Divide the sum of cached tokens by the sum of input tokens for requests that reported cache usage. Count requests with missing data separately.

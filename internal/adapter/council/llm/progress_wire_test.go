@@ -23,6 +23,7 @@ func TestCouncilWirePrefix(t *testing.T) {
 		io.WriteString(w, "data: [DONE]\n\n")
 	}))
 	defer server.Close()
+	t.Setenv("MAGI_REASONING_EFFORT", "low")
 	p := openai.New(server.URL+"/v1", "", openai.WithPromptCache())
 	c := New(func(string) port.LLMProvider { return p }, "test")
 	var system, stable string
@@ -33,6 +34,7 @@ func TestCouncilWirePrefix(t *testing.T) {
 		}
 		raw := <-bodies
 		var v struct {
+			Effort   string `json:"reasoning_effort"`
 			Messages []struct {
 				Role    string
 				Content []struct{ Text string }
@@ -43,6 +45,13 @@ func TestCouncilWirePrefix(t *testing.T) {
 		}
 		if len(v.Messages) != 2 || v.Messages[0].Role != "system" || len(v.Messages[1].Content) != 2 {
 			t.Fatal(string(raw))
+		}
+		want := "low"
+		if r.RecentOnly {
+			want = "none"
+		}
+		if v.Effort != want {
+			t.Fatalf("recent=%v reasoning_effort=%q, want %q", r.RecentOnly, v.Effort, want)
 		}
 		sys := v.Messages[0].Content[0].Text
 		head := v.Messages[1].Content[0].Text
