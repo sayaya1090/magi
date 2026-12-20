@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -79,12 +80,17 @@ func (b *reviewBatch) run(ctx context.Context, a *App, s session.Session, interv
 		last = evs[len(evs)-1].Seq
 		members, _ := a.councilParams()
 		prefix := councilPrefix(evs, a.councilHistoryCap(ctx, s.ID))
-		req := port.DeliberationRequest{Task: task, Members: members, DefaultModel: s.Model.Model, EvidencePrefix: prefix}
+		req := port.DeliberationRequest{BatchedReview: true, Task: task, Members: members, DefaultModel: s.Model.Model, EvidencePrefix: prefix}
 		started := time.Now()
-		bounded, cancel := context.WithTimeout(ctx, 60*time.Second)
+		bounded, cancel := context.WithTimeout(ctx, 150*time.Second)
 		raw, err := reviewer.ReviewProgress(bounded, req)
 		status, hint := "unavailable", ""
-		if err == nil && bounded.Err() == nil {
+		switch {
+		case errors.Is(bounded.Err(), context.DeadlineExceeded):
+			status = "timeout"
+		case errors.Is(err, port.ErrReviewTruncated):
+			status = "truncated"
+		case err == nil && bounded.Err() == nil:
 			status, hint = progressAdvice(raw, prefix, task, fresh, evs)
 		}
 		cancel()

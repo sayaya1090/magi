@@ -62,22 +62,36 @@ Use status direction, alternative or blindspot. Use a recent visible ## Tool res
 		prefix = goal
 		prompt = prefix + "\n\n" + req.EvidencePrefix + extra + "\nReturn bare JSON only. Unless both sources are clear, return {\"status\":\"uncertain\"}."
 	}
-	stream, err := p.StreamChat(ctx, port.ChatRequest{Model: model, System: system, CachePrefix: prefix, MaxOutputTokens: 128,
+	// Reasoning and visible JSON share a generation budget. Only asynchronous
+	// batches have time for extended reasoning. Keep the visible reply bounded.
+	maxTokens := 128
+	if req.BatchedReview && !req.RecentOnly {
+		maxTokens = 4096
+	}
+	stream, err := p.StreamChat(ctx, port.ChatRequest{Model: model, System: system, CachePrefix: prefix, MaxOutputTokens: maxTokens,
 		Params:   params,
 		Messages: []session.Message{{Role: session.RoleUser, Parts: []session.Part{{Kind: session.PartText, Text: prompt}}}}})
 	if err != nil {
 		return "", err
 	}
 	var reply string
+	var truncated bool
 	for {
 		select {
 		case <-ctx.Done():
 			return "", ctx.Err()
 		case e, ok := <-stream:
 			if !ok {
+				if truncated {
+					return "", port.ErrReviewTruncated
+				}
 				return reply, nil
 			}
 			switch e.Type {
+			case port.ProviderFinish:
+				if e.FinishReason == "length" || e.FinishReason == "max_tokens" {
+					truncated = true
+				}
 			case port.ProviderUsage:
 				if e.Usage != nil {
 					logReviewUsage("interim", e.Usage)

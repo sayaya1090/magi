@@ -3,6 +3,7 @@ package llm
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -28,14 +29,15 @@ func TestCouncilWirePrefix(t *testing.T) {
 	c := New(func(string) port.LLMProvider { return p }, "test")
 	var system, stable string
 	for i, e := range []string{"evidence one", "evidence two", "history A", "history A B"} {
-		r := port.DeliberationRequest{Members: council.DefaultMembers(), DefaultModel: "test", Task: "PRIVATE_GOAL", EvidencePrefix: e, RecentOnly: i < 2}
+		r := port.DeliberationRequest{Members: council.DefaultMembers(), DefaultModel: "test", Task: "PRIVATE_GOAL", EvidencePrefix: e, RecentOnly: i < 2, BatchedReview: i == 3}
 		if _, err := c.ReviewProgress(context.Background(), r); err != nil {
 			t.Fatal(err)
 		}
 		raw := <-bodies
 		var v struct {
-			Effort   string `json:"reasoning_effort"`
-			Messages []struct {
+			MaxTokens int    `json:"max_tokens"`
+			Effort    string `json:"reasoning_effort"`
+			Messages  []struct {
 				Role    string
 				Content []struct{ Text string }
 			}
@@ -45,6 +47,13 @@ func TestCouncilWirePrefix(t *testing.T) {
 		}
 		if len(v.Messages) != 2 || v.Messages[0].Role != "system" || len(v.Messages[1].Content) != 2 {
 			t.Fatal(string(raw))
+		}
+		wantLimit := 128
+		if r.BatchedReview {
+			wantLimit = 4096
+		}
+		if v.MaxTokens != wantLimit {
+			t.Fatalf("batch=%v limit=%d want %d", r.BatchedReview, v.MaxTokens, wantLimit)
 		}
 		want := "low"
 		if r.RecentOnly {
@@ -62,5 +71,23 @@ func TestCouncilWirePrefix(t *testing.T) {
 		if i < 2 && (sys != system || !strings.Contains(sys, "Melchior") || strings.Contains(sys, "PRIVATE_GOAL") || !strings.Contains(head, "PRIVATE_GOAL") || head != stable || strings.Contains(head, e)) || i >= 2 && (sys != cacheSystem || head != e) {
 			t.Fatal("prefix changed on the wire")
 		}
+	}
+}
+
+func TestBatchedReviewRejectsTruncatedJSON(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, `data: {"choices":[{"delta":{"content":"{\"status\":\"ok\"}"},"finish_reason":"length"}]}
+
+data: [DONE]
+
+`)
+	}))
+	defer server.Close()
+	p := openai.New(server.URL+"/v1", "")
+	c := New(func(string) port.LLMProvider { return p }, "test")
+	reply, err := c.ReviewProgress(context.Background(), port.DeliberationRequest{Members: council.DefaultMembers(), EvidencePrefix: "history", BatchedReview: true})
+	if !errors.Is(err, port.ErrReviewTruncated) || reply != "" {
+		t.Fatalf("reply=%q err=%v", reply, err)
 	}
 }
