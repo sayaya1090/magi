@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -27,7 +28,7 @@ func TestProgressHistoryBudgetAndPreparedPrefix(t *testing.T) {
 	}
 	full := councilPrefix(evs, 256<<10)
 	var w *councilPreparation
-	cold, mode := w.progressHistory(evs, fresh, 256<<10)
+	cold, mode := w.progressHistory(context.Background(), evs, fresh, 256<<10)
 	if mode != "recent" || len(cold) > progressHistoryBudget || !utf8.ValidString(cold) || strings.Contains(cold, "## 2 Tool") || strings.Count(cold, "[error]") != 24 || !strings.Contains(cold, "claim") {
 		t.Fatal(mode, len(cold), cold[:min(280, len(cold))])
 	}
@@ -37,15 +38,15 @@ func TestProgressHistoryBudgetAndPreparedPrefix(t *testing.T) {
 		}
 	}
 	w = &councilPreparation{prepared: full}
-	if got, m := w.progressHistory(evs, fresh, 256<<10); m != "prepared" || got != full {
+	if got, m := w.progressHistory(context.Background(), evs, fresh, 256<<10); m != "prepared" || got != full {
 		t.Fatal(m)
 	}
 	w.prepared = full[:100]
-	if got, _ := w.progressHistory(evs, fresh, 256<<10); got != cold {
+	if got, _ := w.progressHistory(context.Background(), evs, fresh, 256<<10); got != cold {
 		t.Fatal("excessive uncached suffix")
 	}
 	w.prepared = "stale"
-	if got, _ := w.progressHistory(evs, fresh, 256<<10); got != cold || councilPrefix(evs, 256<<10) != full {
+	if got, _ := w.progressHistory(context.Background(), evs, fresh, 256<<10); got != cold || councilPrefix(evs, 256<<10) != full {
 		t.Fatal("stale or mutated")
 	}
 }

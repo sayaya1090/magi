@@ -57,3 +57,17 @@ func TestProgressReviewBudget(t *testing.T) {
 		t.Fatal("after advisory")
 	}
 }
+
+func TestProgressAdviceAcceptsOnlyCompleteFencedJSON(t *testing.T) {
+	for raw, want := range map[string]string{
+		"\x60\x60\x60json\n{\"status\":\"ok\"}\n\x60\x60\x60":                  "ok",
+		"\x60\x60\x60\n{\"status\":\"uncertain\"}\n\x60\x60\x60":               "uncertain",
+		"\x60\x60\x60json\n{\"status\":\"ok\"}":                                "invalid",
+		"\x60\x60\x60json\n{\"status\":\"ok\"}\n\x60\x60\x60 extra":            "invalid",
+		"\x60\x60\x60json\n{\"status\":\"direction\",\"seq\":4}\n\x60\x60\x60": "invalid",
+	} {
+		if got, hint := progressAdvice(raw, "", "", nil, nil); got != want || hint != "" {
+			t.Fatal(raw, got, hint)
+		}
+	}
+}

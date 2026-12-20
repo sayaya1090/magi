@@ -180,6 +180,43 @@ func TestAntigravityShimStreamsAndKeepsOneChildPerConversation(t *testing.T) {
 		t.Fatalf("POST /v1/prefill status: %d", pResp.StatusCode)
 	}
 
+	// The council grows a single user message in place. A prepared child
+	// must accept only new bytes, then leave the preparation pool for good.
+	t.Run("growing evidence and disposable review", func(t *testing.T) {
+		request := func(system string, content any) string {
+			b, err := json.Marshal(map[string]any{"model": "Gemini 3.8 Flash (High)", "reasoning_effort": "high", "messages": []any{
+				map[string]string{"role": "system", "content": system}, map[string]any{"role": "user", "content": content},
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return string(b)
+		}
+		const initial = "CACHE_SEGMENT_1"
+		const extended = initial + " CACHE_SEGMENT_2"
+		for _, text := range []string{initial, initial, extended} {
+			resp, err := http.Post(prefillURL, "application/json", strings.NewReader(request("sys", text)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatal(resp.Status)
+			}
+		}
+		check := func(body, turn string) {
+			t.Helper()
+			frames, _, _ := ask(body)
+			if !strings.Contains(joined(frames), turn) {
+				t.Fatalf("expected %s, got %s", turn, joined(frames))
+			}
+		}
+		check(request("different", extended+" CACHE_REVIEW"), "turn1")
+		check(request("sys", "diverged "+extended+" CACHE_REVIEW"), "turn1")
+		check(request("sys", []map[string]string{{"type": "text", "text": extended + " more"}, {"type": "text", "text": "CACHE_REVIEW"}}), "turn3")
+		check(request("sys", extended+" # Judging instructions"), "turn1")
+	})
+
 	// 9. Oversized history (>160KB) must preserve the newest user request at the tail (CALLME)
 	// instead of letting agy truncate the tail off.
 	huge := strings.Repeat("x", 180000)

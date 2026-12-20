@@ -58,7 +58,7 @@ func TestRecentReviewStablePrefixAcrossDisjointEvidence(t *testing.T) {
 		}
 		q := p.reqs[len(p.reqs)-1]
 		text := q.Messages[0].Parts[0].Text
-		if !strings.HasPrefix(text, q.CachePrefix) || !strings.Contains(q.CachePrefix, r.Task) || !strings.Contains(q.CachePrefix, "Melchior") || strings.Contains(q.CachePrefix, body) || strings.Count(text, body) != 1 {
+		if !strings.HasPrefix(text, q.CachePrefix) || !strings.Contains(q.CachePrefix, r.Task) || !strings.Contains(q.System, "Melchior") || strings.Contains(q.System, r.Task) || strings.Contains(q.System, body) || q.System != p.reqs[0].System || strings.Contains(q.CachePrefix, body) || strings.Count(text, body) != 1 {
 			t.Fatal(q)
 		}
 	}

@@ -27,7 +27,7 @@ func TestCouncilWirePrefix(t *testing.T) {
 	c := New(func(string) port.LLMProvider { return p }, "test")
 	var system, stable string
 	for i, e := range []string{"evidence one", "evidence two", "history A", "history A B"} {
-		r := port.DeliberationRequest{Members: council.DefaultMembers(), DefaultModel: "test", Task: "goal", EvidencePrefix: e, RecentOnly: i < 2}
+		r := port.DeliberationRequest{Members: council.DefaultMembers(), DefaultModel: "test", Task: "PRIVATE_GOAL", EvidencePrefix: e, RecentOnly: i < 2}
 		if _, err := c.ReviewProgress(context.Background(), r); err != nil {
 			t.Fatal(err)
 		}
@@ -50,7 +50,7 @@ func TestCouncilWirePrefix(t *testing.T) {
 			system = sys
 			stable = head
 		}
-		if sys != cacheSystem || sys != system || i < 2 && (head != stable || strings.Contains(head, e)) || i >= 2 && head != e {
+		if i < 2 && (sys != system || !strings.Contains(sys, "Melchior") || strings.Contains(sys, "PRIVATE_GOAL") || !strings.Contains(head, "PRIVATE_GOAL") || head != stable || strings.Contains(head, e)) || i >= 2 && (sys != cacheSystem || head != e) {
 			t.Fatal("prefix changed on the wire")
 		}
 	}

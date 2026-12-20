@@ -391,6 +391,7 @@ func (a *App) councilAdviceWithQuestion(ctx context.Context, s session.Session, 
 			a.publishTransient(sid, event.TypeCouncilVerdict, councilActor, vd)
 		},
 	}
+	a.turnPreparation(sid).awaitPrefix(ctx, prefix, len(prefix))
 	delib, err := a.councilFor(s.ID).Deliberate(ctx, req)
 	// A round nobody voted in is asked once more, with the same request, before the agent hears of
 	// it. Three silent members is a panel that did not answer, not a reading of the work: observed

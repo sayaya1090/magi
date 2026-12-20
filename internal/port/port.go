@@ -70,7 +70,8 @@ type BaseRedirector interface {
 // PrefixPrefiller prepares an exact chat prefix without generating an answer.
 // Unsupported backends return ErrCapabilityAbsent; callers must never emulate it with StreamChat.
 type PrefixPrefiller interface {
-	PrefillPrefix(context.Context, ChatRequest) error
+	// A nil usage means the provider did not report preparation costs.
+	PrefillPrefix(context.Context, ChatRequest) (*event.Usage, error)
 }
 
 // ProviderExtras is the whole optional surface, as one name a wrapper can be held to.

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -153,6 +154,8 @@ type councilPreparation struct {
 	mu       sync.Mutex
 	closed   bool
 	prepared string // last successfully prepared history, guarded by mu
+	pending  string
+	ready    chan struct{}
 }
 
 func (a *App) startCouncilPreparation(ctx context.Context, s session.Session) *councilPreparation {
@@ -192,8 +195,18 @@ func (a *App) startCouncilPreparation(ctx context.Context, s session.Session) *c
 			members, rule := a.councilParams()
 			bounded, stop := context.WithTimeout(ctx, 30*time.Second)
 			started := time.Now()
+			w.mu.Lock()
+			w.pending, w.ready = prefix, make(chan struct{})
+			w.mu.Unlock()
 			err = prep.Prepare(bounded, port.DeliberationRequest{EvidencePrefix: prefix, Members: members, Rule: rule, DefaultModel: a.sessionInfo(ctx, s.ID).Model.Model})
 			stop()
+			w.mu.Lock()
+			if err == nil {
+				w.prepared = prefix
+			}
+			close(w.ready)
+			w.pending, w.ready = "", nil
+			w.mu.Unlock()
 			switch {
 			case errors.Is(err, port.ErrCapabilityAbsent):
 				last = prefix // examined but unsupported; no generated fallback
@@ -209,9 +222,6 @@ func (a *App) startCouncilPreparation(ctx context.Context, s session.Session) *c
 			case err != nil && ctx.Err() == nil:
 				log.Printf("magi: council prefix preparation failed after %s: %v", time.Since(started).Round(time.Millisecond), err)
 			case err == nil:
-				w.mu.Lock()
-				w.prepared = prefix
-				w.mu.Unlock()
 				last = prefix
 			}
 		}
@@ -243,6 +253,10 @@ func (w *councilPreparation) close() {
 }
 
 func (a *App) notifyCouncilPreparation(sid session.SessionID) {
+	a.turnPreparation(sid).notify()
+}
+
+func (a *App) turnPreparation(sid session.SessionID) *councilPreparation {
 	a.mu.Lock()
 	st, ok := a.stateIf(sid)
 	var w *councilPreparation
@@ -250,5 +264,27 @@ func (a *App) notifyCouncilPreparation(sid session.SessionID) {
 		w = st.councilPreparation
 	}
 	a.mu.Unlock()
-	w.notify()
+	return w
+}
+
+// Join only a request already preparing this exact history or an earlier
+// prefix. Never wait for a scheduled wake, unrelated work or a busy retry.
+// Bound the wait to a tenth of the interim deadline and honor preemption.
+func (w *councilPreparation) awaitPrefix(ctx context.Context, full string, maxGrowth int) {
+	if w == nil || os.Getenv("MAGI_COUNCIL_PREFILL_PREEMPT") == "1" {
+		return
+	}
+	w.mu.Lock()
+	pending, ready := w.pending, w.ready
+	w.mu.Unlock()
+	if ready == nil || pending == "" || len(full)-len(pending) > maxGrowth || !strings.HasPrefix(full, pending) {
+		return
+	}
+	timer := time.NewTimer(6 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-ready:
+	case <-ctx.Done():
+	case <-timer.C:
+	}
 }

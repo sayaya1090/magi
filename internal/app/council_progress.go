@@ -68,6 +68,13 @@ func progressAdvice(raw, prefix, task string, fresh map[int64]bool, evs []event.
 		Seq, Claim                int64
 		Anchor, Observed, Insight string
 	}
+	// Accept a single complete Markdown wrapper. Never repair partial JSON
+	// or extract a fragment from commentary.
+	raw = strings.TrimSpace(raw)
+	if (strings.HasPrefix(raw, "```json\n") || strings.HasPrefix(raw, "```\n")) && strings.HasSuffix(raw, "\n```") {
+		_, body, _ := strings.Cut(raw, "\n")
+		raw = strings.TrimSpace(strings.TrimSuffix(body, "\n```"))
+	}
 	dec := json.NewDecoder(strings.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if !json.Valid([]byte(raw)) || dec.Decode(&v) != nil {
@@ -134,14 +141,18 @@ func progressAdvice(raw, prefix, task string, fresh map[int64]bool, evs []event.
 // prepare is a hint, not proof that a provider retained those tokens.
 const progressHistoryBudget = 8 * 1024
 
-func (w *councilPreparation) progressHistory(evs []event.Event, fresh map[int64]bool, limit int) (string, string) {
+func (w *councilPreparation) progressHistory(ctx context.Context, evs []event.Event, fresh map[int64]bool, limit int) (string, string) {
 	if w != nil {
 		w.mu.Lock()
-		prepared := w.prepared
+		available := w.prepared != "" || w.ready != nil
 		w.mu.Unlock()
-		if prepared != "" {
+		if available {
 			full := councilPrefix(evs, limit)
-			if strings.HasPrefix(full, prepared) && len(full)-len(prepared) <= progressHistoryBudget {
+			w.awaitPrefix(ctx, full, progressHistoryBudget)
+			w.mu.Lock()
+			prepared := w.prepared
+			w.mu.Unlock()
+			if prepared != "" && strings.HasPrefix(full, prepared) && len(full)-len(prepared) <= progressHistoryBudget {
 				return full, "prepared"
 			}
 		}
@@ -209,15 +220,15 @@ func (r *progressReview) check(ctx context.Context, a *App, s session.Session, e
 	if fresh == nil {
 		return ""
 	}
-	prefix, mode := preparation.progressHistory(evs, fresh, a.councilHistoryCap(ctx, s.ID))
+	bounded, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	start := time.Now()
+	prefix, mode := preparation.progressHistory(bounded, evs, fresh, a.councilHistoryCap(ctx, s.ID))
 	members, _ := a.councilParams()
 	req := port.DeliberationRequest{RecentOnly: mode == "recent", Task: task, Members: members, DefaultModel: s.Model.Model, EvidencePrefix: prefix}
 	if mode == "prepared" && strings.Contains(prefix, councilHistoryOmitted) {
 		req.Actions = executionRecord(evs, 2048)
 	}
-	bounded, cancel := context.WithTimeout(ctx, 60*time.Second)
-	defer cancel()
-	start := time.Now()
 	raw, err := reviewer.ReviewProgress(bounded, req)
 	status, advice := "unavailable", ""
 	if err == nil && bounded.Err() == nil {
