@@ -3,14 +3,13 @@ package app
 import (
 	"context"
 	"encoding/json"
-	"errors"
+
 	"fmt"
 	"sync"
 	"time"
 
 	"github.com/sayaya1090/magi/internal/core/event"
 	"github.com/sayaya1090/magi/internal/core/session"
-	"github.com/sayaya1090/magi/internal/port"
 )
 
 // Only the first result starts a window. During generation the channel
@@ -78,22 +77,8 @@ func (b *reviewBatch) run(ctx context.Context, a *App, s session.Session, interv
 			continue
 		}
 		last = evs[len(evs)-1].Seq
-		members, _ := a.councilParams()
-		prefix := councilPrefix(evs, a.councilHistoryCap(ctx, s.ID))
-		req := port.DeliberationRequest{BatchedReview: true, Task: task, Members: members, DefaultModel: s.Model.Model, EvidencePrefix: prefix}
 		started := time.Now()
-		bounded, cancel := context.WithTimeout(ctx, 150*time.Second)
-		raw, err := reviewer.ReviewProgress(bounded, req)
-		status, hint := "unavailable", ""
-		switch {
-		case errors.Is(bounded.Err(), context.DeadlineExceeded):
-			status = "timeout"
-		case errors.Is(err, port.ErrReviewTruncated):
-			status = "truncated"
-		case err == nil && bounded.Err() == nil:
-			status, hint = progressAdvice(raw, prefix, task, fresh, evs)
-		}
-		cancel()
+		status, hint, size := a.reviewJournal(ctx, s, reviewer, nil, task, evs, fresh)
 		if ctx.Err() != nil {
 			return
 		}
@@ -101,7 +86,7 @@ func (b *reviewBatch) run(ctx context.Context, a *App, s session.Session, interv
 		b.mu.Lock()
 		b.task, b.seq, b.hint = task, last, hint
 		b.mu.Unlock()
-		data, _ := json.Marshal(event.ToolProgressData{Name: "council_progress", Text: fmt.Sprintf("status=%s queued=%t ms=%d history=batched bytes=%d results=%d", status, hint != "", time.Since(started).Milliseconds(), len(prefix), len(fresh))})
+		data, _ := json.Marshal(event.ToolProgressData{Name: "council_progress", Text: fmt.Sprintf("status=%s queued=%t ms=%d history=batched bytes=%d results=%d", status, hint != "", time.Since(started).Milliseconds(), size, len(fresh))})
 		a.publishTransient(s.ID, event.TypeToolProgress, event.Actor{Kind: event.ActorSystem, ID: "council_progress"}, data)
 	}
 }

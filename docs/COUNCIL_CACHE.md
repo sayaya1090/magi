@@ -26,13 +26,13 @@ The native path uses `/apply-template` and `/completion`. The server renders its
 
 ## Optional review during a turn
 
-Set `MAGI_COUNCIL_PROGRESS=1` to try an interim review. It is off by default. During a top-level agent turn, MAGI asks the first council member's backend to check direction, alternatives and blind spots in one request. It waits for 12 foreground tool results before the first check and 24 more before a second. A delivered observation ends the checks for that loop. Each request has a 60-second deadline and requests a 128-token output limit. Enforcement depends on the backend.
+Set `MAGI_COUNCIL_PROGRESS=1` to try an interim review. It is off by default. During a top-level agent turn, MAGI asks the first council member's backend to check direction, alternatives and blind spots in one request. It waits for 12 foreground tool results before the first check and 24 more before a second. A delivered observation ends the checks for that loop. Count-based checks run synchronously before the next main request.
 
-When the journal extends a successfully prepared prefix by at most 8 KiB, the review keeps that prefix. Otherwise MAGI puts fixed instructions in the system message. The goal and up to 8 KiB of recent evidence stay in the user message. The ceiling applies to excerpts alone. Preparation cannot guarantee a cache hit. Check the provider's cached input tokens separately from the `council_progress` event, which reports the history mode, bytes, time and delivery status.
+Both schedules share the final panel’s cumulative journal and reasoning setting. New results determine when to check and which evidence can justify an observation. Earlier results remain in the journal within its size limit. Each review allows 150 seconds and requests up to 4,096 tokens including reasoning. Check cached input against provider usage. The `council_progress` event reports history mode, bytes, time and delivery status.
 
 Only a finding with quotes from the active goal or an assistant claim and a recent tool result can reach the next model request. The observation has no vote and stays out of the journal. Final review still reads the recorded evidence.
 
-Interim and final reviews wait up to six seconds for an in-flight preparation that matches the beginning of their journal. This counts toward the interim deadline. They skip queued work, divergent history and, for interim reviews, updates beyond the growth limit. `MAGI_COUNCIL_PREFILL_PREEMPT=1` bypasses the wait.
+Interim and final reviews wait up to six seconds for an in-flight preparation that matches the beginning of their journal. This counts toward the interim deadline. They skip queued work and divergent history. `MAGI_COUNCIL_PREFILL_PREEMPT=1` bypasses the wait.
 
 ## Batch reviews every 3½ minutes
 
@@ -42,7 +42,7 @@ The first foreground tool result starts a 210-second timer. Later results join t
 
 Batching replaces native preparation and the count-based interim checks on that route. A longer interval can reduce calls while adding more new evidence per call. Compare uncached input and elapsed time alongside the hit rate.
 
-Cumulative reviews inherit the reasoning setting of the final panel. Some templates insert that setting before the system message. Changing it can invalidate the entire cached journal. Excerpt reviews still request reasoning off. Explicit prefill memory guard refusals use the bounded main request retry budget. Genuine context overflow still triggers compaction.
+Cumulative reviews inherit the reasoning setting of the final panel. Some templates insert that setting before the system message. Changing it can invalidate the entire cached journal. Explicit prefill memory guard refusals use the bounded main request retry budget. Genuine context overflow still triggers compaction.
 
 ## Verification and measurement
 

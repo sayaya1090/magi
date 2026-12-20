@@ -395,7 +395,7 @@ func (a *App) councilAdviceWithQuestion(ctx context.Context, s session.Session, 
 	if w != nil && w.batch != nil {
 		w.stop()
 	} else {
-		w.awaitPrefix(ctx, prefix, len(prefix))
+		w.awaitPrefix(ctx, prefix)
 	}
 	delib, err := a.councilFor(s.ID).Deliberate(ctx, req)
 	// A round nobody voted in is asked once more, with the same request, before the agent hears of

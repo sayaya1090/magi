@@ -27,9 +27,8 @@ func TestCouncilWirePrefix(t *testing.T) {
 	t.Setenv("MAGI_REASONING_EFFORT", "low")
 	p := openai.New(server.URL+"/v1", "", openai.WithPromptCache())
 	c := New(func(string) port.LLMProvider { return p }, "test")
-	var system, stable string
-	for i, e := range []string{"evidence one", "evidence two", "history A", "history A B"} {
-		r := port.DeliberationRequest{Members: council.DefaultMembers(), DefaultModel: "test", Task: "PRIVATE_GOAL", EvidencePrefix: e, RecentOnly: i < 2, BatchedReview: i == 3}
+	for _, e := range []string{"history A", "history A B"} {
+		r := port.DeliberationRequest{Members: council.DefaultMembers(), DefaultModel: "test", Task: "PRIVATE_GOAL", EvidencePrefix: e}
 		if _, err := c.ReviewProgress(context.Background(), r); err != nil {
 			t.Fatal(err)
 		}
@@ -48,28 +47,8 @@ func TestCouncilWirePrefix(t *testing.T) {
 		if len(v.Messages) != 2 || v.Messages[0].Role != "system" || len(v.Messages[1].Content) != 2 {
 			t.Fatal(string(raw))
 		}
-		wantLimit := 128
-		if r.BatchedReview {
-			wantLimit = 4096
-		}
-		if v.MaxTokens != wantLimit {
-			t.Fatalf("batch=%v limit=%d want %d", r.BatchedReview, v.MaxTokens, wantLimit)
-		}
-		want := "low"
-		if r.RecentOnly {
-			want = "none"
-		}
-		if v.Effort != want {
-			t.Fatalf("recent=%v reasoning_effort=%q, want %q", r.RecentOnly, v.Effort, want)
-		}
-		sys := v.Messages[0].Content[0].Text
-		head := v.Messages[1].Content[0].Text
-		if i == 0 {
-			system = sys
-			stable = head
-		}
-		if i < 2 && (sys != system || !strings.Contains(sys, "Melchior") || strings.Contains(sys, "PRIVATE_GOAL") || !strings.Contains(head, "PRIVATE_GOAL") || head != stable || strings.Contains(head, e)) || i >= 2 && (sys != cacheSystem || head != e) {
-			t.Fatal("prefix changed on the wire")
+		if v.MaxTokens != 4096 || v.Effort != "low" || v.Messages[0].Content[0].Text != cacheSystem || v.Messages[1].Content[0].Text != e || !strings.Contains(v.Messages[1].Content[1].Text, "PRIVATE_GOAL") {
+			t.Fatal("review settings or prefix changed on the wire", string(raw))
 		}
 	}
 }
@@ -86,7 +65,7 @@ data: [DONE]
 	defer server.Close()
 	p := openai.New(server.URL+"/v1", "")
 	c := New(func(string) port.LLMProvider { return p }, "test")
-	reply, err := c.ReviewProgress(context.Background(), port.DeliberationRequest{Members: council.DefaultMembers(), EvidencePrefix: "history", BatchedReview: true})
+	reply, err := c.ReviewProgress(context.Background(), port.DeliberationRequest{Members: council.DefaultMembers(), EvidencePrefix: "history"})
 	if !errors.Is(err, port.ErrReviewTruncated) || reply != "" {
 		t.Fatalf("reply=%q err=%v", reply, err)
 	}

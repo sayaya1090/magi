@@ -60,7 +60,7 @@ func TestBatchedReviewWindow(t *testing.T) {
 			t.Fatal("expected one batch", len(c.reviews))
 		}
 		first := <-c.reviews
-		if !first.BatchedReview || first.RecentOnly || !strings.Contains(first.EvidencePrefix, "first") || !strings.Contains(first.EvidencePrefix, "second") {
+		if !strings.Contains(first.EvidencePrefix, "first") || !strings.Contains(first.EvidencePrefix, "second") {
 			t.Fatal(first)
 		}
 		wait(5 * time.Minute)

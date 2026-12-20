@@ -71,13 +71,12 @@ func TestReviewWaitsOnlyForReusableInflightPrefix(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	w := &councilPreparation{pending: "journal", ready: make(chan struct{})}
-	w.awaitPrefix(ctx, "different", 100)
-	w.awaitPrefix(ctx, "journal+evidence", 1)
+	w.awaitPrefix(ctx, "different")
 	if ctx.Err() != nil {
 		t.Fatal("waited for unusable evidence")
 	}
 	done := make(chan struct{})
-	go func() { w.awaitPrefix(ctx, "journal+evidence", 100); close(done) }()
+	go func() { w.awaitPrefix(ctx, "journal+evidence"); close(done) }()
 	select {
 	case <-done:
 		t.Fatal("review overtook preparation")
@@ -91,11 +90,11 @@ func TestReviewWaitsOnlyForReusableInflightPrefix(t *testing.T) {
 	}
 	w.ready = make(chan struct{})
 	t.Setenv("MAGI_COUNCIL_PREFILL_PREEMPT", "1")
-	w.awaitPrefix(ctx, "journal", 100)
+	w.awaitPrefix(ctx, "journal")
 	if ctx.Err() != nil {
 		t.Fatal("waited despite explicit preemption")
 	}
 	t.Setenv("MAGI_COUNCIL_PREFILL_PREEMPT", "0")
 	cancel()
-	w.awaitPrefix(ctx, "journal", 100)
+	w.awaitPrefix(ctx, "journal")
 }

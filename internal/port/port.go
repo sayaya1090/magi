@@ -224,8 +224,6 @@ var ErrReviewTruncated = errors.New("interim review hit the output limit")
 // DeliberationRequest is the evidence the council judges: the agent's CLAIM
 // (Report) against the CONTRACT (Plan/Task) using EVIDENCE (Actions/Changes).
 type DeliberationRequest struct {
-	BatchedReview  bool   // asynchronous progress check with room for reasoning
-	RecentOnly     bool   // disposable interim excerpts, not an append-only prepared journal
 	Round          int    // 1-based council round within the turn
 	EvidencePrefix string // immutable chronological turn journal; current-state summaries follow it
 	// NoChanges marks a pure read-only / investigation / answer turn: the agent made no

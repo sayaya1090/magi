@@ -149,15 +149,15 @@ func walkCouncilHistory(evs []event.Event, render func(toolCallBrief, string, st
 // Native preparation does not ask for a judgment. Explicit batched review
 // replaces it with one disposable generation per active window.
 type councilPreparation struct {
-	batch    *reviewBatch
-	wake     chan struct{}
-	stop     context.CancelFunc
-	done     chan struct{}
-	mu       sync.Mutex
-	closed   bool
-	prepared string // last successfully prepared history, guarded by mu
-	pending  string
-	ready    chan struct{}
+	batch  *reviewBatch
+	wake   chan struct{}
+	stop   context.CancelFunc
+	done   chan struct{}
+	mu     sync.Mutex
+	closed bool
+
+	pending string
+	ready   chan struct{}
 }
 
 func (a *App) startCouncilPreparation(ctx context.Context, s session.Session) *councilPreparation {
@@ -212,9 +212,6 @@ func (a *App) startCouncilPreparation(ctx context.Context, s session.Session) *c
 			err = prep.Prepare(bounded, port.DeliberationRequest{EvidencePrefix: prefix, Members: members, Rule: rule, DefaultModel: a.sessionInfo(ctx, s.ID).Model.Model})
 			stop()
 			w.mu.Lock()
-			if err == nil {
-				w.prepared = prefix
-			}
 			close(w.ready)
 			w.pending, w.ready = "", nil
 			w.mu.Unlock()
@@ -293,15 +290,15 @@ func (a *App) turnPreparation(sid session.SessionID) *councilPreparation {
 
 // Join only a request already preparing this exact history or an earlier
 // prefix. Never wait for a scheduled wake, unrelated work or a busy retry.
-// Bound the wait to a tenth of the interim deadline and honor preemption.
-func (w *councilPreparation) awaitPrefix(ctx context.Context, full string, maxGrowth int) {
+// Bound the wait to six seconds and honor preemption.
+func (w *councilPreparation) awaitPrefix(ctx context.Context, full string) {
 	if w == nil || os.Getenv("MAGI_COUNCIL_PREFILL_PREEMPT") == "1" {
 		return
 	}
 	w.mu.Lock()
 	pending, ready := w.pending, w.ready
 	w.mu.Unlock()
-	if ready == nil || pending == "" || len(full)-len(pending) > maxGrowth || !strings.HasPrefix(full, pending) {
+	if ready == nil || pending == "" || !strings.HasPrefix(full, pending) {
 		return
 	}
 	timer := time.NewTimer(6 * time.Second)
