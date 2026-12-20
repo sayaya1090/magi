@@ -241,6 +241,9 @@ func firstNonZero(vs ...int) int {
 // prefix instead of re-billing it every turn.
 func buildRequest(r port.ChatRequest, stream, cache bool, reasoningEffort string, maxTokens int, samp Sampling, sees func(string) bool) chatRequest {
 	out := chatRequest{Model: r.Model, Stream: stream, ReasoningEffort: reasoningEffort, MaxTokens: maxTokens}
+	if r.Params["reasoning_effort"] == "none" {
+		out.ReasoningEffort = "none"
+	}
 	out.Temperature, out.TopP, out.TopK = samp.Temperature, samp.TopP, samp.TopK
 	// A per-request pin overrides the configured default, field by field: a call that pins only
 	// the temperature keeps the configured top_p rather than reverting it to the provider's.

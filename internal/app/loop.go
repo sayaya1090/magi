@@ -332,13 +332,14 @@ func (ts *turnState) allowAtFinish(names ...string) {
 // the step-varying inputs alongside this one bundle. guard is a pointer, so its
 // mutations propagate; the rest are read-only per turn.
 type turnCtx struct {
-	s        session.Session
-	agent    AgentSpec
-	depth    int
-	maxSteps int
-	actor    event.Actor
-	runStart time.Time
-	guard    *runGuard
+	progressHint string
+	s            session.Session
+	agent        AgentSpec
+	depth        int
+	maxSteps     int
+	actor        event.Actor
+	runStart     time.Time
+	guard        *runGuard
 }
 
 // runLoop drives the agent loop until the model stops, max steps are reached, or
@@ -391,7 +392,7 @@ func (a *App) runLoop(ctx context.Context, s session.Session, agent AgentSpec, d
 	st.preexistingDirt = preDirt
 	a.mu.Unlock()
 	var preparation *councilPreparation
-	if depth == 0 && !a.cfg.Workflow {
+	if depth == 0 && !a.cfg.Workflow && !agent.isolated() {
 		preparation = a.startCouncilPreparation(ctx, s)
 	}
 	defer func() {
@@ -507,6 +508,7 @@ func (a *App) runLoop(ctx context.Context, s session.Session, agent AgentSpec, d
 	// A workflow PHASE budget is different in kind: it declares its own budget as part of the
 	// pipeline's shape (localize gets 14 steps, summarize gets 3), spending it is ordinary, and the
 	// engine simply moves to the next phase. maxSteps<=0 means the caller set none.
+	var progress progressReview
 	cutRecovery := streamRecovery{}
 	for step := 0; maxSteps <= 0 || step < maxSteps; step++ {
 		if ctx.Err() != nil {
@@ -547,7 +549,15 @@ func (a *App) runLoop(ctx context.Context, s session.Session, agent AgentSpec, d
 
 		// One model response for this step, with the two recoveries that belong to getting it:
 		// a context too large to send, and a backend that goes silent (see generateStep).
-		sr, gerr := a.generateStep(ctx, tc, agent, agentActor, evs, step, cumOut)
+		stepCtx := tc
+		if step > 0 && depth == 0 && !a.cfg.Workflow && !ts.declared && !agent.isolated() {
+			if preparation != nil && preparation.batch != nil {
+				stepCtx.progressHint = preparation.batch.take(turnTask, evs)
+			} else {
+				stepCtx.progressHint = progress.check(ctx, a, s, evs, turnTask, preparation)
+			}
+		}
+		sr, gerr := a.generateStep(ctx, stepCtx, agent, agentActor, evs, step, cumOut)
 		if gerr != nil {
 			return lastText, gerr
 		}

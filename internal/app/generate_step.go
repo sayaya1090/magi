@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/sayaya1090/magi/internal/core/event"
+	"github.com/sayaya1090/magi/internal/core/session"
 	"github.com/sayaya1090/magi/internal/port"
 )
 
@@ -32,6 +33,10 @@ func (a *App) generateStep(ctx context.Context, tc turnCtx, agent AgentSpec, age
 	evs []event.Event, step, cumOut int) (stepResponse, error) {
 	sid := tc.s.ID
 	req, evs := a.buildStepRequest(ctx, tc, evs, step, cumOut)
+	// Only this request sees the advisory. Checkpoint and council histories stay unchanged.
+	if tc.progressHint != "" {
+		req.Messages = append(req.Messages, session.Message{Role: session.RoleUser, Parts: []session.Part{{Kind: session.PartText, Text: tc.progressHint}}})
+	}
 
 	var stepStart time.Time // set per attempt below, so a stalled retry does not bias the meter
 	var res streamStep

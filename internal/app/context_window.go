@@ -20,6 +20,11 @@ func isContextOverflow(err error) bool {
 	if err == nil {
 		return false
 	}
+	// A memory guard can suggest reducing context length even when the
+	// prompt fits. Compacting in response destroys an otherwise valid prefix.
+	if isMemoryRefusal(err) {
+		return false
+	}
 	m := strings.ToLower(err.Error())
 	for _, sig := range []string{
 		"context_length_exceeded",

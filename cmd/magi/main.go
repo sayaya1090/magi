@@ -1015,6 +1015,7 @@ func runWithContext(runCtx context.Context) int {
 		CouncilInitiallyEnabled: cfg.Council.Enabled,
 		CouncilRule:             corecouncil.Rule(cfg.Council.Rule),
 		CouncilMembers:          councilMembers(cfg.Council, cfg.LLM.Profiles),
+		CouncilReviewPrefill:    reviewPrefill(cfg, *noCache),
 		TimeBudget:              *timeBudget,
 		Observer:                obs,
 	})
@@ -2214,6 +2215,41 @@ func renderText(out, errw io.Writer, e event.Event) {
 }
 
 func truncate(s string, n int) string { return text.Clip(s, n) }
+
+// The default route and named profiles enable 210-second batched review by
+// default unless explicitly disabled or switched to native/count-based mode.
+// Never replace native preparation for a different member of a mixed panel.
+func reviewPrefill(cfg config.Config, noCache bool) bool {
+	if noCache {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("MAGI_COUNCIL_PREFILL"))) {
+	case "off", "0", "llama.cpp":
+		return false
+	}
+	members := councilMembers(cfg.Council, cfg.LLM.Profiles)
+	route := ""
+	if len(members) > 0 {
+		route = members[0].Provider
+	}
+	for _, m := range members {
+		if m.Provider != route || m.Model != members[0].Model {
+			return false
+		}
+	}
+	progress := strings.ToLower(strings.TrimSpace(os.Getenv("MAGI_COUNCIL_PROGRESS")))
+	switch progress {
+	case "0", "off", "false", "no", "1", "on", "true", "yes":
+		return false
+	}
+	if route != "" {
+		if p, ok := cfg.LLM.Profiles[route]; ok && p.CouncilReviewPrefill != nil {
+			return *p.CouncilReviewPrefill
+		}
+		return true
+	}
+	return progress == "" || progress == "batched"
+}
 
 // councilMembers resolves the effective member set: explicit [[council.member]]
 // tables always win; otherwise the "light" preset yields a single verification
