@@ -27,9 +27,19 @@ import (
 // Make creates a temporary directory under a base short enough for a socket address.
 //
 // A drop-in for `os.MkdirTemp("/tmp", prefix)`: same signature, same contract, and the caller still
-// owns removing it.
+// owns removing it. When `/tmp` exists but cannot be written to (for example in a sandboxed test
+// environment whose writable scratch area is `TMPDIR`), it falls back to `os.TempDir()`.
 func Make(prefix string) (string, error) {
-	return os.MkdirTemp(Base(), prefix)
+	base := Base()
+	d, err := os.MkdirTemp(base, prefix)
+	if err != nil {
+		if fb := filepath.Clean(os.TempDir()); fb != base {
+			if d2, err2 := os.MkdirTemp(fb, prefix); err2 == nil {
+				return d2, nil
+			}
+		}
+	}
+	return d, err
 }
 
 // Base is the shortest directory this platform has that a socket can be bound in.
