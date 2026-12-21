@@ -216,8 +216,9 @@ func TestReplayDataflowFindsCallableSubflowsAcrossVaryingExploration(t *testing.
 			"name": flow.Name,
 			"args": map[string]any{"start": map[string]any{"command": "pack-index --env canary-jp"}},
 		}, "allow")
-		if failed || !strings.Contains(out, "verified-gamma") || len(bashTool.got) != 3 {
-			t.Fatalf("learned flow execution failed: out=%q failed=%v calls=%v", out, failed, bashTool.got)
+		calls := bashTool.calls()
+		if failed || !strings.Contains(out, "verified-gamma") || len(calls) != 3 {
+			t.Fatalf("learned flow execution failed: out=%q failed=%v calls=%v", out, failed, calls)
 		}
 	})
 

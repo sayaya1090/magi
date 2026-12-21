@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -224,6 +226,7 @@ func TestARoutineReachesOnlyTheToolsItWasApprovedFor(t *testing.T) {
 type fakeTool struct {
 	name   string
 	answer func(args map[string]any) string
+	mu     sync.Mutex
 	got    []map[string]any
 }
 
@@ -233,9 +236,19 @@ func (f *fakeTool) Schema() json.RawMessage { return json.RawMessage(`{"type":"o
 func (f *fakeTool) Execute(_ context.Context, raw json.RawMessage, _ port.ToolEnv) (session.ToolResult, error) {
 	var args map[string]any
 	_ = json.Unmarshal(raw, &args)
+	f.mu.Lock()
 	f.got = append(f.got, args)
+	f.mu.Unlock()
 	b, _ := json.Marshal(f.answer(args))
 	return session.ToolResult{Content: b}, nil
+}
+
+func (f *fakeTool) calls() []map[string]any {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]map[string]any, len(f.got))
+	copy(out, f.got)
+	return out
 }
 
 // The shipped example: the recovery policy is recalled once and handed to every explore, and each
@@ -261,16 +274,55 @@ func TestTheRecoveryPolicyRoutineHandsThePolicyToEachExplore(t *testing.T) {
 	if failed || len(asks) != 1 || !strings.Contains(string(asks[0].Args), `"tools":["explore","recall_memory"]`) {
 		t.Fatalf("the example must ask once for recall_memory and explore and then run: %q %+v", out, asks)
 	}
-	if len(recall.got) != 1 || len(explore.got) != 2 {
-		t.Fatalf("want one recall and one explore per question, got %d and %d", len(recall.got), len(explore.got))
+	recallCalls, exploreCalls := recall.calls(), explore.calls()
+	if len(recallCalls) != 1 || len(exploreCalls) != 2 {
+		t.Fatalf("want one recall and one explore per question, got %d and %d", len(recallCalls), len(exploreCalls))
 	}
-	for _, e := range explore.got {
+	for _, e := range exploreCalls {
 		if q, _ := e["question"].(string); !strings.Contains(q, "POLICY: an interrupted call") {
 			t.Fatalf("an explore did not get the recalled policy: %q", q)
 		}
 	}
 	if !strings.Contains(out, "## Q1 restart\nevidence for Q1 restart") || !strings.Contains(out, "## Q2 permission\nevidence for Q2 permission") {
 		t.Fatalf("each answer must come back under its question: %q", out)
+	}
+}
+
+// Regression: call_all runs explore calls concurrently; overlapping Execute calls must not race on
+// fakeTool or the inner-call path.
+func TestFakeToolHandlesOverlappingCallAllWithoutRace(t *testing.T) {
+	body, err := os.ReadFile(filepath.Join("..", "..", "plugins", "dummy-plug", "routines", "recovery-policy-evidence.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := newRoutineRig(t, t.TempDir(), routineFile)
+	if err := os.WriteFile(filepath.Join(r.s.Workdir, ".magi", "skills", "recovery-policy-evidence.md"), body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var arrived atomic.Int32
+	both := make(chan struct{})
+	recall := &fakeTool{name: "recall_memory", answer: func(map[string]any) string { return "POLICY: test" }}
+	explore := &fakeTool{name: "explore", answer: func(a map[string]any) string {
+		if arrived.Add(1) == 2 {
+			close(both)
+		} else {
+			select {
+			case <-both:
+			case <-time.After(2 * time.Second):
+			}
+		}
+		q, _ := a["question"].(string)
+		return "evidence for " + q[strings.LastIndex(q, "Question: ")+10:strings.Index(q, "\nAnswer")]
+	}}
+	r.a.tools.Register(recall)
+	r.a.tools.Register(explore)
+	out, _, failed := r.call(t, "rp-overlap", "run_routine", map[string]any{"name": "recovery-policy-evidence",
+		"args": map[string]any{"questions": []any{"Q1 restart", "Q2 permission"}}}, "allow")
+	if failed || !strings.Contains(out, "## Q1 restart\nevidence for Q1 restart") || !strings.Contains(out, "## Q2 permission\nevidence for Q2 permission") {
+		t.Fatalf("parallel explore overlap failed: %q (failed=%v)", out, failed)
+	}
+	if got := explore.calls(); len(got) != 2 {
+		t.Fatalf("want 2 explore calls, got %d", len(got))
 	}
 }
 
