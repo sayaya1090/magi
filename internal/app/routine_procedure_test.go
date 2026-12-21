@@ -142,8 +142,9 @@ func TestRoutineLearnsTransitiveResultGraph(t *testing.T) {
 	}}
 	r.a.tools.Register(tool)
 	out, _, bad := r.call(t, "chain", "run_routine", map[string]any{"name": name, "args": map[string]any{"start": map[string]string{"path": "new-start"}}}, "allow")
-	if bad || !strings.Contains(out, "found") || strings.Contains(out, "new-middle") || len(tool.got) != 3 {
-		t.Fatalf("transitive replay: %q %v", out, tool.got)
+	calls := tool.calls()
+	if bad || !strings.Contains(out, "found") || strings.Contains(out, "new-middle") || len(calls) != 3 {
+		t.Fatalf("transitive replay: %q %v", out, calls)
 	}
 }
 
@@ -392,8 +393,9 @@ func TestRoutineComposesOverlappingPaths(t *testing.T) {
 		}}
 		r.a.tools.Register(tool)
 		out, _, bad := r.call(t, "long", "run_routine", map[string]any{"name": name, "args": map[string]any{"start": map[string]string{"path": "stage0-new"}}}, "allow")
-		if bad || len(tool.got) != 7 || !strings.Contains(out, "stage7-new") || strings.Contains(out, "stage3-new") {
-			t.Fatal(out, tool.got)
+		calls := tool.calls()
+		if bad || len(calls) != 7 || !strings.Contains(out, "stage7-new") || strings.Contains(out, "stage3-new") {
+			t.Fatal(out, calls)
 		}
 		return
 	}
