@@ -37,7 +37,7 @@ func (c *Council) Prepare(ctx context.Context, req port.DeliberationRequest) err
 		if !ok {
 			continue
 		}
-		usage, err := warm.PrefillPrefix(ctx, port.ChatRequest{Model: model, System: cacheSystem, Messages: []session.Message{{Role: session.RoleUser, Parts: []session.Part{{Kind: session.PartText, Text: req.EvidencePrefix}}}}})
+		usage, err := warm.PrefillPrefix(ctx, reviewRequest(req.Reader, port.ChatRequest{Model: model, System: cacheSystem, Messages: []session.Message{{Role: session.RoleUser, Parts: []session.Part{{Kind: session.PartText, Text: req.EvidencePrefix}}}}}))
 		if usage != nil {
 			logReviewUsage("prefill", usage)
 		}

@@ -355,7 +355,7 @@ func (a *App) councilAdviceWithQuestion(ctx context.Context, s session.Session, 
 			}
 		}
 	}()
-	req := port.DeliberationRequest{
+	req := port.DeliberationRequest{Reader: a.councilReader(s, evs),
 		Round: 1, Task: task, Plan: plan, Report: lastText, Actions: text.HeadTail(actions, councilDiffCap*3), Changes: changes,
 		EvidencePrefix: prefix,
 		Guidance:       guidance,

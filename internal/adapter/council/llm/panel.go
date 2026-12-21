@@ -6,7 +6,6 @@ import (
 	"os"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/sayaya1090/magi/internal/core/council"
 	"github.com/sayaya1090/magi/internal/core/session"
@@ -375,9 +374,9 @@ func (c *Council) pollPanel(ctx context.Context, req port.DeliberationRequest, m
 	// lastCut is how the most recent stream ended, when magi ended it. The retry below consults it —
 	// see worthRetrying (#182): a model that was running away runs away again.
 	var lastCut error
+	reviewer := reviewAgent{reader: req.Reader}
 	send := func(msgs []session.Message) (string, error) {
-		started := time.Now()
-		stream, err := provider.StreamChat(ctx, port.ChatRequest{
+		text, reasoning, cut, err := reviewer.ask(ctx, provider, port.ChatRequest{
 			Model: model, System: sys,
 			Messages:    msgs,
 			CachePrefix: req.EvidencePrefix,
@@ -386,7 +385,7 @@ func (c *Council) pollPanel(ctx context.Context, req port.DeliberationRequest, m
 		if err != nil {
 			return "", err
 		}
-		text, reasoning, cut := drain(stream, started)
+
 		lastCut = cut // why THIS stream ended, for the retry decision below (worthRetrying)
 		if cut != nil {
 			cutOff("a council panel reply", text, reasoning, cut)

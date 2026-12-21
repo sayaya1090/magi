@@ -27,10 +27,14 @@ func TestLlamaPrefixDoesNotGenerateOrIncludeAssistantSuffix(t *testing.T) {
 		switch r.URL.Path {
 		case "/apply-template":
 			var req struct {
+				Tools    []wireTool
 				Messages []wireMessage `json:"messages"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				t.Error(err)
+			}
+			if len(req.Tools) != 1 {
+				t.Error("missing reader tool in native template")
 			}
 			raw := fmt.Sprint(req.Messages[len(req.Messages)-1].Content)
 			json.NewEncoder(w).Encode(map[string]string{"prompt": "<system>common</system><user>" + raw + "</user><assistant>"})
@@ -54,7 +58,9 @@ func TestLlamaPrefixDoesNotGenerateOrIncludeAssistantSuffix(t *testing.T) {
 	}))
 	defer srv.Close()
 	c := New(srv.URL+"/v1", "", WithLlamaPrefixPrefill())
-	if _, err := c.PrefillPrefix(context.Background(), prefixRequest()); err != nil {
+	q := prefixRequest()
+	q.Tools = []port.ToolSpec{{Name: "glob", Schema: json.RawMessage("{}")}}
+	if _, err := c.PrefillPrefix(context.Background(), q); err != nil {
 		t.Fatal(err)
 	}
 	if calls.Load() != 2 {

@@ -60,7 +60,9 @@ func councilPrefix(evs []event.Event, limit int) string {
 	dropped := false
 	var entries []string
 	size := len(header) + len(omitted)
-	walkCouncilHistory(evs, evidenceLine, func(seq int64, label, body string) {
+	walkCouncilHistory(evs, func(b toolCallBrief, status string, raw json.RawMessage) string {
+		return evidenceLine(b, status, toolResultText(raw))
+	}, func(seq int64, label, body string) {
 		line := fmt.Sprintf("\n## %d %s\n%s\n", seq, label, text.HeadTail(body, councilActionCap))
 		entries = append(entries, line)
 		size += len(line)
@@ -86,7 +88,7 @@ type councilPreparer interface {
 }
 
 // Render from canonical events before applying either review's budget.
-func walkCouncilHistory(evs []event.Event, render func(toolCallBrief, string, string) string, visit func(int64, string, string)) {
+func walkCouncilHistory(evs []event.Event, render func(toolCallBrief, string, json.RawMessage) string, visit func(int64, string, string)) {
 	start := 0
 	for i, e := range evs {
 		if e.Type == event.TypeTurnFinished {
@@ -123,7 +125,7 @@ func walkCouncilHistory(evs []event.Event, render func(toolCallBrief, string, st
 					if b.name == "council" {
 						label = "Previous council response (judgment, not execution evidence)"
 					}
-					body = render(b, status, toolResultText(r.Content))
+					body = render(b, status, r.Content)
 				}
 			case session.PartText:
 				if d.Role == session.RoleAssistant {
@@ -209,7 +211,7 @@ func (a *App) startCouncilPreparation(ctx context.Context, s session.Session) *c
 			w.mu.Lock()
 			w.pending, w.ready = prefix, make(chan struct{})
 			w.mu.Unlock()
-			err = prep.Prepare(bounded, port.DeliberationRequest{EvidencePrefix: prefix, Members: members, Rule: rule, DefaultModel: a.sessionInfo(ctx, s.ID).Model.Model})
+			err = prep.Prepare(bounded, port.DeliberationRequest{Reader: a.councilReader(s, nil), EvidencePrefix: prefix, Members: members, Rule: rule, DefaultModel: a.sessionInfo(ctx, s.ID).Model.Model})
 			stop()
 			w.mu.Lock()
 			close(w.ready)

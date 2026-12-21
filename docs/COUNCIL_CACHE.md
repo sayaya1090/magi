@@ -12,6 +12,14 @@ Write the user-facing report before calling `council{complete:true}`. `report_re
 
 If the main context window is unknown, the journal limit is 64 KiB. Otherwise MAGI takes 80% of the window at two bytes per token, reserves 64 KiB for the review and applies a 16 KiB floor. Each entry is limited to 4,000 bytes. Overflow removes the oldest entries, which changes the cache prefix. A new turn starts a new journal. All lenses use the same minimal system instruction; detailed judging instructions follow the current snapshot. The panel's closing call retains the original exchange. Different models cannot share KV state, and backend retention policies determine whether a prefix survives until the next call.
 
+## Read-only review subagents
+
+Interim and final reviews each start a private conversation. Three lenses on the same backend share a panel. Reviewers on different backends investigate independently. They answer directly when the journal suffices. To resolve a question that could change the judgment, they can use workspace `read`, `grep`, `glob`, `list` and turn-scoped `recall_context`. For example, `result-42#L3-6` retrieves lines 3 through 6 of logged result 42 and `result-42#find=timeout` returns matches with one neighboring line on either side. Recall uses the turn snapshot at review start. Workspace reads see live files.
+
+Members, retries and closing votes share three tool calls per review. Long replies retain about 8 KiB across both ends. Calls requiring approval or hooks are unavailable. Interim continuations share the deadline and subtract reported generation tokens from the output allowance. Each tool round can add inference cost.
+
+Preparation and review use the same ordered tool definitions. Tool exchanges stay inside that review, outside the main log and subsequent prefixes. Interim findings still need verified quotes from recorded evidence.
+
 ## Background preparation
 
 For gateways that support explicit cache boundaries, judging requests mark the end of the evidence prefix with `cache_control`. The fresh review snapshot stays outside that boundary. Disabling caching preserves the original string message.
@@ -30,7 +38,7 @@ The native path uses `/apply-template` and `/completion`. The server renders its
 
 With council enabled and all members using the same provider and model, background reviews default to 12 new results or four minutes. Reviews incur additional model calls. Set `MAGI_COUNCIL_PROGRESS=off` to disable interim reviews while retaining final deliberation. Set `council_review_prefill = false` under `[llm.profiles.<name>]` to disable background reviews for that profile.
 
-Set `MAGI_COUNCIL_PROGRESS=1` to select count-based checks. During a top-level agent turn, MAGI asks the first council member's backend to check direction, alternatives and blind spots in one request. It waits for 12 foreground tool results before the first check and 24 more before a second. A delivered observation ends the checks for that loop. Count-based checks run synchronously before the next main request.
+Set `MAGI_COUNCIL_PROGRESS=1` to select count-based checks. During a top-level agent turn, MAGI asks the first council member's backend to check direction, alternatives and blind spots together. It waits for 12 foreground tool results before the first check and 24 more before a second. A delivered observation ends the checks for that loop. Count-based checks run synchronously before the next main request.
 
 All interim schedules share the final panel’s cumulative journal and reasoning setting. New results determine when to check and which evidence can justify an observation. Earlier results remain in the journal within its size limit. Each review allows 210 seconds and requests up to 8,192 tokens including reasoning. The prompt asks for one brief pass over the latest evidence and an immediate verdict. The token limit leaves room for reasoning. Check cached input against provider usage. The `council_progress` event reports history mode, bytes, time and delivery status.
 
@@ -42,7 +50,7 @@ Interim and final reviews wait up to six seconds for an in-flight preparation th
 
 Set `MAGI_COUNCIL_PROGRESS=batched` to use 210-second batches. Mixed panels, `-no-cache` and `MAGI_COUNCIL_PREFILL=off` or `0` disable background reviews.
 
-The first foreground tool result starts a 210-second timer. Later results join the batch without resetting it. One background request reviews all three lenses using the cumulative journal followed by the goal and instructions. Previous interim questions and answers stay out of the next journal. The background request allows 210 seconds and requests up to 8,192 tokens for reasoning and the answer combined. The visible JSON limit stays at 1,024 bytes. A response cut off at the token limit is recorded as `truncated` and discarded, even if its JSON parses. A deadline expiry is recorded as `timeout`. The same evidence checks apply. The next main request can receive a validated observation once. Final deliberation or turn cancellation stops the worker. Idle periods generate no repeat requests.
+The first foreground tool result starts a 210-second timer. Later results join the batch without resetting it. One background reviewer checks all three lenses using the cumulative journal followed by the goal and instructions. Previous interim questions and answers stay out of the next journal. The background request allows 210 seconds and requests up to 8,192 tokens for reasoning and the answer combined. The visible JSON limit stays at 1,024 bytes. A response cut off at the token limit is recorded as `truncated` and discarded, even if its JSON parses. A deadline expiry is recorded as `timeout`. The same evidence checks apply. The next main request can receive a validated observation once. Final deliberation or turn cancellation stops the worker. Idle periods generate no repeat requests.
 
 Batching replaces native preparation and the count-based interim checks on that route. A longer interval can reduce calls while adding more new evidence per call. Compare uncached input and elapsed time alongside the hit rate.
 

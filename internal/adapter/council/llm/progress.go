@@ -11,7 +11,7 @@ import (
 )
 
 // ReviewProgress is a single disposable continuation of the same cached history
-// as Prepare. It cannot vote, use tools, retry, or append to the journal.
+// as Prepare. It cannot vote, retry, or append to the journal.
 func (c *Council) ReviewProgress(ctx context.Context, req port.DeliberationRequest) (string, error) {
 	if len(req.Members) == 0 || req.EvidencePrefix == "" {
 		return "", port.ErrCapabilityAbsent
@@ -47,44 +47,17 @@ Use status direction, alternative or blindspot. Use a recent visible ## Tool res
 	}
 	// Keep the reasoning setting and leading messages identical to final review.
 	prompt := req.EvidencePrefix + goal + extra + instructions
-	stream, err := p.StreamChat(ctx, port.ChatRequest{Model: model, System: cacheSystem, CachePrefix: req.EvidencePrefix, MaxOutputTokens: 8192,
+	agent := reviewAgent{reader: req.Reader, interim: true}
+	reply, _, cut, err := agent.ask(ctx, p, port.ChatRequest{Model: model, System: cacheSystem, CachePrefix: req.EvidencePrefix, MaxOutputTokens: 8192,
 		Params:   map[string]any{"temperature": 0.0},
 		Messages: []session.Message{{Role: session.RoleUser, Parts: []session.Part{{Kind: session.PartText, Text: prompt}}}}})
 	if err != nil {
 		return "", err
 	}
-	var reply string
-	var truncated bool
-	for {
-		select {
-		case <-ctx.Done():
-			return "", ctx.Err()
-		case e, ok := <-stream:
-			if !ok {
-				if truncated {
-					return "", port.ErrReviewTruncated
-				}
-				return reply, nil
-			}
-			switch e.Type {
-			case port.ProviderFinish:
-				if e.FinishReason == "length" || e.FinishReason == "max_tokens" {
-					truncated = true
-				}
-			case port.ProviderUsage:
-				if e.Usage != nil {
-					logReviewUsage("interim", e.Usage)
-				}
-			case port.ProviderError:
-				return "", fmt.Errorf("progress review: %v", e.Err)
-			case port.ProviderText:
-				if len(reply)+len(e.Text) > 1024 {
-					return "", fmt.Errorf("progress review too long")
-				}
-				reply += e.Text
-			}
-		}
+	if cut != nil {
+		return "", cut
 	}
+	return reply, nil
 }
 
 func logReviewUsage(phase string, u *event.Usage) {

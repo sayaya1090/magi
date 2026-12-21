@@ -78,6 +78,9 @@ func (Read) Execute(ctx context.Context, raw json.RawMessage, env port.ToolEnv) 
 			return errResult("", "file not found: "+a.Path), nil
 		}
 	}
+	if env.AllowFileRead != nil && !env.AllowFileRead(abs) {
+		return errResult("", "file unavailable to reviewer"), nil
+	}
 	if info.IsDir() {
 		return errResult("", "is a directory: "+a.Path), nil
 	}

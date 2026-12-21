@@ -150,7 +150,7 @@ func (a *App) reviewJournal(ctx context.Context, s session.Session, reviewer pro
 	prefix := councilPrefix(evs, a.councilHistoryCap(bounded, s.ID))
 	preparation.awaitPrefix(bounded, prefix)
 	members, _ := a.councilParams()
-	req := port.DeliberationRequest{Task: task, Members: members, DefaultModel: s.Model.Model, EvidencePrefix: prefix}
+	req := port.DeliberationRequest{Reader: a.councilReader(s, evs), Task: task, Members: members, DefaultModel: s.Model.Model, EvidencePrefix: prefix}
 	if strings.Contains(prefix, councilHistoryOmitted) {
 		req.Actions = executionRecord(evs, 2048)
 	}

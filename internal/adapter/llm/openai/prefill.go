@@ -55,8 +55,8 @@ func (c *Client) PrefillPrefix(ctx context.Context, r port.ChatRequest) (*event.
 			return nil, err
 		}
 	}
-	if len(r.Messages) != 1 || len(r.Tools) != 0 {
-		return nil, fmt.Errorf("prefill requires one evidence message and no tools")
+	if len(r.Messages) != 1 {
+		return nil, fmt.Errorf("prefill requires one evidence message")
 	}
 	c.prefixMu.Lock()
 	shimEndpoint := c.prefixShimEndpoint
@@ -97,7 +97,11 @@ func (c *Client) PrefillPrefix(ctx context.Context, r port.ChatRequest) (*event.
 	var template struct {
 		Prompt string `json:"prompt"`
 	}
-	if err := c.prefillPost(ctx, "/apply-template", map[string]any{"model": r.Model, "messages": br.Messages, "add_generation_prompt": false}, &template); err != nil {
+	templateBody := map[string]any{"model": r.Model, "messages": br.Messages, "add_generation_prompt": false}
+	if len(br.Tools) > 0 {
+		templateBody["tools"] = br.Tools
+	}
+	if err := c.prefillPost(ctx, "/apply-template", templateBody, &template); err != nil {
 		return nil, err
 	}
 	cut := strings.LastIndex(template.Prompt, marker)
