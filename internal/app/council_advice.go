@@ -355,7 +355,7 @@ func (a *App) councilAdviceWithQuestion(ctx context.Context, s session.Session, 
 			}
 		}
 	}()
-	req := port.DeliberationRequest{
+	req := port.DeliberationRequest{Reader: a.councilReader(s, evs),
 		Round: 1, Task: task, Plan: plan, Report: lastText, Actions: text.HeadTail(actions, councilDiffCap*3), Changes: changes,
 		EvidencePrefix: prefix,
 		Guidance:       guidance,
@@ -390,6 +390,12 @@ func (a *App) councilAdviceWithQuestion(ctx context.Context, s session.Session, 
 			})
 			a.publishTransient(sid, event.TypeCouncilVerdict, councilActor, vd)
 		},
+	}
+	w := a.turnPreparation(sid)
+	if w != nil && w.batch != nil {
+		w.stop()
+	} else {
+		w.awaitPrefix(ctx, prefix)
 	}
 	delib, err := a.councilFor(s.ID).Deliberate(ctx, req)
 	// A round nobody voted in is asked once more, with the same request, before the agent hears of

@@ -70,7 +70,8 @@ type BaseRedirector interface {
 // PrefixPrefiller prepares an exact chat prefix without generating an answer.
 // Unsupported backends return ErrCapabilityAbsent; callers must never emulate it with StreamChat.
 type PrefixPrefiller interface {
-	PrefillPrefix(context.Context, ChatRequest) error
+	// A nil usage means the provider did not report preparation costs.
+	PrefillPrefix(context.Context, ChatRequest) (*event.Usage, error)
 }
 
 // ProviderExtras is the whole optional surface, as one name a wrapper can be held to.
@@ -217,9 +218,22 @@ type AdviceRequest struct {
 	DefaultModel string
 }
 
+// ErrReviewTruncated signals that the backend exhausted its generation budget.
+var ErrReviewTruncated = errors.New("interim review hit the output limit")
+
+// CouncilReader is a turn-scoped capability shared by the reviewers of one request.
+type CouncilReader struct {
+	Tools     []ToolSpec
+	Execute   func(context.Context, session.ToolCall) session.ToolResult
+	Remaining func() int
+}
+
+const CouncilReadLimit = 3
+
 // DeliberationRequest is the evidence the council judges: the agent's CLAIM
 // (Report) against the CONTRACT (Plan/Task) using EVIDENCE (Actions/Changes).
 type DeliberationRequest struct {
+	Reader         *CouncilReader
 	Round          int    // 1-based council round within the turn
 	EvidencePrefix string // immutable chronological turn journal; current-state summaries follow it
 	// NoChanges marks a pure read-only / investigation / answer turn: the agent made no
@@ -514,7 +528,9 @@ type FileExperimentRunner interface {
 
 // ToolEnv carries per-execution context and capabilities granted to a tool.
 type ToolEnv struct {
-	RoutineRole func(string) RoutineRole
+	// AllowFileRead checks the actual file opened by a restricted reader, including search hits.
+	AllowFileRead func(string) bool
+	RoutineRole   func(string) RoutineRole
 	// ExploreComparison pins the source for the duration of the callback.
 	ExploreComparison func(context.Context, func(context.Context, ExploreComparison)) error
 

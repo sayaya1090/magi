@@ -10,13 +10,23 @@ Write the user-facing report before calling `council{complete:true}`. `report_re
 
 `councilPrefix` builds a chronological journal from this turn's persisted events: user requests, tool results with their arguments, assistant claims, plan updates and previous council judgments. A new event is appended after the old entries. Previous judgments are labelled as judgments, not execution evidence. The current review snapshot follows the journal and continues to include fresh workspace observations, unresolved objections and the latest report. It supersedes historical state.
 
-The journal is limited to 64 KiB and each entry to 4,000 bytes. Overflow removes the oldest entries, which changes the cache prefix. A new turn starts a new journal. All lenses use the same minimal system instruction; detailed judging instructions follow the current snapshot. The panel's closing call retains the original exchange. Different models cannot share KV state, and backend retention policies determine whether a prefix survives until the next call.
+If the main context window is unknown, the journal limit is 64 KiB. Otherwise MAGI takes 80% of the window at two bytes per token, reserves 64 KiB for the review and applies a 16 KiB floor. Each entry is limited to 4,000 bytes. Overflow removes the oldest entries, which changes the cache prefix. A new turn starts a new journal. All lenses use the same minimal system instruction; detailed judging instructions follow the current snapshot. The panel's closing call retains the original exchange. Different models cannot share KV state, and backend retention policies determine whether a prefix survives until the next call.
+
+## Read-only review subagents
+
+Interim and final reviews each start a private conversation. Three lenses on the same backend share a panel. Reviewers on different backends investigate independently. They answer directly when the journal suffices. To resolve a question that could change the judgment, they can use workspace `read`, `grep`, `glob`, `list` and turn-scoped `recall_context`. For example, `result-42#L3-6` retrieves lines 3 through 6 of logged result 42 and `result-42#find=timeout` returns matches with one neighboring line on either side. Recall uses the turn snapshot at review start. Workspace reads see live files.
+
+Members, retries and closing votes share three tool calls per review. Long replies retain about 8 KiB across both ends. Calls requiring approval or hooks are unavailable. Interim continuations share the deadline and subtract reported generation tokens from the output allowance. Each tool round can add inference cost.
+
+Preparation and review use the same ordered tool definitions. Tool exchanges stay inside that review, outside the main log and subsequent prefixes. Interim findings still need verified quotes from recorded evidence.
 
 ## Background preparation
 
 For gateways that support explicit cache boundaries, judging requests mark the end of the evidence prefix with `cache_control`. The fresh review snapshot stays outside that boundary. Disabling caching preserves the original string message.
 
-One worker per top-level, non-workflow turn receives notifications after events are persisted. It coalesces notifications for 1500 ms and prepares the latest prefix. Each preparation request has a 30-second timeout. A build or test tool gives it an opportunity to prepare earlier evidence while the main model is idle. The build's own result can only be prepared after that result exists. Preparation does not generate an answer, record a judgment, or gate completion. Unsupported providers return `ErrCapabilityAbsent`; there is no fallback generation request.
+The following steps apply to native preparation. The default hybrid review replaces native preparation.
+
+One worker per top-level, non-workflow turn receives notifications after events are persisted. It coalesces notifications for 1500 ms and prepares the latest prefix. Each preparation request has a 30-second timeout. A build or test tool gives it an opportunity to prepare earlier evidence while the main model is idle. The build's own result can only be prepared after that result exists. Preparation makes no judgment and cannot veto completion. Unsupported providers return `ErrCapabilityAbsent`; there is no fallback generation request.
 
 `MAGI_COUNCIL_PREFILL` defaults to `auto`. Automatic detection uses a read-only `/props` request and requires native server properties (`total_slots`, `chat_template`, `default_generation_settings`); an unsupported gateway receives no preparation completion request. Detection is cached per endpoint. `off` or `0` disables preparation API requests, and `llama.cpp` selects the native API without detection. `-no-cache` also disables native preparation. Explicit native mode requires every affected provider to be a compatible llama-server using the same chat template as its chat endpoint. Ollama and hosted OpenAI-compatible gateways without these native APIs are skipped.
 
@@ -24,7 +34,37 @@ The native path uses `/apply-template` and `/completion`. The server renders its
 
 `MAGI_COUNCIL_PREFILL_PREEMPT` defaults to `0`: in-flight preparation may finish, while new preparation waits for foreground requests. Set it to `1` when shared resources make that remaining work delay the main model; foreground requests through the same client then cancel preparation. Already processed work is not refunded, and retaining partial KV state depends on the server. Neither policy controls other clients, other processes, server scheduling or cache eviction. Repeated preparation of the same unchanged prefix is skipped; a busy provider is retried after 250 ms. Turn cancellation stops the worker.
 
+## Interim review during a turn
+
+With council enabled and all members using the same provider and model, background reviews default to 12 new results or four minutes. Reviews incur additional model calls. Set `MAGI_COUNCIL_PROGRESS=off` to disable interim reviews while retaining final deliberation. Set `council_review_prefill = false` under `[llm.profiles.<name>]` to disable background reviews for that profile.
+
+Set `MAGI_COUNCIL_PROGRESS=1` to select count-based checks. During a top-level agent turn, MAGI asks the first council member's backend to check direction, alternatives and blind spots together. It waits for 12 foreground tool results before the first check and 24 more before a second. A delivered observation ends the checks for that loop. Count-based checks run synchronously before the next main request.
+
+All interim schedules share the final panel’s cumulative journal and reasoning setting. New results determine when to check and which evidence can justify an observation. Earlier results remain in the journal within its size limit. Each review allows 210 seconds and requests up to 8,192 tokens including reasoning. The prompt asks for one brief pass over the latest evidence and an immediate verdict. The token limit leaves room for reasoning. Check cached input against provider usage. The `council_progress` event reports history mode, bytes, time and delivery status.
+
+Only a finding with quotes from the active goal or an assistant claim and a recent tool result can reach the next model request. The observation has no vote and stays out of the journal. Final review still reads the recorded evidence.
+
+Interim and final reviews wait up to six seconds for an in-flight preparation that matches the beginning of their journal. This counts toward the interim deadline. They skip queued work and divergent history. `MAGI_COUNCIL_PREFILL_PREEMPT=1` bypasses the wait.
+
+## Batch reviews every 3½ minutes
+
+Set `MAGI_COUNCIL_PROGRESS=batched` to use 210-second batches. Mixed panels, `-no-cache` and `MAGI_COUNCIL_PREFILL=off` or `0` disable background reviews.
+
+The first foreground tool result starts a 210-second timer. Later results join the batch without resetting it. One background reviewer checks all three lenses using the cumulative journal followed by the goal and instructions. Previous interim questions and answers stay out of the next journal. The background request allows 210 seconds and requests up to 8,192 tokens for reasoning and the answer combined. The visible JSON limit stays at 1,024 bytes. A response cut off at the token limit is recorded as `truncated` and discarded, even if its JSON parses. A deadline expiry is recorded as `timeout`. The same evidence checks apply. The next main request can receive a validated observation once. Final deliberation or turn cancellation stops the worker. Idle periods generate no repeat requests.
+
+Batching replaces native preparation and the count-based interim checks on that route. A longer interval can reduce calls while adding more new evidence per call. Compare uncached input and elapsed time alongside the hit rate.
+
+Cumulative reviews inherit the reasoning setting of the final panel. Some templates insert that setting before the system message. Changing it can invalidate the entire cached journal. Explicit prefill memory guard refusals use the bounded main request retry budget. Genuine context overflow still triggers compaction.
+
+## Review after 12 results or four minutes
+
+Leave `MAGI_COUNCIL_PROGRESS` unset or set it to `hybrid`. The same routing and cache restrictions as batched reviews apply. A single background worker checks the cumulative journal after 12 new foreground results or four minutes from turn start or the previous request, whichever comes first. New results do not reset the clock. If the deadline passes without evidence, the first new result triggers the review. Results arriving during a review wait for it to finish.
+
+Checks continue after a finding, without the two-check cap. The worker stops at final deliberation or turn cancellation. The `council_progress` event reports `history=hybrid` and `trigger=count` or `trigger=timer`. Four minutes leaves a nominal minute for a five-minute cache lifetime. Eviction, scheduling and backend policy can still prevent reuse.
+
 ## Verification and measurement
+
+The `phase` field in `council usage` logs separates preparation (`prefill`), interim review (`interim`) and final review including closing calls (`final`). MAGI adds usage reported by a dedicated preparation endpoint to the session and process totals. Some adapters generate a short acknowledgment, so include those output tokens when comparing costs. Divide the sum of cached tokens by the sum of input tokens for requests that reported cache usage. Count requests with missing data separately.
 
 HTTP contract tests check zero-generation requests, template suffix removal and foreground cancellation. Council adapter tests compare the prepared prefix with the actual judging request and its closing call. Core tests cover chronological judgments, turn isolation and short final reports ending without another model call. These tests do not establish cache hits or speed on a real model.
 

@@ -354,9 +354,9 @@ func (c *Council) poll(ctx context.Context, req port.DeliberationRequest, m coun
 	// lastCut is how the most recent stream ended, when magi ended it. The retry below consults it —
 	// a captured var rather than a sixth return value, which this signature already strains under.
 	var lastCut error
+	reviewer := reviewAgent{reader: req.Reader}
 	ask := func(userMsg string) (memberReply, string, string, bool, error) {
-		started := time.Now()
-		stream, err := provider.StreamChat(ctx, port.ChatRequest{
+		text, reasoning, cut, err := reviewer.ask(ctx, provider, port.ChatRequest{
 			Model:       model,
 			System:      sys,
 			CachePrefix: req.EvidencePrefix,
@@ -368,7 +368,7 @@ func (c *Council) poll(ctx context.Context, req port.DeliberationRequest, m coun
 			return memberReply{}, "", "", false, err
 		}
 		var b strings.Builder
-		text, reasoning, cut := drain(stream, started)
+
 		lastCut = cut // why THIS stream ended, for the retry decision below (worthRetrying)
 		b.WriteString(text)
 		if cut != nil {
@@ -493,8 +493,8 @@ func (c *Council) pollRebut(ctx context.Context, req port.DeliberationRequest, m
 		"honor, change your vote; if your verdict still holds under their reasoning, keep it and say why. Do " +
 		"not defer just to agree, and do not raise brand-new unrelated objections — this is about the concerns " +
 		"already on the table. Reply in the SAME JSON shape."
-	started := time.Now()
-	stream, err := provider.StreamChat(ctx, port.ChatRequest{
+	reviewer := reviewAgent{reader: req.Reader}
+	text, reasoning, cut, err := reviewer.ask(ctx, provider, port.ChatRequest{
 		Model:       model,
 		System:      sys,
 		CachePrefix: req.EvidencePrefix,
@@ -505,7 +505,7 @@ func (c *Council) pollRebut(ctx context.Context, req port.DeliberationRequest, m
 		return prior
 	}
 	var b strings.Builder
-	text, reasoning, cut := drain(stream, started)
+
 	b.WriteString(text)
 	if cut != nil {
 		cutOff("a council reply", text, reasoning, cut)
@@ -988,6 +988,10 @@ func decisionOf(s string) council.Decision {
 // let a model's thinking-out-loud become a verdict — the thing the split exists to prevent — and
 // the callers below pass it only to the lines a person reads.
 func drain(stream <-chan port.ProviderEvent, started ...time.Time) (text, reasoning string, cut error) {
+	return (&reviewRound{}).consume(context.Background(), stream, started...)
+}
+
+func (r *reviewRound) consume(ctx context.Context, stream <-chan port.ProviderEvent, started ...time.Time) (text, reasoning string, cut error) {
 	var said, thought strings.Builder
 	var first time.Time
 	cached, cacheReported := 0, false
@@ -1004,23 +1008,63 @@ func drain(stream <-chan port.ProviderEvent, started ...time.Time) (text, reason
 			fmt.Fprintf(os.Stderr, "magi: council timing first_token=%s total=%s cached_tokens=%s\n", ttft, time.Since(started[0]).Round(time.Millisecond), cache)
 		}
 	}()
-	for ev := range stream {
+	for {
+		var ev port.ProviderEvent
+		select {
+		case <-ctx.Done():
+			return "", "", ctx.Err()
+		case next, ok := <-stream:
+			if !ok {
+				return said.String(), thought.String(), cut
+			}
+			ev = next
+		}
 		if first.IsZero() && (ev.Type == port.ProviderText || ev.Type == port.ProviderReasoning) && ev.Text != "" {
 			first = time.Now()
 		}
 		if ev.Type == port.ProviderUsage && ev.Usage != nil {
+			r.generated = max(0, ev.Usage.Out)
 			cached, cacheReported = ev.Usage.Cached, ev.Usage.CacheReported
+			if len(started) > 0 {
+				if r.interim {
+					logReviewUsage("interim", ev.Usage)
+				} else {
+					logReviewUsage("final", ev.Usage)
+				}
+			}
 		}
 		switch ev.Type {
+		case port.ProviderFinish:
+			r.finished = true
+			// The OpenAI fallback flags any JSON object it cannot map to a tool.
+			// With no call, let the verdict parser validate the JSON instead.
+			r.invalid = r.invalid || (ev.MalformedCall && len(r.calls) > 0) || (ev.FinishReason == "tool_calls" && len(r.calls) == 0)
+			if ev.FinishReason == "length" || ev.FinishReason == "max_tokens" {
+				cut = port.ErrReviewTruncated
+			}
+		case port.ProviderToolCall:
+			if ev.ToolCall == nil || r.finished || len(r.calls) >= port.CouncilReadLimit {
+				r.invalid = true
+			} else {
+				r.calls = append(r.calls, *ev.ToolCall)
+			}
 		case port.ProviderText:
+			if r.interim && said.Len()+len(ev.Text) > 1024 {
+				return "", "", fmt.Errorf("progress review too long")
+			}
 			said.WriteString(ev.Text)
 		case port.ProviderReasoning:
 			thought.WriteString(ev.Text)
 		case port.ProviderError:
 			cut = ev.Err
+			if cut == nil {
+				cut = fmt.Errorf("review stream failed")
+			}
+			if r.interim {
+				return "", "", cut
+			}
 		}
 	}
-	return said.String(), thought.String(), cut
 }
 
 // cutOff is the one sentence every reader of a cut reply prints.

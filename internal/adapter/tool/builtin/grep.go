@@ -134,6 +134,12 @@ func (Grep) Execute(ctx context.Context, raw json.RawMessage, env port.ToolEnv) 
 		if (port.BoundedFileSearch(ctx) && d.Type()&os.ModeSymlink != 0) || symlinkEscapesJail(env.Workdir, p, d) {
 			return nil // an in-workdir symlink pointing outside would leak that file
 		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if env.AllowFileRead != nil && !env.AllowFileRead(p) {
+			return nil
+		}
 		data, err := os.ReadFile(p)
 		if err != nil || isBinary(data) {
 			return nil

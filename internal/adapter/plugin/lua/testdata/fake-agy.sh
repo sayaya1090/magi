@@ -20,6 +20,13 @@ tool_step1=0
 council_step2=0
 while IFS= read -r line; do
   n=$((n+1))
+  # The second sync and the review must carry only their delta.
+  if [[ "$line" == *PREFILL_SYNC* && "$line" == *CACHE_SEGMENT* ]]; then
+    if [[ "$n" -gt 1 && "$line" == *CACHE_SEGMENT_1* ]]; then exit 7; fi
+    echo '{"event":"result","result":{"status":"SUCCESS","response":"OK"}}'
+    continue
+  fi
+  if [[ "$line" == *CACHE_REVIEW* && "$n" == 3 && "$line" == *CACHE_SEGMENT_1* ]]; then exit 7; fi
   if [[ "$line" == *USAGE_TOOL_COUNCIL_TWO_CALL* ]]; then
     mode="two_call"
     tool_step1=1

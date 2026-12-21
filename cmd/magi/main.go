@@ -1015,6 +1015,7 @@ func runWithContext(runCtx context.Context) int {
 		CouncilInitiallyEnabled: cfg.Council.Enabled,
 		CouncilRule:             corecouncil.Rule(cfg.Council.Rule),
 		CouncilMembers:          councilMembers(cfg.Council, cfg.LLM.Profiles),
+		CouncilReviewPrefill:    reviewPrefill(cfg, *noCache),
 		TimeBudget:              *timeBudget,
 		Observer:                obs,
 	})
@@ -2214,6 +2215,35 @@ func renderText(out, errw io.Writer, e event.Event) {
 }
 
 func truncate(s string, n int) string { return text.Clip(s, n) }
+
+// Hybrid review is the default for a single route. Mixed panels retain native preparation.
+func reviewPrefill(cfg config.Config, noCache bool) bool {
+	if noCache {
+		return false
+	}
+	switch os.Getenv("MAGI_COUNCIL_PREFILL") {
+	case "off", "0":
+		return false
+	}
+	members := councilMembers(cfg.Council, cfg.LLM.Profiles)
+	route := ""
+	if len(members) > 0 {
+		route = members[0].Provider
+	}
+	for _, m := range members {
+		if m.Provider != route || m.Model != members[0].Model {
+			return false
+		}
+	}
+	if route != "" {
+		profile, ok := cfg.LLM.Profiles[route]
+		if !ok || (profile.CouncilReviewPrefill != nil && !*profile.CouncilReviewPrefill) {
+			return false
+		}
+	}
+	mode := os.Getenv("MAGI_COUNCIL_PROGRESS")
+	return mode == "" || mode == "batched" || mode == "hybrid"
+}
 
 // councilMembers resolves the effective member set: explicit [[council.member]]
 // tables always win; otherwise the "light" preset yields a single verification

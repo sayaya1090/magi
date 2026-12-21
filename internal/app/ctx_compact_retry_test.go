@@ -46,6 +46,15 @@ func TestIsContextOverflow(t *testing.T) {
 	}
 }
 
+func TestMemoryRefusalRetriesWithoutCompaction(t *testing.T) {
+	guard := errors.New("oMLX prefill memory guard rejected this prompt: close other apps or reduce context length")
+	for _, err := range []error{guard, &port.BackendError{Kind: port.KindInvalidRequest, Status: 400, Cause: guard}, errors.New("provider stream: oMLX memory guard: Request aborted mid-prefill: process memory limit exceeded")} {
+		if isContextOverflow(err) || classifyBackend(err).Kind != port.KindOverloaded || !isTransientBackend(err) {
+			t.Fatalf("expected bounded retry without compaction for %v", err)
+		}
+	}
+}
+
 // compactNow folds older history into a summary even when the ratio gate would never trip — here
 // the model has no registered window (maybeCompact would no-op), yet the forced path still writes
 // a compaction event because there are more facts than the kept tail.
