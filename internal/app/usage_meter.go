@@ -280,14 +280,10 @@ func (a *App) UsageTotal() event.Usage { return a.usage.grandTotal() }
 // UsageFor reports what one session cost.
 func (a *App) UsageFor(sid session.SessionID) event.Usage { return a.usage.forSession(sid) }
 
-func (m *meteredProvider) PrefillPrefix(ctx context.Context, req port.ChatRequest) (*event.Usage, error) {
+func (m *meteredProvider) PrefillPrefix(ctx context.Context, req port.ChatRequest) error {
 	p, ok := m.inner.(port.PrefixPrefiller)
 	if !ok {
-		return nil, port.ErrCapabilityAbsent
+		return port.ErrCapabilityAbsent
 	}
-	usage, err := p.PrefillPrefix(ctx, req)
-	if usage != nil {
-		m.a.recordUsage(usageSIDFrom(ctx), req.Model, *usage)
-	}
-	return usage, err
+	return p.PrefillPrefix(ctx, req)
 }

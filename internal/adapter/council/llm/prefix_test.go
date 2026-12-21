@@ -3,7 +3,6 @@ package llm
 import (
 	"context"
 	"github.com/sayaya1090/magi/internal/core/council"
-	"github.com/sayaya1090/magi/internal/core/event"
 	"github.com/sayaya1090/magi/internal/port"
 	"strings"
 	"testing"
@@ -14,9 +13,9 @@ type preparingProvider struct {
 	prepared []port.ChatRequest
 }
 
-func (p *preparingProvider) PrefillPrefix(_ context.Context, r port.ChatRequest) (*event.Usage, error) {
+func (p *preparingProvider) PrefillPrefix(_ context.Context, r port.ChatRequest) error {
 	p.prepared = append(p.prepared, r)
-	return nil, nil
+	return nil
 }
 func TestPreparationAndPanelShareExactEvidenceHead(t *testing.T) {
 	p := &preparingProvider{}
@@ -52,20 +51,5 @@ func TestPreparationAndPanelShareExactEvidenceHead(t *testing.T) {
 	}
 	if len(p.reqs) < 2 || p.reqs[1].Messages[0].Parts[0].Text != judge.Messages[0].Parts[0].Text {
 		t.Fatal("closing call rewrote first judgment request")
-	}
-}
-
-func TestSecondaryPrefillDoesNotWarmFirstReviewer(t *testing.T) {
-	p := &preparingProvider{}
-	c := New(func(name string) port.LLMProvider {
-		if name == "primary" {
-			return &panelProvider{}
-		}
-		return p
-	}, "m")
-	r := port.DeliberationRequest{Members: council.DefaultMembers(), EvidencePrefix: "full journal"}
-	r.Members[0].Provider = "primary"
-	if err := c.Prepare(context.Background(), r); err != port.ErrCapabilityAbsent || len(p.prepared) != 1 {
-		t.Fatal(err, len(p.prepared))
 	}
 }

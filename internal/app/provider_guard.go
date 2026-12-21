@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"github.com/sayaya1090/magi/internal/core/event"
 	"os"
 	"strconv"
 	"strings"
@@ -279,10 +278,10 @@ func (g guardedProvider) StreamChat(ctx context.Context, req port.ChatRequest) (
 	return out, nil
 }
 
-func (g guardedProvider) PrefillPrefix(ctx context.Context, req port.ChatRequest) (*event.Usage, error) {
+func (g guardedProvider) PrefillPrefix(ctx context.Context, req port.ChatRequest) error {
 	p, ok := g.inner.(port.PrefixPrefiller)
 	if !ok {
-		return nil, port.ErrCapabilityAbsent
+		return port.ErrCapabilityAbsent
 	}
 	return p.PrefillPrefix(ctx, req)
 }

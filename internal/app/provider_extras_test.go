@@ -3,7 +3,6 @@ package app
 import (
 	"context"
 	"errors"
-	"github.com/sayaya1090/magi/internal/core/event"
 	"reflect"
 	"sort"
 	"testing"
@@ -30,12 +29,11 @@ type fullProvider struct {
 	cleared  []uint64
 	base     string
 	prefills int
-	usage    *event.Usage
 }
 
-func (p *fullProvider) PrefillPrefix(context.Context, port.ChatRequest) (*event.Usage, error) {
+func (p *fullProvider) PrefillPrefix(context.Context, port.ChatRequest) error {
 	p.prefills++
-	return p.usage, nil
+	return nil
 }
 
 func (p *fullProvider) ListModels(context.Context) ([]string, error) {
@@ -94,7 +92,7 @@ func TestAWrapperForwardsEveryCapabilityItDoesNotImplement(t *testing.T) {
 			if !ok {
 				t.Fatalf("%s does not offer the optional surface at all", w.name)
 			}
-			if _, err := x.PrefillPrefix(ctx, port.ChatRequest{}); err != nil || inner.prefills != 1 {
+			if err := x.PrefillPrefix(ctx, port.ChatRequest{}); err != nil || inner.prefills != 1 {
 				t.Fatalf("prefill not forwarded: %v", err)
 			}
 			got, err := x.ListModels(ctx)
@@ -136,7 +134,7 @@ func TestAWrapperOverASilentBackendNamesTheAbsence(t *testing.T) {
 			if !ok {
 				t.Fatalf("%s does not offer the optional surface at all", w.name)
 			}
-			if _, err := x.PrefillPrefix(ctx, port.ChatRequest{}); !errors.Is(err, port.ErrCapabilityAbsent) {
+			if err := x.PrefillPrefix(ctx, port.ChatRequest{}); !errors.Is(err, port.ErrCapabilityAbsent) {
 				t.Fatalf("prefill absence: %v", err)
 			}
 			got, err := x.ListModels(ctx)
@@ -175,18 +173,5 @@ func TestWrappingTwiceWrapsOnce(t *testing.T) {
 				t.Errorf("%s of nothing is %#v, not nothing", w.name, got)
 			}
 		})
-	}
-}
-
-func TestPrefillBilledOnceToOwningSession(t *testing.T) {
-	a := newShellApp(t, &shellPlatform{})
-	p := a.MeterProvider(a.MeterProvider(&fullProvider{usage: &event.Usage{In: 101, Out: 1, Cached: 65, CacheReported: true}})).(port.PrefixPrefiller)
-	u, err := p.PrefillPrefix(ctxWithUsageSID(context.Background(), "s_prefill"), port.ChatRequest{Model: "m"})
-	if err != nil || u == nil {
-		t.Fatal(u, err)
-	}
-	got := a.UsageFor("s_prefill")
-	if got.In != 101 || got.Out != 1 || got.Cached != 65 || !got.CacheReported || got != a.UsageTotal() {
-		t.Fatal(got, a.UsageTotal())
 	}
 }

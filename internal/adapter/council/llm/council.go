@@ -1010,9 +1010,6 @@ func drain(stream <-chan port.ProviderEvent, started ...time.Time) (text, reason
 		}
 		if ev.Type == port.ProviderUsage && ev.Usage != nil {
 			cached, cacheReported = ev.Usage.Cached, ev.Usage.CacheReported
-			if len(started) > 0 {
-				logReviewUsage("final", ev.Usage)
-			}
 		}
 		switch ev.Type {
 		case port.ProviderText:

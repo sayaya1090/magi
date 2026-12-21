@@ -22,7 +22,7 @@ func (a *App) appendFact(ctx context.Context, sid session.SessionID, typ event.T
 	a.touch(sid)
 	a.bus.Publish(ev)
 	if typ == event.TypePartAppended || typ == event.TypeCouncilVerdict || typ == event.TypeCouncilDecided || typ == event.TypeTodosChanged || typ == event.TypePromptSubmitted {
-		a.notifyCouncilPreparation(sid, ev)
+		a.notifyCouncilPreparation(sid)
 	}
 	return nil
 }

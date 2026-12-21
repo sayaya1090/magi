@@ -346,11 +346,10 @@ type CouncilMember struct {
 // LLMProfile is a named LLM backend: a distinct endpoint/key/model/headers an
 // agent can be routed to. All string values support ${ENV_VAR} expansion.
 type LLMProfile struct {
-	CouncilReviewPrefill *bool             `toml:"council_review_prefill"`
-	BaseURL              string            `toml:"base_url"`
-	APIKey               string            `toml:"api_key"`
-	Model                string            `toml:"model"`
-	Headers              map[string]string `toml:"headers"`
+	BaseURL string            `toml:"base_url"`
+	APIKey  string            `toml:"api_key"`
+	Model   string            `toml:"model"`
+	Headers map[string]string `toml:"headers"`
 }
 
 // Hook is a lifecycle automation: event (PreToolUse|PostToolUse|Stop),

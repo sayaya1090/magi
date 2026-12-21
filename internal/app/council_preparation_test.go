@@ -65,37 +65,3 @@ func TestPersistedEvidenceAndJudgmentsWakePreparation(t *testing.T) {
 		t.Fatal("turn cancellation did not stop worker")
 	}
 }
-
-func TestReviewWaitsOnlyForReusableInflightPrefix(t *testing.T) {
-	t.Setenv("MAGI_COUNCIL_PREFILL_PREEMPT", "0")
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	w := &councilPreparation{pending: "journal", ready: make(chan struct{})}
-	w.awaitPrefix(ctx, "different", 100)
-	w.awaitPrefix(ctx, "journal+evidence", 1)
-	if ctx.Err() != nil {
-		t.Fatal("waited for unusable evidence")
-	}
-	done := make(chan struct{})
-	go func() { w.awaitPrefix(ctx, "journal+evidence", 100); close(done) }()
-	select {
-	case <-done:
-		t.Fatal("review overtook preparation")
-	case <-time.After(25 * time.Millisecond):
-	}
-	close(w.ready)
-	select {
-	case <-done:
-	case <-ctx.Done():
-		t.Fatal("review did not resume")
-	}
-	w.ready = make(chan struct{})
-	t.Setenv("MAGI_COUNCIL_PREFILL_PREEMPT", "1")
-	w.awaitPrefix(ctx, "journal", 100)
-	if ctx.Err() != nil {
-		t.Fatal("waited despite explicit preemption")
-	}
-	t.Setenv("MAGI_COUNCIL_PREFILL_PREEMPT", "0")
-	cancel()
-	w.awaitPrefix(ctx, "journal", 100)
-}

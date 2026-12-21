@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"github.com/sayaya1090/magi/internal/core/event"
 	"io"
 	"net/http"
 	"strings"
@@ -30,14 +29,14 @@ func WithAutoPrefixPrefill(preempt bool) Option {
 	return func(c *Client) { c.llamaPrefill = true; c.prefixAuto = true; c.prefixPreempt = preempt }
 }
 
-func (c *Client) PrefillPrefix(ctx context.Context, r port.ChatRequest) (*event.Usage, error) {
+func (c *Client) PrefillPrefix(ctx context.Context, r port.ChatRequest) error {
 	if !c.llamaPrefill {
-		return nil, port.ErrCapabilityAbsent
+		return port.ErrCapabilityAbsent
 	}
 	c.prefixMu.Lock()
 	if c.foreground > 0 || c.prefixRunning {
 		c.prefixMu.Unlock()
-		return nil, port.ErrPrefillBusy
+		return port.ErrPrefillBusy
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	c.prefixCancel = cancel
@@ -52,11 +51,11 @@ func (c *Client) PrefillPrefix(ctx context.Context, r port.ChatRequest) (*event.
 	}()
 	if c.prefixAuto {
 		if err := c.detectPrefixAPI(ctx); err != nil {
-			return nil, err
+			return err
 		}
 	}
 	if len(r.Messages) != 1 || len(r.Tools) != 0 {
-		return nil, fmt.Errorf("prefill requires one evidence message and no tools")
+		return fmt.Errorf("prefill requires one evidence message and no tools")
 	}
 	c.prefixMu.Lock()
 	shimEndpoint := c.prefixShimEndpoint
@@ -64,57 +63,44 @@ func (c *Client) PrefillPrefix(ctx context.Context, r port.ChatRequest) (*event.
 
 	br := buildRequest(r, false, false, c.reasoningEffort, 0, c.sampling, c.seesImages)
 	if shimEndpoint != "" {
-		var response struct {
-			Usage *wireUsage `json:"usage"`
-		}
-		err := c.prefillPost(ctx, shimEndpoint, br, &response)
-		// Some shims acknowledge with an empty HTTP 200.
-		if err == io.EOF {
-			return nil, nil
-		}
-		if err != nil || response.Usage == nil {
-			return nil, err
-		}
-		u := response.Usage
-		cached, reported := u.Cached()
-		return &event.Usage{In: u.In(), Out: u.Out(), Cached: cached, CacheReported: reported}, nil
+		return c.prefillPost(ctx, shimEndpoint, br, nil)
 	}
 
 	var nonce [16]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
-		return nil, err
+		return err
 	}
 	marker := "MAGI_PREFIX_END_" + hex.EncodeToString(nonce[:])
 	if len(br.Messages) == 0 {
-		return nil, fmt.Errorf("empty prefill messages")
+		return fmt.Errorf("empty prefill messages")
 	}
 	last := len(br.Messages) - 1
 	body, ok := br.Messages[last].Content.(string)
 	if !ok {
-		return nil, fmt.Errorf("prefill requires plain text")
+		return fmt.Errorf("prefill requires plain text")
 	}
 	br.Messages[last].Content = body + marker
 	var template struct {
 		Prompt string `json:"prompt"`
 	}
 	if err := c.prefillPost(ctx, "/apply-template", map[string]any{"model": r.Model, "messages": br.Messages, "add_generation_prompt": false}, &template); err != nil {
-		return nil, err
+		return err
 	}
 	cut := strings.LastIndex(template.Prompt, marker)
 	if cut < 0 {
-		return nil, fmt.Errorf("server template did not preserve the evidence prefix")
+		return fmt.Errorf("server template did not preserve the evidence prefix")
 	}
 	var result struct {
 		Content   *string `json:"content"`
 		Predicted *int    `json:"tokens_predicted"`
 	}
 	if err := c.prefillPost(ctx, "/completion", map[string]any{"model": r.Model, "prompt": template.Prompt[:cut], "n_predict": 0, "cache_prompt": true, "stream": false}, &result); err != nil {
-		return nil, err
+		return err
 	}
 	if result.Content == nil || result.Predicted == nil || *result.Content != "" || *result.Predicted != 0 {
-		return nil, fmt.Errorf("backend generated output during zero-generation prefill")
+		return fmt.Errorf("backend generated output during zero-generation prefill")
 	}
-	return nil, nil
+	return nil
 }
 
 func (c *Client) prefillPost(ctx context.Context, path string, in, out any) error {

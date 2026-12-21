@@ -52,14 +52,6 @@ var statusRe = regexp.MustCompile(`(status|error|http|code)[^0-9a-z]{0,3}([1-5][
 
 var retryAfterRe = regexp.MustCompile(`retry after (\d+)s`)
 
-// Local inference servers can report temporary memory pressure as either
-// an HTTP 400 or a stream error. Only match explicit guard refusals.
-func isMemoryRefusal(err error) bool {
-	return err != nil && containsAny(strings.ToLower(err.Error()),
-		"prefill memory guard rejected", "memory guard: request aborted mid-prefill",
-		"rejected by prefill memory guard")
-}
-
 // classifyBackend reads err into the common contract (port.BackendError). What a backend said in
 // structure wins; the wording is read only when it said nothing structured — which is still the
 // common case for a plugin, whose failure crosses the boundary as "provider stream: <text>". The
@@ -70,9 +62,6 @@ func classifyBackend(err error) port.BackendError {
 	}
 	if be, ok := port.AsBackendError(err); ok {
 		c := *be
-		if c.Kind == port.KindInvalidRequest && isMemoryRefusal(err) {
-			c.Kind = port.KindOverloaded
-		}
 		if c.Kind == "" {
 			c.Kind = kindFromText(err)
 		}
@@ -107,9 +96,6 @@ func kindFromText(err error) port.BackendErrorKind {
 	// is the backend asking to be asked again.
 	if errors.Is(err, context.Canceled) || errors.Is(err, port.ErrStreamCut) || errors.Is(err, port.ErrStreamAborted) {
 		return port.KindUnknown
-	}
-	if isMemoryRefusal(err) {
-		return port.KindOverloaded
 	}
 	if isContextOverflow(err) {
 		return port.KindContextOverflow
