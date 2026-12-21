@@ -24,6 +24,7 @@ func (c *batchCouncil) ReviewProgress(ctx context.Context, r port.DeliberationRe
 }
 
 func TestBatchedReviewWindow(t *testing.T) {
+	t.Setenv("MAGI_COUNCIL_PROGRESS", "batched")
 	synctest.Test(t, func(t *testing.T) {
 		c := &batchCouncil{reviews: make(chan port.DeliberationRequest, 4)}
 		c.requests = make(chan port.DeliberationRequest, 4)
@@ -112,7 +113,7 @@ func (c *heldReview) ReviewProgress(ctx context.Context, r port.DeliberationRequ
 }
 
 func TestHybridReviewCountDeadlineAndCoalescing(t *testing.T) {
-	t.Setenv("MAGI_COUNCIL_PROGRESS", "hybrid")
+	t.Setenv("MAGI_COUNCIL_PROGRESS", "")
 	synctest.Test(t, func(t *testing.T) {
 		c := &heldReview{release: make(chan struct{}, 4)}
 		c.reviews = make(chan port.DeliberationRequest, 5)

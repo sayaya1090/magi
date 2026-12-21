@@ -16,6 +16,8 @@ If the main context window is unknown, the journal limit is 64 KiB. Otherwise MA
 
 For gateways that support explicit cache boundaries, judging requests mark the end of the evidence prefix with `cache_control`. The fresh review snapshot stays outside that boundary. Disabling caching preserves the original string message.
 
+The following steps apply to native preparation. The default hybrid review replaces native preparation.
+
 One worker per top-level, non-workflow turn receives notifications after events are persisted. It coalesces notifications for 1500 ms and prepares the latest prefix. Each preparation request has a 30-second timeout. A build or test tool gives it an opportunity to prepare earlier evidence while the main model is idle. The build's own result can only be prepared after that result exists. Preparation makes no judgment and cannot veto completion. Unsupported providers return `ErrCapabilityAbsent`; there is no fallback generation request.
 
 `MAGI_COUNCIL_PREFILL` defaults to `auto`. Automatic detection uses a read-only `/props` request and requires native server properties (`total_slots`, `chat_template`, `default_generation_settings`); an unsupported gateway receives no preparation completion request. Detection is cached per endpoint. `off` or `0` disables preparation API requests, and `llama.cpp` selects the native API without detection. `-no-cache` also disables native preparation. Explicit native mode requires every affected provider to be a compatible llama-server using the same chat template as its chat endpoint. Ollama and hosted OpenAI-compatible gateways without these native APIs are skipped.
@@ -24,11 +26,13 @@ The native path uses `/apply-template` and `/completion`. The server renders its
 
 `MAGI_COUNCIL_PREFILL_PREEMPT` defaults to `0`: in-flight preparation may finish, while new preparation waits for foreground requests. Set it to `1` when shared resources make that remaining work delay the main model; foreground requests through the same client then cancel preparation. Already processed work is not refunded, and retaining partial KV state depends on the server. Neither policy controls other clients, other processes, server scheduling or cache eviction. Repeated preparation of the same unchanged prefix is skipped; a busy provider is retried after 250 ms. Turn cancellation stops the worker.
 
-## Optional review during a turn
+## Interim review during a turn
 
-Set `MAGI_COUNCIL_PROGRESS=1` to try an interim review. It is off by default. During a top-level agent turn, MAGI asks the first council member's backend to check direction, alternatives and blind spots in one request. It waits for 12 foreground tool results before the first check and 24 more before a second. A delivered observation ends the checks for that loop. Count-based checks run synchronously before the next main request.
+With council enabled and all members using the same provider and model, background reviews default to 12 new results or four minutes. Reviews incur additional model calls. Set `MAGI_COUNCIL_PROGRESS=off` to disable interim reviews while retaining final deliberation. Set `council_review_prefill = false` under `[llm.profiles.<name>]` to disable background reviews for that profile.
 
-Both schedules share the final panel’s cumulative journal and reasoning setting. New results determine when to check and which evidence can justify an observation. Earlier results remain in the journal within its size limit. Each review allows 150 seconds and requests up to 4,096 tokens including reasoning. Check cached input against provider usage. The `council_progress` event reports history mode, bytes, time and delivery status.
+Set `MAGI_COUNCIL_PROGRESS=1` to select count-based checks. During a top-level agent turn, MAGI asks the first council member's backend to check direction, alternatives and blind spots in one request. It waits for 12 foreground tool results before the first check and 24 more before a second. A delivered observation ends the checks for that loop. Count-based checks run synchronously before the next main request.
+
+All interim schedules share the final panel’s cumulative journal and reasoning setting. New results determine when to check and which evidence can justify an observation. Earlier results remain in the journal within its size limit. Each review allows 210 seconds and requests up to 8,192 tokens including reasoning. The prompt asks for one brief pass over the latest evidence and an immediate verdict. The token limit leaves room for reasoning. Check cached input against provider usage. The `council_progress` event reports history mode, bytes, time and delivery status.
 
 Only a finding with quotes from the active goal or an assistant claim and a recent tool result can reach the next model request. The observation has no vote and stays out of the journal. Final review still reads the recorded evidence.
 
@@ -36,9 +40,9 @@ Interim and final reviews wait up to six seconds for an in-flight preparation th
 
 ## Batch reviews every 3½ minutes
 
-For a backend such as oMLX, a short review can warm the cache while work continues. This costs a generation. Set `MAGI_COUNCIL_PROGRESS=batched` for the default backend or set `council_review_prefill = true` under the selected `[llm.profiles.<name>]`. Each route opts in separately. All members must use the same provider and model. Mixed panels, `-no-cache` and `MAGI_COUNCIL_PREFILL=off` or `0` disable batching.
+Set `MAGI_COUNCIL_PROGRESS=batched` to use 210-second batches. Mixed panels, `-no-cache` and `MAGI_COUNCIL_PREFILL=off` or `0` disable background reviews.
 
-The first foreground tool result starts a 210-second timer. Later results join the batch without resetting it. One background request reviews all three lenses using the cumulative journal followed by the goal and instructions. Previous interim questions and answers stay out of the next journal. The background request allows 150 seconds and requests up to 4,096 tokens for reasoning and the answer combined. The visible JSON limit stays at 1,024 bytes. A response cut off at the token limit is recorded as `truncated` and discarded, even if its JSON parses. A deadline expiry is recorded as `timeout`. The same evidence checks apply. The next main request can receive a validated observation once. Final deliberation or turn cancellation stops the worker. Idle periods generate no repeat requests.
+The first foreground tool result starts a 210-second timer. Later results join the batch without resetting it. One background request reviews all three lenses using the cumulative journal followed by the goal and instructions. Previous interim questions and answers stay out of the next journal. The background request allows 210 seconds and requests up to 8,192 tokens for reasoning and the answer combined. The visible JSON limit stays at 1,024 bytes. A response cut off at the token limit is recorded as `truncated` and discarded, even if its JSON parses. A deadline expiry is recorded as `timeout`. The same evidence checks apply. The next main request can receive a validated observation once. Final deliberation or turn cancellation stops the worker. Idle periods generate no repeat requests.
 
 Batching replaces native preparation and the count-based interim checks on that route. A longer interval can reduce calls while adding more new evidence per call. Compare uncached input and elapsed time alongside the hit rate.
 
@@ -46,7 +50,7 @@ Cumulative reviews inherit the reasoning setting of the final panel. Some templa
 
 ## Review after 12 results or four minutes
 
-Set `MAGI_COUNCIL_PROGRESS=hybrid` for the default backend. Named profiles also require `council_review_prefill = true`. The same routing and cache restrictions as batched reviews apply. A single background worker checks the cumulative journal after 12 new foreground results or four minutes from turn start or the previous request, whichever comes first. New results do not reset the clock. If the deadline passes without evidence, the first new result triggers the review. Results arriving during a review wait for it to finish.
+Leave `MAGI_COUNCIL_PROGRESS` unset or set it to `hybrid`. The same routing and cache restrictions as batched reviews apply. A single background worker checks the cumulative journal after 12 new foreground results or four minutes from turn start or the previous request, whichever comes first. New results do not reset the clock. If the deadline passes without evidence, the first new result triggers the review. Results arriving during a review wait for it to finish.
 
 Checks continue after a finding, without the two-check cap. The worker stops at final deliberation or turn cancellation. The `council_progress` event reports `history=hybrid` and `trigger=count` or `trigger=timer`. Four minutes leaves a nominal minute for a five-minute cache lifetime. Eviction, scheduling and backend policy can still prevent reuse.
 

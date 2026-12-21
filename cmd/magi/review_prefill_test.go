@@ -16,7 +16,23 @@ func TestReviewPrefillRoute(t *testing.T) {
 	if !reviewPrefill(cfg, false) || reviewPrefill(cfg, true) {
 		t.Fatal("hybrid default or no-cache")
 	}
-	cfg.LLM.Profiles = map[string]config.LLMProfile{"local": {CouncilReviewPrefill: true}, "other": {}}
+	for _, mode := range []string{"off", "0", "1", "unknown"} {
+		t.Setenv("MAGI_COUNCIL_PROGRESS", mode)
+		if reviewPrefill(cfg, false) {
+			t.Fatalf("unexpected background review with mode %q", mode)
+		}
+	}
+	t.Setenv("MAGI_COUNCIL_PROGRESS", "")
+	if !reviewPrefill(cfg, false) {
+		t.Fatal("hybrid should be the default")
+	}
+	t.Setenv("MAGI_COUNCIL_PREFILL", "off")
+	if reviewPrefill(cfg, false) {
+		t.Fatal("ignored prefill opt-out")
+	}
+	t.Setenv("MAGI_COUNCIL_PREFILL", "auto")
+	disabled := false
+	cfg.LLM.Profiles = map[string]config.LLMProfile{"local": {}, "other": {CouncilReviewPrefill: &disabled}}
 	cfg.Council.Members = []config.CouncilMember{{Provider: "other"}}
 	if reviewPrefill(cfg, false) {
 		t.Fatal("leaked default")

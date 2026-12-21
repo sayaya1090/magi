@@ -2216,8 +2216,7 @@ func renderText(out, errw io.Writer, e event.Event) {
 
 func truncate(s string, n int) string { return text.Clip(s, n) }
 
-// The default route and named profiles opt in independently. Never replace
-// native preparation for a different member of a mixed panel.
+// Hybrid review is the default for a single route. Mixed panels retain native preparation.
 func reviewPrefill(cfg config.Config, noCache bool) bool {
 	if noCache {
 		return false
@@ -2237,10 +2236,13 @@ func reviewPrefill(cfg config.Config, noCache bool) bool {
 		}
 	}
 	if route != "" {
-		return cfg.LLM.Profiles[route].CouncilReviewPrefill
+		profile, ok := cfg.LLM.Profiles[route]
+		if !ok || (profile.CouncilReviewPrefill != nil && !*profile.CouncilReviewPrefill) {
+			return false
+		}
 	}
 	mode := os.Getenv("MAGI_COUNCIL_PROGRESS")
-	return mode == "batched" || mode == "hybrid"
+	return mode == "" || mode == "batched" || mode == "hybrid"
 }
 
 // councilMembers resolves the effective member set: explicit [[council.member]]

@@ -145,7 +145,7 @@ func progressAdvice(raw, prefix, task string, fresh map[int64]bool, evs []event.
 // Both triggers share the final panel's journal. Freshness limits which
 // results can justify a hint, never how much history the reviewer sees.
 func (a *App) reviewJournal(ctx context.Context, s session.Session, reviewer progressReviewer, preparation *councilPreparation, task string, evs []event.Event, fresh map[int64]bool) (status, hint string, size int) {
-	bounded, cancel := context.WithTimeout(ctx, 150*time.Second)
+	bounded, cancel := context.WithTimeout(ctx, 210*time.Second)
 	defer cancel()
 	prefix := councilPrefix(evs, a.councilHistoryCap(bounded, s.ID))
 	preparation.awaitPrefix(bounded, prefix)

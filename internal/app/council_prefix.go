@@ -146,7 +146,7 @@ func walkCouncilHistory(evs []event.Event, render func(toolCallBrief, string, st
 }
 
 // A single worker per turn coalesces notifications and is cancelled with the turn.
-// Native preparation does not ask for a judgment. Explicit batched review
+// Native preparation does not ask for a judgment. Background review
 // replaces it with one disposable generation per active window.
 type councilPreparation struct {
 	batch  *reviewBatch
@@ -170,7 +170,7 @@ func (a *App) startCouncilPreparation(ctx context.Context, s session.Session) *c
 	ctx, cancel := context.WithCancel(ctx)
 	w := &councilPreparation{wake: make(chan struct{}, 1), stop: cancel, done: make(chan struct{})}
 	if a.cfg.CouncilReviewPrefill {
-		w.batch = &reviewBatch{results: make(chan time.Time, 1), hybrid: os.Getenv("MAGI_COUNCIL_PROGRESS") == "hybrid", started: time.Now()}
+		w.batch = &reviewBatch{results: make(chan time.Time, 1), hybrid: os.Getenv("MAGI_COUNCIL_PROGRESS") != "batched", started: time.Now()}
 	}
 	a.mu.Lock()
 	a.stateLocked(s.ID).councilPreparation = w

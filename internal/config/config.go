@@ -346,7 +346,7 @@ type CouncilMember struct {
 // LLMProfile is a named LLM backend: a distinct endpoint/key/model/headers an
 // agent can be routed to. All string values support ${ENV_VAR} expansion.
 type LLMProfile struct {
-	CouncilReviewPrefill bool              `toml:"council_review_prefill"`
+	CouncilReviewPrefill *bool             `toml:"council_review_prefill"`
 	BaseURL              string            `toml:"base_url"`
 	APIKey               string            `toml:"api_key"`
 	Model                string            `toml:"model"`
@@ -485,6 +485,7 @@ const defaultConfigTemplate = `# magi configuration. Everything here is optional
 # base_url = "https://fast.gateway/v1"
 # api_key  = "${FAST_KEY}"
 # model    = "gpt-oss:20b"
+# council_review_prefill = false # disable background council reviews for this profile
 # [llm.profiles.fast.headers]
 # X-CLIENT-API-KEY = "${FAST_CLIENT_KEY}"
 
