@@ -46,16 +46,23 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/sayaya1090/magi/internal/atomicfile"
 )
 
 // File names under the config directory. Three files rather than one so the private half can be
 // 0600 and the rest can be read by anything that needs to show a fingerprint.
 const (
-	keyFile  = "fleet-key.pem"
-	certFile = "fleet-cert.pem"
-	hostFile = "fleet-host"
+	keyFile          = "fleet-key.pem"
+	certFile         = "fleet-cert.pem"
+	hostFile         = "fleet-host"
+	identityLockFile = "fleet-identity.lock"
 )
+
+// loadMu serializes identity creation and host-change regeneration within a process.
+var loadMu sync.Mutex
 
 // Identity is this magi's key pair and the certificate that carries it.
 type Identity struct {
@@ -73,18 +80,88 @@ func Load(configDir, host string) (*Identity, error) {
 	if configDir == "" {
 		return nil, fmt.Errorf("identity: no config directory")
 	}
-	made := strings.TrimSpace(readFile(filepath.Join(configDir, hostFile)))
-	if made != "" && host != "" && !strings.EqualFold(made, host) {
-		if err := clear(configDir); err != nil {
-			return nil, err
-		}
+	loadMu.Lock()
+	defer loadMu.Unlock()
+
+	if id, ok, err := loadExistingFast(configDir, host); ok || err != nil {
+		return id, err
 	}
+	if err := os.MkdirAll(configDir, 0o700); err != nil {
+		return nil, err
+	}
+	var id *Identity
+	err := withIdentityLock(configDir, func() error {
+		made := strings.TrimSpace(readFile(filepath.Join(configDir, hostFile)))
+		if made != "" && host != "" && !strings.EqualFold(made, host) {
+			if err := clear(configDir); err != nil {
+				return err
+			}
+		} else if cert, err := tls.LoadX509KeyPair(
+			filepath.Join(configDir, certFile), filepath.Join(configDir, keyFile)); err == nil {
+			loaded, lerr := withLeaf(&Identity{Cert: cert, Host: made})
+			if lerr != nil {
+				return lerr
+			}
+			id = loaded
+			return nil
+		}
+		created, cerr := create(configDir, host)
+		if cerr != nil {
+			return cerr
+		}
+		id = created
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return id, nil
+}
+
+// loadExistingFast returns an already-valid identity without touching the cross-process lock file.
+// Reading the keypair before the host file matches create's write order (key, host, cert), so if
+// the cert is visible on disk the matching key and host file were already published.
+func loadExistingFast(configDir, host string) (*Identity, bool, error) {
 	cert, err := tls.LoadX509KeyPair(
 		filepath.Join(configDir, certFile), filepath.Join(configDir, keyFile))
-	if err == nil {
-		return withLeaf(&Identity{Cert: cert, Host: made})
+	if err != nil {
+		return nil, false, nil
 	}
-	return create(configDir, host)
+	made := strings.TrimSpace(readFile(filepath.Join(configDir, hostFile)))
+	if host != "" && !strings.EqualFold(made, host) {
+		return nil, false, nil
+	}
+	id, err := withLeaf(&Identity{Cert: cert, Host: made})
+	if err != nil {
+		return nil, false, err
+	}
+	return id, true, nil
+}
+
+// withIdentityLock serializes first-time key creation and host-mismatch regeneration across
+// processes, matching withTokenLock's lock-file contract.
+func withIdentityLock(configDir string, fn func() error) error {
+	lock := filepath.Join(configDir, identityLockFile)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		f, err := os.OpenFile(lock, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err == nil {
+			f.Close()
+			defer os.Remove(lock)
+			return fn()
+		}
+		if !os.IsExist(err) {
+			return fn()
+		}
+		if time.Now().After(deadline) {
+			if fi, e := os.Stat(lock); e == nil && time.Since(fi.ModTime()) > 15*time.Second {
+				os.Remove(lock)
+				continue
+			}
+			return fn()
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 // Fingerprint names this identity in the one form that is safe to compare by eye: the whole hash
@@ -132,18 +209,23 @@ func create(configDir, host string) (*Identity, error) {
 	if err := os.MkdirAll(configDir, 0o700); err != nil {
 		return nil, err
 	}
-	// 0600 on the private half, and written before the certificate: a certificate with no key
-	// beside it is loaded, fails, and regenerates, which is recoverable. The other order leaves a
-	// key nothing points at.
-	if err := os.WriteFile(filepath.Join(configDir, keyFile),
+	// Clear any partial or corrupt files before publishing a new pair so atomicfile.Write applies
+	// 0600 on the fresh private key and concurrent readers cannot pair a stale cert with a new key.
+	if err := clear(configDir); err != nil {
+		return nil, err
+	}
+	// 0600 on the private half, and published before the certificate (with hostFile in between):
+	// a certificate is the last file published, so any reader observing certFile sees a matching
+	// key and host file already atomically in place.
+	if err := atomicfile.Write(filepath.Join(configDir, keyFile),
 		pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(filepath.Join(configDir, certFile),
-		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o644); err != nil {
+	if err := atomicfile.Write(filepath.Join(configDir, hostFile), []byte(host+"\n"), 0o644); err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(filepath.Join(configDir, hostFile), []byte(host+"\n"), 0o644); err != nil {
+	if err := atomicfile.Write(filepath.Join(configDir, certFile),
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o644); err != nil {
 		return nil, err
 	}
 	cert, err := tls.LoadX509KeyPair(
@@ -170,7 +252,7 @@ func withLeaf(id *Identity) (*Identity, error) {
 }
 
 func clear(configDir string) error {
-	for _, f := range []string{keyFile, certFile, hostFile} {
+	for _, f := range []string{certFile, keyFile, hostFile} {
 		if err := os.Remove(filepath.Join(configDir, f)); err != nil && !os.IsNotExist(err) {
 			return err
 		}

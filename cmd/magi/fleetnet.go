@@ -55,25 +55,56 @@ const fleetJoinPath = "/fleet/join"
 // its process.
 const fleetCrossTimeout = 30 * time.Second
 
+// syncWriter serializes writes from fleetServe's internal goroutines so callers can pass any
+// io.Writer (including an unsynchronized buffer in tests) without a data race.
+type syncWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (s *syncWriter) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.w.Write(p)
+}
+
 // fleetServe answers admitted machines until ctx ends.
+// Identity is loaded before binding the listener so callers waiting on TCP reachability never
+// observe a listener whose identity has not been initialized yet.
 func fleetServe(ctx context.Context, addr, configDir, host string, errOut io.Writer) int {
+	if errOut == nil {
+		errOut = io.Discard
+	}
+	id, err := identity.Load(configDir, host)
+	if err != nil {
+		fmt.Fprintln(errOut, "magi: no fleet identity:", err)
+		return 1
+	}
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		fmt.Fprintln(errOut, "magi:", err)
 		return 1
 	}
-	return fleetServeOn(ctx, ln, configDir, host, errOut)
+	return fleetServeWithIdentity(ctx, ln, id, configDir, host, errOut)
 }
 
 // fleetServeOn is fleetServe on a listener somebody already opened — a test's, on a port the OS
 // chose. It owns ln from here on.
 func fleetServeOn(ctx context.Context, ln net.Listener, configDir, host string, errOut io.Writer) int {
+	if errOut == nil {
+		errOut = io.Discard
+	}
 	id, err := identity.Load(configDir, host)
 	if err != nil {
 		fmt.Fprintln(errOut, "magi: no fleet identity:", err)
 		ln.Close()
 		return 1
 	}
+	return fleetServeWithIdentity(ctx, ln, id, configDir, host, errOut)
+}
+
+func fleetServeWithIdentity(ctx context.Context, ln net.Listener, id *identity.Identity, configDir, host string, errOut io.Writer) int {
+	errOut = &syncWriter{w: errOut}
 	mux := http.NewServeMux()
 	mux.HandleFunc(fleetPath, func(w http.ResponseWriter, r *http.Request) {
 		// Re-checked here, because the handshake may have let a stranger through: a join window

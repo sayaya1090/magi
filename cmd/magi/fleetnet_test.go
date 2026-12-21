@@ -9,6 +9,8 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -137,6 +139,56 @@ func freePort(t *testing.T) string {
 	return ln.Addr().String()
 }
 
+type syncBuf struct {
+	mu sync.Mutex
+	sb strings.Builder
+}
+
+func (b *syncBuf) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.sb.Write(p)
+}
+
+func (b *syncBuf) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.sb.String()
+}
+
+func startFleetDoor(t *testing.T, configDir, host string) (addr string, done <-chan struct{}, exitCode func() int, logs func() string) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	addr = freePort(t)
+	var out syncBuf
+	doneCh := make(chan struct{})
+	var code atomic.Int32
+	go func() {
+		defer close(doneCh)
+		code.Store(int32(fleetServe(ctx, addr, configDir, host, &out)))
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-doneCh
+	})
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case <-doneCh:
+			t.Fatalf("the fleet door exited early (code %d): %s", code.Load(), out.String())
+		default:
+		}
+		c, err := net.Dial("tcp", addr)
+		if err == nil {
+			c.Close()
+			return addr, doneCh, func() int { return int(code.Load()) }, out.String
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("the fleet door never came up")
+	return "", doneCh, func() int { return int(code.Load()) }, out.String
+}
+
 func waitFor(t *testing.T, addr string) {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
@@ -259,16 +311,12 @@ func TestAStrangerIsStoppedByTheHandshakeUnlessSomebodyIsInviting(t *testing.T) 
 	}
 	t.Cleanup(stop)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	addr := freePort(t)
-	go fleetServe(ctx, addr, server, "buildbox", &strings.Builder{})
-	waitFor(t, addr)
-
 	serverID, err := identity.Load(server, "buildbox")
 	if err != nil {
 		t.Fatal(err)
 	}
+	addr, done, exitCode, logs := startFleetDoor(t, server, "buildbox")
+
 	if _, err := identity.Load(caller, "laptop"); err != nil {
 		t.Fatal(err)
 	}
@@ -301,6 +349,14 @@ func TestAStrangerIsStoppedByTheHandshakeUnlessSomebodyIsInviting(t *testing.T) 
 	if strings.Contains(shut, "has not admitted you") {
 		t.Errorf("a stranger reached the route with no invitation open: %q", shut)
 	}
+	select {
+	case <-done:
+		t.Fatalf("the fleet door exited before the join window (code %d): %s", exitCode(), logs())
+	default:
+	}
+	if strings.Contains(strings.ToLower(shut), "connection refused") {
+		t.Fatalf("a stranger saw connection refused instead of a TLS handshake refusal: %q", shut)
+	}
 
 	// Somebody is inviting: the handshake must now accept an unknown certificate, so the ROUTE is
 	// what refuses — in the protocol, because by then there is a client waiting on a JSON line.
@@ -315,5 +371,42 @@ func TestAStrangerIsStoppedByTheHandshakeUnlessSomebodyIsInviting(t *testing.T) 
 	defer mu.Unlock()
 	if len(*reached) != 0 {
 		t.Errorf("a stranger reached the companion %d times", len(*reached))
+	}
+}
+
+// fleetServe loads or creates the machine's identity before opening the TCP listener, so a caller
+// that observes the port accepting connections never races with first-time identity creation.
+func TestFleetServeInitializesIdentityBeforeListening(t *testing.T) {
+	server := shortTempDir(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	addr := freePort(t)
+	var out syncBuf
+	done := make(chan struct{})
+	var code atomic.Int32
+	go func() {
+		defer close(done)
+		code.Store(int32(fleetServe(ctx, addr, server, "buildbox", &out)))
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+	waitFor(t, addr)
+	id, err := identity.Load(server, "buildbox")
+	if err != nil {
+		t.Fatalf("identity.Load after fleetServe started: %v", err)
+	}
+	select {
+	case <-done:
+		t.Fatalf("fleetServe exited unexpectedly (code %d): %s", code.Load(), out.String())
+	default:
+	}
+	cancel()
+	<-done
+	if got := code.Load(); got != 0 {
+		t.Fatalf("fleetServe exited with code %d: %s", got, out.String())
+	}
+	if !strings.Contains(out.String(), id.Fingerprint()) {
+		t.Fatalf("fleetServe banner %q did not match loaded identity %q", out.String(), id.Fingerprint())
 	}
 }

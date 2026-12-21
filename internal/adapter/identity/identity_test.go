@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/sayaya1090/magi/internal/testenv"
@@ -75,5 +76,45 @@ func TestAKeyDoesNotFollowAConfigDirectoryToAnotherMachine(t *testing.T) {
 	}
 	if theirs.Fingerprint() == mine.Fingerprint() {
 		t.Error("the second machine presents the first machine's identity")
+	}
+}
+
+// Concurrent Load calls on a fresh config directory must neither fail with a mismatched key/cert
+// pair nor return different identities to callers.
+func TestConcurrentLoadCreatesOneSharedIdentity(t *testing.T) {
+	const rounds = 10
+	const workers = 8
+	for r := 0; r < rounds; r++ {
+		dir := t.TempDir()
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		fps := make([]string, workers)
+		errs := make([]error, workers)
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				id, err := Load(dir, "buildbox")
+				if err != nil {
+					errs[idx] = err
+					return
+				}
+				fps[idx] = id.Fingerprint()
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+		var want string
+		for i := 0; i < workers; i++ {
+			if errs[i] != nil {
+				t.Fatalf("round %d worker %d: Load failed: %v", r, i, errs[i])
+			}
+			if want == "" {
+				want = fps[i]
+			} else if fps[i] != want {
+				t.Fatalf("round %d worker %d: got fingerprint %q, want %q", r, i, fps[i], want)
+			}
+		}
 	}
 }
