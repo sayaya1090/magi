@@ -165,7 +165,8 @@ end
 local function embed_launch_pull(rt, arch, url, want)
   embed_close_pipe()
   local cur = magi.exec(rt, { "inspect", "--format", "{{.Config.Image}}", EMBED_CONTAINER }, { timeout = "5s" })
-  if embed_is_tei(cur and cur.code == 0 and cur.stdout or embed_setting("embed_image")) then
+  local cur_img = cur and cur.code == 0 and (cur.stdout or ""):gsub("%s+", "") or ""
+  if embed_is_tei(cur_img ~= "" and cur_img or embed_setting("embed_image")) then
     -- TEI 는 기동 인자로 모델을 받는다. 이 주소의 서버가 TEI 가 아니라는 뜻이므로 받을 곳이 없다.
     embed_bg.stage = nil
     embed_state = { url = url, why = want .. " 모델이 없습니다 (이 주소의 서버는 임베딩 컨테이너가 아닙니다)" }

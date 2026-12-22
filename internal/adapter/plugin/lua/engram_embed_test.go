@@ -130,6 +130,22 @@ case "$1" in
     exit 1
     ;;
   run)
+    shift
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --name|-p|-v)
+          shift
+          [ $# -gt 0 ] && shift
+          ;;
+        -*)
+          shift
+          ;;
+        *)
+          printf '%s\n' "$1" > "` + stateDir + `/image"
+          break
+          ;;
+      esac
+    done
     touch "` + stateDir + `/container_running"
     echo "fake-container-id"
     exit 0
@@ -377,17 +393,15 @@ func TestEngramAmd64WithTheOldRecordedImage(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(src, "init.lua")); err != nil {
 		t.Skip("bundled engram plugin not present")
 	}
-	start := func(t *testing.T, leftover bool, want string) string {
+	start := func(t *testing.T, seed map[string]string, want string) (string, string, string) {
 		t.Helper()
 		binDir := t.TempDir()
 		stateDir := t.TempDir()
 		logPath := writeFakeDocker(t, binDir, stateDir, "amd64")
 		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-		if leftover {
-			for name, body := range map[string]string{"container_running": "", "image": "docker.io/ollama/ollama:latest\n"} {
-				if err := os.WriteFile(filepath.Join(stateDir, name), []byte(body), 0o600); err != nil {
-					t.Fatal(err)
-				}
+		for name, body := range seed {
+			if err := os.WriteFile(filepath.Join(stateDir, name), []byte(body), 0o600); err != nil {
+				t.Fatal(err)
 			}
 		}
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -420,11 +434,13 @@ func TestEngramAmd64WithTheOldRecordedImage(t *testing.T) {
 			t.Fatalf("load engram: %v", err)
 		}
 		h.FireEvent("startup")
-		var logText string
+		var logText, statusOut string
 		for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(25 * time.Millisecond) {
-			if _, err := h.DispatchCommand("/engram-embed", []string{"status"}); err == nil {
+			_, err := h.DispatchCommand("/engram-embed", []string{"status"})
+			if err == nil {
 				t.Fatal("status answered nothing")
 			}
+			statusOut = err.Error()
 			b, err := os.ReadFile(logPath)
 			if err != nil {
 				t.Fatal(err)
@@ -433,16 +449,32 @@ func TestEngramAmd64WithTheOldRecordedImage(t *testing.T) {
 				break
 			}
 		}
-		return logText
+		return logText, statusOut, stateDir
 	}
 	t.Run("no container starts TEI", func(t *testing.T) {
-		log := start(t, false, "run -d")
-		if !strings.Contains(log, "text-embeddings-inference") || strings.Contains(log, "ollama") {
+		log, status, stateDir := start(t, nil, "inspect --format {{.Config.Image}}")
+		if !strings.Contains(log, "run -d") || !strings.Contains(log, "text-embeddings-inference") || !strings.Contains(log, "inspect --format {{.Config.Image}}") || strings.Contains(log, "ollama") {
 			t.Errorf("want TEI and no ollama:\n%s", log)
+		}
+		if !strings.Contains(status, "임베딩 컨테이너가 아닙니다") {
+			t.Errorf("want TEI non-pull status after run completes, got %q\n%s", status, log)
+		}
+		imgBytes, err := os.ReadFile(filepath.Join(stateDir, "image"))
+		if err != nil || !strings.Contains(string(imgBytes), "text-embeddings-inference") {
+			t.Errorf("fake docker run should record TEI image, got %q (err=%v)", strings.TrimSpace(string(imgBytes)), err)
+		}
+	})
+	t.Run("empty inspect image falls back to recorded TEI image", func(t *testing.T) {
+		log, status, _ := start(t, map[string]string{"container_running": ""}, "inspect --format {{.Config.Image}}")
+		if !strings.Contains(log, "inspect --format {{.Config.Image}}") || strings.Contains(log, "ollama") {
+			t.Errorf("empty inspect stdout should fall back to TEI without ollama pull:\n%s", log)
+		}
+		if !strings.Contains(status, "임베딩 컨테이너가 아닙니다") {
+			t.Errorf("want TEI non-pull status when inspect returns empty stdout, got %q\n%s", status, log)
 		}
 	})
 	t.Run("leftover ollama still pulls", func(t *testing.T) {
-		log := start(t, true, "ollama pull")
+		log, _, _ := start(t, map[string]string{"container_running": "", "image": "docker.io/ollama/ollama:latest\n"}, "ollama pull")
 		if !strings.Contains(log, "ollama pull bge-m3") {
 			t.Errorf("the leftover container should fetch the model:\n%s", log)
 		}
