@@ -86,14 +86,24 @@ func TestBatchedReviewWindow(t *testing.T) {
 	})
 }
 
-func TestBatchedReviewHintIsTransient(t *testing.T) {
+func TestBatchedReviewHintStaleOnlyOnUserPrompt(t *testing.T) {
 	b := reviewBatch{task: "goal", hint: "hint", seq: 3}
 	if b.take("goal", nil) != "hint" || b.take("goal", nil) != "" {
 		t.Fatal("hint must be consumed once")
 	}
+	// System notes (including a prior council progress note or arrival note) must not
+	// invalidate a queued observation.
+	b.hint = "still-fresh"
+	if got := b.take("goal", []event.Event{
+		{Seq: 4, Type: event.TypePromptSubmitted, Actor: event.Actor{Kind: event.ActorSystem, ID: "council"}},
+		{Seq: 5, Type: event.TypePromptSubmitted, Actor: event.Actor{Kind: event.ActorSystem, ID: "arrivals"}},
+	}); got != "still-fresh" {
+		t.Fatalf("system note invalidated hint: got %q, want %q", got, "still-fresh")
+	}
+	// A new user prompt after b.seq invalidates the observation.
 	b.hint = "obsolete"
-	if b.take("goal", []event.Event{{Seq: 4, Type: event.TypePromptSubmitted}}) != "" {
-		t.Fatal("stale hint")
+	if b.take("goal", []event.Event{{Seq: 4, Type: event.TypePromptSubmitted, Actor: event.Actor{Kind: event.ActorUser, ID: "cli"}}}) != "" {
+		t.Fatal("stale hint after user prompt")
 	}
 }
 

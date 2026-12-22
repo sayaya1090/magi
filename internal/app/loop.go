@@ -1105,6 +1105,13 @@ func (a *App) buildStepRequest(ctx context.Context, tc turnCtx, evs []event.Even
 			evs = a.rereadWithoutUnscannedSteers(ctx, sid, scanned)
 		}
 	}
+	if tc.progressHint != "" {
+		if err := a.appendPromptText(ctx, sid, event.Actor{Kind: event.ActorSystem, ID: "council"}, tc.progressHint); err == nil {
+			evs = a.rereadWithoutUnscannedSteers(ctx, sid, scanned)
+		} else {
+			log.Printf("magi: recording a note from council in %s: %v", sid, err)
+		}
+	}
 	sys := a.stepSystemFor(sid, agent, s.Workdir, a.liveEvents(sid, evs), available, tc.depth)
 
 	// Unfiltered reconstruction of the whole log, built ONCE per step and shared by the
