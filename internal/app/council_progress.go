@@ -190,7 +190,9 @@ func (r *progressReview) check(ctx context.Context, a *App, s session.Session, e
 		}
 	}
 	r.alerted = advice != ""
-	// Only operational counters go to live telemetry. Neither reply nor question is persisted.
+	// Only operational counters go to live telemetry. A delivered observation is persisted
+	// as an ActorSystem council note by buildStepRequest; review prompts and non-advisory
+	// replies stay out of the session log and councilPrefix.
 	data, _ := json.Marshal(event.ToolProgressData{Name: "council_progress", Text: fmt.Sprintf("status=%s delivered=%t ms=%d history=count bytes=%d results=%d", status, r.alerted, time.Since(start).Milliseconds(), size, len(fresh))})
 	a.publishTransient(s.ID, event.TypeToolProgress, event.Actor{Kind: event.ActorSystem, ID: "council_progress"}, data)
 	return advice

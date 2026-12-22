@@ -36,7 +36,11 @@ func (b *reviewBatch) take(task string, evs []event.Event) string {
 	}
 	for i := len(evs) - 1; i >= 0 && evs[i].Seq > b.seq; i-- {
 		switch evs[i].Type {
-		case event.TypePromptSubmitted, event.TypeTurnFinished, event.TypeCouncilConvened, event.TypeCouncilDecided:
+		case event.TypePromptSubmitted:
+			if evs[i].Actor.Kind == event.ActorUser {
+				return ""
+			}
+		case event.TypeTurnFinished, event.TypeCouncilConvened, event.TypeCouncilDecided:
 			return ""
 		}
 	}
