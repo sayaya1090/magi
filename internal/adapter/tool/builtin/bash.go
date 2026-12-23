@@ -33,7 +33,8 @@ const (
 
 type bashArgs struct {
 	Command    string   `json:"command"`
-	Timeout    FlexInt  `json:"timeout"`    // FOREGROUND seconds only (default 120, max 600). Ignored with background=true; it does not stop a background job.; tolerant parse (FlexInt)
+	Timeout    FlexInt  `json:"timeout"` // FOREGROUND seconds only (default 120, max 600). Ignored with background=true; it does not stop a background job.; tolerant parse (FlexInt)
+	Lifecycle  string   `json:"lifecycle"`
 	Background FlexBool `json:"background"` // run detached; returns an id to poll/kill
 	Pty        FlexBool `json:"pty"`        // with background: attach a real terminal (ssh/serial/curses)
 }
@@ -49,16 +50,19 @@ type bashArgs struct {
 func (Bash) Name() string              { return "bash" }
 func (Bash) ObservesProcessExit() bool { return true }
 func (Bash) Description() string {
-	return "Run a shell command in workdir; returns stdout/stderr and exit code (never mask failures with '|| true'; run build/test checks directly without piping to tail/head). Fresh shell per call (cd never changes file-tool root). Start servers with background=true and verify in a separate foreground call; wait on jobs with wait_for{job:ID} instead of polling bash_output."
+	return "Run a shell command in workdir; returns stdout/stderr and exit code (never mask failures with '|| true'; run build/test checks directly without piping to tail/head). Fresh shell per call (cd never changes file-tool root). For services that must stay running use background=true with lifecycle=service and verify readiness in a separate foreground call; wait on jobs with wait_for{job:ID} instead of polling bash_output."
 }
 func (Bash) Schema() json.RawMessage {
-	return json.RawMessage(`{"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"integer","description":"foreground seconds (default 120, max 600; ignored when background=true)"},"background":{"type":"boolean","description":"run detached; returns id for bash_output/bash_input/bash_kill/wait_for"},"pty":{"type":"boolean","description":"with background: allocate PTY for ssh/curses/prompts"}},"required":["command"]}`)
+	return json.RawMessage(`{"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"integer","description":"foreground seconds (default 120, max 600; ignored when background=true)"},"background":{"type":"boolean","description":"run detached; returns id for bash_output/bash_input/bash_kill/wait_for"},"lifecycle":{"type":"string","enum":["job","service"],"description":"Background only. job (default) waits for exit before final review. service allows review while running. Never use for finite work such as builds or tests."},"pty":{"type":"boolean","description":"with background: allocate PTY for ssh/curses/prompts"}},"required":["command"]}`)
 }
 
 func (Bash) Execute(ctx context.Context, raw json.RawMessage, env port.ToolEnv) (session.ToolResult, error) {
 	var a bashArgs
 	if err := json.Unmarshal(raw, &a); err != nil {
 		return errResult("", "invalid arguments: "+err.Error()), nil
+	}
+	if a.Lifecycle != "" && (!bool(a.Background) || (a.Lifecycle != "job" && a.Lifecycle != "service")) {
+		return errResult("", "lifecycle must be job or service and requires background=true"), nil
 	}
 	if strings.TrimSpace(a.Command) == "" {
 		return errResult("", "command is required"), nil
@@ -89,6 +93,9 @@ func (Bash) Execute(ctx context.Context, raw json.RawMessage, env port.ToolEnv) 
 			return errResult("", "failed to start background command: "+err.Error()), nil
 		}
 		msg := fmt.Sprintf("started background command %s — wait for completion with wait_for{job:%q} (default 300s); read output with bash_output{id:%q}, stop with bash_kill{id:%q}", p.id, p.id, p.id, p.id)
+		if a.Lifecycle == "service" {
+			msg = fmt.Sprintf("started background command %s as a service — launch alone does not prove readiness. Verify behavior in a foreground call before final review. Inspect with bash_output{id:%q}, stop with bash_kill{id:%q}.", p.id, p.id, p.id)
+		}
 		if stripped {
 			msg += " (note: dropped a redundant `&`/`nohup` — background=true already keeps it running as this job; poll bash_output to see it stay up)"
 		} else if detachIndex(cmd) >= 0 {
@@ -142,6 +149,7 @@ func (Bash) Execute(ctx context.Context, raw json.RawMessage, env port.ToolEnv) 
 		result := okText("", msg)
 		result.Background = true
 		result.BackgroundJobID = p.id
+		result.BackgroundService = a.Lifecycle == "service"
 		return result, nil
 	}
 	// `pty` is a background-only capability — this path never reads it, so a caller that asked for

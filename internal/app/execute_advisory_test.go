@@ -126,7 +126,7 @@ func TestBackgroundReconciliationDoesNotInventCompletionOrInvalidateOwnedJobs(t 
 	ctx := context.Background()
 	sid, _ := a.CreateSession(ctx, command.CreateSession{Workdir: t.TempDir()})
 	a.appendPart(ctx, sid, event.Actor{Kind: event.ActorAgent, ID: "coder"}, "bg-message", session.RoleTool, session.Part{ID: "bg-result", Kind: session.PartToolResult, ToolResult: &session.ToolResult{CallID: "orphan", Background: true, Content: json.RawMessage(`"started"`)}})
-	a.backgroundOwned = map[string]bool{string(sid) + "/orphan": true}
+	a.backgroundOwned = map[string]backgroundKind{string(sid) + "/orphan": backgroundService}
 	a.reconcileBackground(ctx, sid)
 	for _, e := range mustRead(t, a, sid) {
 		if e.Type == event.TypeToolBackground {
@@ -148,4 +148,51 @@ func TestBackgroundReconciliationDoesNotInventCompletionOrInvalidateOwnedJobs(t 
 	if count != 1 {
 		t.Fatalf("unknown facts=%d want 1", count)
 	}
+}
+
+func TestBackgroundServiceStillOwnedThroughExit(t *testing.T) {
+	a := newTestApp(t)
+	ctx := context.Background()
+	sid, err := a.CreateSession(ctx, command.CreateSession{Workdir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := a.sessionInfo(ctx, sid)
+	var live session.ToolResult
+	actor := event.Actor{Kind: event.ActorAgent, ID: "coder"}
+	a.executeToolLive(ctx, s, AgentSpec{Name: "coder"}, 0, actor, &session.ToolCall{CallID: "service", Name: "bash", Args: json.RawMessage(`{"command":"sleep 30","background":true,"lifecycle":"service"}`)}, newRunGuard(nil), "", &live)
+	if live.BackgroundJobID == "" {
+		t.Fatal("missing service handle")
+	}
+	stop := func() {
+		raw, _ := json.Marshal(map[string]string{"id": live.BackgroundJobID})
+		a.executeTool(ctx, s, AgentSpec{Name: "coder"}, 0, actor, &session.ToolCall{CallID: "stop", Name: "bash_kill", Args: raw}, newRunGuard(nil), "")
+	}
+	a.reconcileBackground(ctx, sid)
+	a.backgroundMu.Lock()
+	kind, owned := a.backgroundOwned[string(sid)+"/service"]
+	a.backgroundMu.Unlock()
+	blockers := a.blockingBackground(sid)
+	stop()
+	if !owned || kind != backgroundService || len(blockers) != 0 {
+		t.Fatal(owned, kind, blockers)
+	}
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		for _, e := range mustRead(t, a, sid) {
+			if e.Type == event.TypeToolBackground {
+				var d struct{ CallID, State string }
+				if json.Unmarshal(e.Data, &d) != nil || d.CallID != "service" || d.State != "killed" {
+					t.Fatal(string(e.Data))
+				}
+				a.backgroundMu.Lock()
+				_, owned = a.backgroundOwned[string(sid)+"/service"]
+				a.backgroundMu.Unlock()
+				if owned {
+					t.Fatal("service still registered after exit")
+				}
+				return
+			}
+		}
+	}
+	t.Fatal("missing service exit")
 }

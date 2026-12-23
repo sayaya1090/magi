@@ -68,6 +68,10 @@ func TestBatchedReviewWindow(t *testing.T) {
 		if len(c.reviews) != 0 {
 			t.Fatal("idle review")
 		}
+		// The main model is still generating when the next review returns ok.
+		w.batch.mu.Lock()
+		w.batch.task, w.batch.seq, w.batch.hint = "goal", 102, "pending blindspot"
+		w.batch.mu.Unlock()
 		add("third", false)
 		wait(210 * time.Second)
 		if len(c.reviews) != 1 {
@@ -76,6 +80,12 @@ func TestBatchedReviewWindow(t *testing.T) {
 		second := <-c.reviews
 		if !strings.HasPrefix(second.EvidencePrefix, first.EvidencePrefix) || !strings.Contains(second.EvidencePrefix, "third") || strings.Contains(second.EvidencePrefix, `"status":"ok"`) {
 			t.Fatal(second)
+		}
+		if hint, seq := w.batch.take("goal", nil); hint != "pending blindspot" || seq != 102 {
+			t.Fatalf("unread advice lost or relabeled: %q at %d", hint, seq)
+		}
+		if hint, _ := w.batch.take("goal", nil); hint != "" {
+			t.Fatal("duplicate delivery")
 		}
 		add("fourth", false)
 		cancel()
@@ -88,13 +98,14 @@ func TestBatchedReviewWindow(t *testing.T) {
 
 func TestBatchedReviewHintStaleOnlyOnUserPrompt(t *testing.T) {
 	b := reviewBatch{task: "goal", hint: "hint", seq: 3}
-	if b.take("goal", nil) != "hint" || b.take("goal", nil) != "" {
+	hint, seq := b.take("goal", nil)
+	if next, _ := b.take("goal", nil); hint != "hint" || seq != 3 || next != "" {
 		t.Fatal("hint must be consumed once")
 	}
 	// System notes (including a prior council progress note or arrival note) must not
 	// invalidate a queued observation.
 	b.hint = "still-fresh"
-	if got := b.take("goal", []event.Event{
+	if got, _ := b.take("goal", []event.Event{
 		{Seq: 4, Type: event.TypePromptSubmitted, Actor: event.Actor{Kind: event.ActorSystem, ID: "council"}},
 		{Seq: 5, Type: event.TypePromptSubmitted, Actor: event.Actor{Kind: event.ActorSystem, ID: "arrivals"}},
 	}); got != "still-fresh" {
@@ -102,7 +113,7 @@ func TestBatchedReviewHintStaleOnlyOnUserPrompt(t *testing.T) {
 	}
 	// A new user prompt after b.seq invalidates the observation.
 	b.hint = "obsolete"
-	if b.take("goal", []event.Event{{Seq: 4, Type: event.TypePromptSubmitted, Actor: event.Actor{Kind: event.ActorUser, ID: "cli"}}}) != "" {
+	if next, _ := b.take("goal", []event.Event{{Seq: 4, Type: event.TypePromptSubmitted, Actor: event.Actor{Kind: event.ActorUser, ID: "cli"}}}); next != "" {
 		t.Fatal("stale hint after user prompt")
 	}
 }

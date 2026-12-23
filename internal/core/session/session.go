@@ -148,11 +148,12 @@ type ToolCall struct {
 // ToolResult is the outcome of executing a ToolCall.
 type ToolResult struct {
 	// Background means the call launched work; success is confirmed by a later tool.background fact.
-	Background      bool            `json:"background,omitempty"`
-	JobOutcome      string          `json:"-"` // live completion only: succeeded, failed, or pending
-	BackgroundJobID string          `json:"-"` // issued by the local job registry, used only by the live observer
-	CallID          string          `json:"callId"`
-	Content         json.RawMessage `json:"content"`
+	Background        bool            `json:"background,omitempty"`
+	JobOutcome        string          `json:"-"` // live completion only: succeeded, failed, or pending
+	BackgroundService bool            `json:"-"` // local lifecycle for the live completion gate
+	BackgroundJobID   string          `json:"-"` // issued by the local job registry, used only by the live observer
+	CallID            string          `json:"callId"`
+	Content           json.RawMessage `json:"content"`
 	// ContentSHA256 records the hex SHA-256 digest of the full pre-cap tool output
 	// when capToolResult truncated Content before persisting it. Empty when Content
 	// already holds the complete output.

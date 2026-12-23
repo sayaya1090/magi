@@ -248,7 +248,7 @@ func (a *App) reconcileBackground(ctx context.Context, sid session.SessionID) {
 		}
 	}
 	for call := range pending {
-		if a.backgroundOwned[string(sid)+"/"+call] {
+		if _, owned := a.backgroundOwned[string(sid)+"/"+call]; owned {
 			continue
 		}
 		data, _ := json.Marshal(map[string]any{"callId": call, "state": "unknown"})

@@ -27,11 +27,11 @@ func TestProgressReviewReusesPrefixWithoutPollution(t *testing.T) {
 		t.Fatal(len(p.reqs))
 	}
 	q := p.reqs[0]
-	if q.MaxOutputTokens != 8192 || q.System != p.prepared[0].System || q.CachePrefix != r.EvidencePrefix || !strings.HasPrefix(q.Messages[0].Parts[0].Text, r.EvidencePrefix) {
+	if q.MaxOutputTokens != 4096 || q.System != p.prepared[0].System || q.CachePrefix != r.EvidencePrefix || !strings.HasPrefix(q.Messages[0].Parts[0].Text, r.EvidencePrefix) {
 		t.Fatal(q)
 	}
 	prompt := q.Messages[0].Parts[0].Text
-	if !strings.Contains(prompt, "Keep reasoning brief") || strings.Contains(prompt, "FINAL_") || strings.Contains(prompt, "DECLARED") || !strings.Contains(prompt, "Melchior / direction:") || !strings.Contains(prompt, "Balthasar / alternative:") || !strings.Contains(prompt, "Casper / blindspot:") || !strings.Contains(prompt, "Never grade completeness") {
+	if !strings.Contains(prompt, "counterevidence") || !strings.Contains(prompt, "initial state and environment") || !strings.Contains(prompt, "Keep reasoning brief") || strings.Contains(prompt, "FINAL_") || strings.Contains(prompt, "DECLARED") || !strings.Contains(prompt, "Melchior / direction:") || !strings.Contains(prompt, "Balthasar / blindspot:") || !strings.Contains(prompt, "Casper / alternative:") || !strings.Contains(prompt, "Never grade completeness") {
 		t.Fatal(prompt)
 	}
 	r.EvidencePrefix += " B"

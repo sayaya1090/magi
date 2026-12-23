@@ -31,11 +31,21 @@ type stepResponse struct {
 func (a *App) generateStep(ctx context.Context, tc turnCtx, agent AgentSpec, agentActor event.Actor,
 	evs []event.Event, step, cumOut int) (stepResponse, error) {
 	sid := tc.s.ID
+	// Count against the canonical snapshot before projection or a compaction retry.
+	var additional int
+	if tc.progressHint != "" && tc.progressSeq > 0 {
+		for _, e := range evs {
+			if e.Seq > tc.progressSeq && e.Type == event.TypeToolStarted {
+				additional++
+			}
+		}
+		tc.progressHint += fmt.Sprintf("\nReviewed through event #%d. Subsequent tool starts: %d. Check newer evidence and ignore this observation if resolved or obsolete.", tc.progressSeq, additional)
+	}
 	req, evs := a.buildStepRequest(ctx, tc, evs, step, cumOut)
-	// buildStepRequest already persisted any interim council observation as an ActorSystem note
-	// (reconstructed as RoleSystem). Clear it here so overflow-compaction retries do not record it twice.
+	// Persist once via buildStepRequest. Only count requests that carry the note.
+	hint := tc.progressHint
 	tc.progressHint = ""
-
+	delivered := false
 	var stepStart time.Time // set per attempt below, so a stalled retry does not bias the meter
 	var res streamStep
 	var msgID, textPartID, reasonPartID string
@@ -148,6 +158,10 @@ func (a *App) generateStep(ctx context.Context, tc turnCtx, agent AgentSpec, age
 			streamCancel()
 			return stepResponse{}, fmt.Errorf("this magi has no model backend configured, so there is nothing to run this turn on")
 		}
+		delivered = carriesCouncilNote(req.Messages, hint)
+		if delivered {
+			a.auditReview(sid, reviewRecord{Phase: "request", Seq: tc.progressSeq, Step: step, AdditionalStarts: &additional})
+		}
 		stream, err := prov.StreamChat(streamCtx, req)
 		if err != nil {
 			a.leaveGen(sid)
@@ -223,6 +237,13 @@ func (a *App) generateStep(ctx context.Context, tc turnCtx, agent AgentSpec, age
 				"the backend stayed silent before its first token on every attempt")
 		}
 		break
+	}
+	if delivered {
+		r := reviewRecord{Phase: "response", Seq: tc.progressSeq, Step: step, Message: msgID}
+		for _, c := range res.toolCalls {
+			r.Tools = append(r.Tools, c.Name)
+		}
+		a.auditReview(sid, r)
 	}
 	return stepResponse{res: res, msgID: msgID, textPartID: textPartID, reasonPartID: reasonPartID,
 		start: stepStart, evs: evs}, nil

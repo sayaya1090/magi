@@ -333,6 +333,7 @@ func (ts *turnState) allowAtFinish(names ...string) {
 // mutations propagate; the rest are read-only per turn.
 type turnCtx struct {
 	progressHint string
+	progressSeq  int64
 	s            session.Session
 	agent        AgentSpec
 	depth        int
@@ -552,9 +553,13 @@ func (a *App) runLoop(ctx context.Context, s session.Session, agent AgentSpec, d
 		stepCtx := tc
 		if step > 0 && depth == 0 && !a.cfg.Workflow && !ts.declared && !agent.isolated() {
 			if preparation != nil && preparation.batch != nil {
-				stepCtx.progressHint = preparation.batch.take(turnTask, evs)
+				stepCtx.progressHint, stepCtx.progressSeq = preparation.batch.take(turnTask, evs)
+				if stepCtx.progressSeq != 0 && stepCtx.progressHint == "" {
+					a.auditReview(sid, reviewRecord{Phase: "discard", Seq: stepCtx.progressSeq, Status: "stale"})
+				}
 			} else {
 				stepCtx.progressHint = progress.check(ctx, a, s, evs, turnTask, preparation)
+				stepCtx.progressSeq = progress.last
 			}
 		}
 		sr, gerr := a.generateStep(ctx, stepCtx, agent, agentActor, evs, step, cumOut)

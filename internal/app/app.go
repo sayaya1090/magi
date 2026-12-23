@@ -37,7 +37,7 @@ type App struct {
 	profileLast         atomic.Int64
 	backgroundAuthority atomic.Bool
 	backgroundMu        sync.Mutex
-	backgroundOwned     map[string]bool
+	backgroundOwned     map[string]backgroundKind
 	backgroundCancels   map[session.SessionID]map[string]context.CancelFunc // guarded by mu
 
 	// subJobs is the register the pane strip polls for running children — see subagent_jobs.go.

@@ -209,7 +209,7 @@ func backgroundTailNote(exit int, command string, sid session.SessionID) string 
 	}
 	if dup {
 		return "[note: `" + prog + "` was ALREADY started in the background with `&` " +
-			since.Round(time.Second).String() + " ago in this session, and a `&` detach leaves no job entry — magi cannot see whether it finished, and the exit above does not say either. Launching another copy may race one still in flight (lock contention, a duplicate server that squats the port so callers hit the STALE copy). Don't stack another: for a server, free the port first with port_owner{port:N,kill:true} then start ONE with background=true (poll bash_output); for a one-shot job, wait for the first with wait_for.]"
+			since.Round(time.Second).String() + " ago in this session, and a `&` detach leaves no job entry — magi cannot see whether it finished, and the exit above does not say either. Launching another copy may race one still in flight (lock contention, a duplicate server that squats the port so callers hit the STALE copy). Don't stack another: for a server, free the port first with port_owner{port:N,kill:true} then start ONE with background=true and lifecycle=service (verify readiness); for a one-shot job, wait for the first with wait_for.]"
 	}
 	return "[note: this command detached work with `&` — the exit above belongs to whatever ran in the FOREGROUND, so it says nothing about the detached part, which magi has no job entry, exit, or per-stage status for. Poll it (background=true + bash_output) or wait for it (wait_for) instead of assuming it finished or launching it again.]"
 }

@@ -7,15 +7,22 @@ import (
 	"github.com/sayaya1090/magi/internal/core/session"
 )
 
-// runningBackground lists the calls whose background jobs this conversation started and that have
-// not finished yet (backgroundOwned is cleared when a job's completion is observed).
-func (a *App) runningBackground(sid session.SessionID) []string {
+type backgroundKind uint8
+
+const (
+	backgroundJob backgroundKind = iota
+	backgroundService
+)
+
+// Only finite work blocks a verdict. Keep services owned until exit so
+// reconciliation, cleanup and exit notifications still see the live process.
+func (a *App) blockingBackground(sid session.SessionID) []string {
 	prefix := string(sid) + "/"
 	a.backgroundMu.Lock()
 	defer a.backgroundMu.Unlock()
 	var ids []string
-	for k := range a.backgroundOwned {
-		if strings.HasPrefix(k, prefix) {
+	for k, kind := range a.backgroundOwned {
+		if kind != backgroundService && strings.HasPrefix(k, prefix) {
 			ids = append(ids, strings.TrimPrefix(k, prefix))
 		}
 	}

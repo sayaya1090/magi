@@ -50,7 +50,7 @@ func TestCouncilWirePrefix(t *testing.T) {
 		if len(v.Messages) != 2 || v.Messages[0].Role != "system" || len(v.Messages[1].Content) != 2 {
 			t.Fatal(string(raw))
 		}
-		if v.MaxTokens != 8192 || v.Effort != "low" || v.Messages[0].Content[0].Text != cacheSystem || v.Messages[1].Content[0].Text != e || !strings.Contains(v.Messages[1].Content[1].Text, "PRIVATE_GOAL") {
+		if v.MaxTokens != 4096 || v.Effort != "low" || v.Messages[0].Content[0].Text != cacheSystem || v.Messages[1].Content[0].Text != e || !strings.Contains(v.Messages[1].Content[1].Text, "PRIVATE_GOAL") {
 			t.Fatal("review settings or prefix changed on the wire", string(raw))
 		}
 	}

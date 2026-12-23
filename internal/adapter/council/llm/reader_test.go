@@ -82,3 +82,24 @@ func TestCouncilReaderPrivatePanelAndBudget(t *testing.T) {
 		})
 	}
 }
+
+func TestProgressReaderSingleLookup(t *testing.T) {
+	for _, n := range []int{1, 2} {
+		p := &readerProvider{}
+		for _, id := range []string{"a", "b"}[:n] {
+			p.events = append(p.events, port.ProviderEvent{Type: port.ProviderToolCall, ToolCall: &session.ToolCall{Name: "glob", CallID: id, Args: json.RawMessage("{}")}})
+		}
+		p.events = append(p.events, port.ProviderEvent{Type: port.ProviderFinish, FinishReason: "tool_calls"})
+		p.reply = func(int) string { return `{"status":"ok"}` }
+		used := 0
+		r := &port.CouncilReader{Tools: []port.ToolSpec{{Name: "glob"}}, Remaining: func() int { return 3 - used }, Execute: func(ctx context.Context, c session.ToolCall) session.ToolResult {
+			used++
+			return session.ToolResult{CallID: c.CallID, Content: json.RawMessage(`"file"`)}
+		}}
+		c := New(func(string) port.LLMProvider { return p }, "m")
+		_, err := c.ReviewProgress(context.Background(), port.DeliberationRequest{Reader: r, Members: council.DefaultMembers(), EvidencePrefix: "journal"})
+		if n == 1 && (err != nil || used != 1 || len(p.reqs) != 2) || n == 2 && (err == nil || used != 0) {
+			t.Fatal(n, used, err)
+		}
+	}
+}

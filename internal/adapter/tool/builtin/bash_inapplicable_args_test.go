@@ -97,3 +97,12 @@ func TestBashSaysWhichArgumentItDidNotApply(t *testing.T) {
 		t.Errorf("a granted pty says so:\n%s", out)
 	}
 }
+
+func TestBashRejectsInvalidLifecycleBeforeLaunch(t *testing.T) {
+	for _, raw := range []string{`{"command":"exit 0","lifecycle":"service"}`, `{"command":"exit 0","background":true,"lifecycle":"unknown"}`} {
+		res, err := Bash{}.Execute(context.Background(), json.RawMessage(raw), port.ToolEnv{Workdir: t.TempDir()})
+		if err != nil || !res.IsError || res.Background || !strings.Contains(string(res.Content), "lifecycle") {
+			t.Fatal(err, string(res.Content))
+		}
+	}
+}

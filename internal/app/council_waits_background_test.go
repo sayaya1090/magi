@@ -28,9 +28,11 @@ func TestTheCouncilWaitsForRunningBackgroundWork(t *testing.T) {
 		session.Part{Kind: session.PartToolCall, ToolCall: &session.ToolCall{CallID: "c_bg", Name: "bash"}})
 	a.backgroundMu.Lock()
 	if a.backgroundOwned == nil {
-		a.backgroundOwned = map[string]bool{}
+		a.backgroundOwned = map[string]backgroundKind{}
 	}
-	a.backgroundOwned[string(sid)+"/c_bg"] = true
+	a.backgroundOwned[string(sid)+"/c_bg"] = backgroundJob
+	a.backgroundOwned[string(sid)+"/svc"] = backgroundService
+	a.backgroundOwned["other/c_bg"] = backgroundJob
 	a.backgroundMu.Unlock()
 	s := a.sessionInfo(ctx, sid)
 
@@ -38,7 +40,7 @@ func TestTheCouncilWaitsForRunningBackgroundWork(t *testing.T) {
 	if err != nil || spy.called {
 		t.Fatalf("the council convened over work still running: called=%v err=%v", spy.called, err)
 	}
-	if !strings.Contains(out, "c_bg") || !strings.Contains(out, "background job finished") {
+	if strings.Contains(out, "svc") || !strings.Contains(out, "c_bg") || !strings.Contains(out, "background job finished") {
 		t.Errorf("the agent must be told what is running and where to declare: %s", out)
 	}
 	control := a.takeTurnControl(sid)
@@ -56,10 +58,15 @@ func TestTheCouncilWaitsForRunningBackgroundWork(t *testing.T) {
 		t.Errorf("the quiet turn must end waiting on the background work: %q", ts.unverifiedReason)
 	}
 
-	// The job finished: the next declaration is judged as always.
+	// The finite job finished. The service remains live through the vote.
 	a.backgroundMu.Lock()
 	delete(a.backgroundOwned, string(sid)+"/c_bg")
 	a.backgroundMu.Unlock()
+	ts = &turnState{}
+	a.requireFinishDeclaration(ctx, tc, true, "", ts)
+	if strings.Contains(ts.unverifiedReason, "background") {
+		t.Fatal("service blocked quiet-turn declaration")
+	}
 	if _, err := a.councilToolAdvice(ctx, s, nil, 0, "", true, true, nil); err != nil || !spy.called {
 		t.Fatalf("with nothing running the council must convene: called=%v err=%v", spy.called, err)
 	}

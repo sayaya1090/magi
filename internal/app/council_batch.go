@@ -26,25 +26,28 @@ type reviewBatch struct {
 	seq        int64
 }
 
-func (b *reviewBatch) take(task string, evs []event.Event) string {
+func (b *reviewBatch) take(task string, evs []event.Event) (string, int64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	hint := b.hint
 	b.hint = ""
-	if hint == "" || b.task != task {
-		return ""
+	if hint == "" {
+		return "", 0
+	}
+	if b.task != task {
+		return "", b.seq
 	}
 	for i := len(evs) - 1; i >= 0 && evs[i].Seq > b.seq; i-- {
 		switch evs[i].Type {
 		case event.TypePromptSubmitted:
 			if evs[i].Actor.Kind == event.ActorUser {
-				return ""
+				return "", b.seq
 			}
 		case event.TypeTurnFinished, event.TypeCouncilConvened, event.TypeCouncilDecided:
-			return ""
+			return "", b.seq
 		}
 	}
-	return hint
+	return hint, b.seq
 }
 
 func (b *reviewBatch) notify() {
@@ -100,6 +103,18 @@ func (b *reviewBatch) wait(ctx context.Context, anchor time.Time) (string, bool)
 }
 
 func (b *reviewBatch) run(ctx context.Context, a *App, s session.Session) {
+	discard := func(seq int64, reason string) {
+		a.auditReview(s.ID, reviewRecord{Phase: "discard", Seq: seq, Status: reason})
+	}
+	defer func() {
+		b.mu.Lock()
+		hint, seq := b.hint, b.seq
+		b.hint = ""
+		b.mu.Unlock()
+		if hint != "" {
+			discard(seq, "closed")
+		}
+	}()
 	var last int64
 	anchor := b.started
 	mode := "batched"
@@ -142,12 +157,22 @@ func (b *reviewBatch) run(ctx context.Context, a *App, s session.Session) {
 		anchor = started
 		status, hint, size := a.reviewJournal(ctx, s, reviewer, nil, task, evs, fresh)
 		if ctx.Err() != nil {
+			if hint != "" {
+				discard(last, "cancelled")
+			}
 			return
 		}
-		// A newer assessment supersedes any unread observation.
-		b.mu.Lock()
-		b.task, b.seq, b.hint = task, last, hint
-		b.mu.Unlock()
+		// Reviews cover different fresh results. Silence on the next batch
+		// cannot retract an unread finding or advance its freshness boundary.
+		if hint != "" {
+			b.mu.Lock()
+			old, seq := b.hint, b.seq
+			b.task, b.seq, b.hint = task, last, hint
+			b.mu.Unlock()
+			if old != "" {
+				discard(seq, "superseded")
+			}
+		}
 		data, _ := json.Marshal(event.ToolProgressData{Name: "council_progress", Text: fmt.Sprintf("status=%s queued=%t ms=%d history=%s bytes=%d results=%d trigger=%s", status, hint != "", time.Since(started).Milliseconds(), mode, size, len(fresh), trigger)})
 		a.publishTransient(s.ID, event.TypeToolProgress, event.Actor{Kind: event.ActorSystem, ID: "council_progress"}, data)
 	}

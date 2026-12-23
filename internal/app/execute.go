@@ -725,9 +725,9 @@ func (a *App) executeToolLive(ctx context.Context, s session.Session, agent Agen
 		background = done
 		a.backgroundMu.Lock()
 		if a.backgroundOwned == nil {
-			a.backgroundOwned = map[string]bool{}
+			a.backgroundOwned = map[string]backgroundKind{}
 		}
-		a.backgroundOwned[string(sid)+"/"+tc.CallID] = true
+		a.backgroundOwned[string(sid)+"/"+tc.CallID] = backgroundJob
 		a.backgroundMu.Unlock()
 	}
 	var startBackground func(func(context.Context) port.BackgroundCompletion) error
@@ -924,6 +924,11 @@ func (a *App) executeToolLive(ctx context.Context, s session.Session, agent Agen
 	}
 	res.CallID = tc.CallID
 	if tc.Name == "bash" && !res.IsError && res.Background {
+		if res.BackgroundService && background != nil {
+			a.backgroundMu.Lock()
+			a.backgroundOwned[string(sid)+"/"+tc.CallID] = backgroundService
+			a.backgroundMu.Unlock()
+		}
 		a.activateTools(conversation, []string{"bash_output", "bash_input", "bash_kill", "wait_for"})
 	}
 	var producedInventory string

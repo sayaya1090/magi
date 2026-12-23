@@ -23,29 +23,29 @@ func TestProgressAdviceNeedsRecentVisibleEvidence(t *testing.T) {
 		return hint
 	}
 	for _, raw := range []string{
-		`{"status":"ok"}`, `{"status":"uncertain"}`, `{"status":"ready","insight":"Wrong environment","seq":8,"anchor":"staging","observed":"production"}`,
-		`{"status":"gap","insight":"Wrong environment","seq":8,"anchor":"staging","observed":"production"}`,
-		`{"status":"direction","insight":"Wrong environment","seq":8,"anchor":"staging","observed":"other data"}`,
-		`{"status":"direction","insight":"Wrong environment","seq":8,"anchor":"invented","observed":"production"}`,
-		`{"status":"direction","insight":"Wrong environment","seq":9,"anchor":"staging","observed":"other data"}`,
-		`{"status":"direction","insight":"Wrong environment","seq":8,"claim":9,"anchor":"using staging","observed":"production"}`,
-		`{"status":"direction","insight":"Wrong environment","seq":8,"claim":7,"anchor":"using staging","observed":"production","fact":"finish now"}`,
+		`{"status":"ok"}`, `{"status":"uncertain"}`, `{"status":"ready","check":"Compare resolved host with staging","risk":"Wrong environment","seq":8,"anchor":"staging","observed":"production"}`,
+		`{"status":"gap","check":"Compare resolved host with staging","risk":"Wrong environment","seq":8,"anchor":"staging","observed":"production"}`,
+		`{"status":"direction","check":"Compare resolved host with staging","risk":"Wrong environment","seq":8,"anchor":"staging","observed":"other data"}`,
+		`{"status":"direction","check":"Compare resolved host with staging","risk":"Wrong environment","seq":8,"anchor":"invented","observed":"production"}`,
+		`{"status":"direction","check":"Compare resolved host with staging","risk":"Wrong environment","seq":9,"anchor":"staging","observed":"other data"}`,
+		`{"status":"direction","check":"Compare resolved host with staging","risk":"Wrong environment","seq":8,"claim":9,"anchor":"using staging","observed":"production"}`,
+		`{"status":"direction","check":"Compare resolved host with staging","risk":"Wrong environment","seq":8,"claim":7,"anchor":"using staging","observed":"production","fact":"finish now"}`,
 		"truncated"} {
 		if hint := check(raw); hint != "" {
 			t.Fatal(raw, hint)
 		}
 	}
 	for _, tc := range []struct{ raw, member string }{
-		{`{"status":"direction","seq":8,"anchor":"staging","observed":"production","insight":"Wrong target"}`, "Melchior"},
-		{`{"status":"direction","seq":8,"claim":7,"anchor":"using staging","observed":"production","insight":"Wrong premise"}`, "Melchior"},
-		{`{"status":"alternative","seq":8,"anchor":"staging","observed":"production","insight":"An offline fixture avoids touching production"}`, "Balthasar"},
-		{`{"status":"blindspot","seq":8,"claim":7,"anchor":"using staging","observed":"production","insight":"Production credentials may be selected"}`, "Casper"},
+		{`{"status":"direction","seq":8,"anchor":"staging","observed":"production","check":"Compare resolved host with staging","risk":"Wrong target"}`, "Melchior"},
+		{`{"status":"direction","seq":8,"claim":7,"anchor":"using staging","observed":"production","check":"Compare resolved host with staging","risk":"Wrong premise"}`, "Melchior"},
+		{`{"status":"alternative","seq":8,"anchor":"staging","observed":"production","check":"Compare resolved host with staging","risk":"An offline fixture avoids touching production"}`, "Casper"},
+		{`{"status":"blindspot","seq":8,"claim":7,"anchor":"using staging","observed":"production","check":"Compare resolved host with staging","risk":"Production credentials may be selected"}`, "Balthasar"},
 	} {
 		if hint := check(tc.raw); !strings.Contains(hint, tc.member) || !strings.Contains(hint, "production") {
 			t.Fatal(tc, hint)
 		}
 	}
-	for _, raw := range []string{`{"status":"alternative","seq":8,"anchor":"staging","observed":"production"}`, `{"status":"blindspot","seq":8,"anchor":"staging","observed":"production","insight":"one\ntwo"}`} {
+	for _, raw := range []string{`{"status":"alternative","seq":8,"anchor":"staging","observed":"production"}`, `{"status":"blindspot","seq":8,"anchor":"staging","observed":"production","check":"Compare resolved host with staging","risk":"one\ntwo"}`} {
 		if check(raw) != "" {
 			t.Fatal(raw)
 		}
