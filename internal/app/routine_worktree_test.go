@@ -731,3 +731,65 @@ func TestWorktreeLegacyPerPathIndexCompatibility(t *testing.T) {
 		t.Fatalf("legacy write receipt leaked to worktree B: out=%q asks=%+v bad=%v", outB, asksB, badB)
 	}
 }
+
+func TestRoutineProjectMigrationAndManualSkillEdit(t *testing.T) {
+	main, wt, _ := initTempGitRepo(t)
+	data := t.TempDir()
+	legacy := port.RoutineStateDir(data, wt)
+	name := "review-project"
+	doc := routineDoc("review shared project")
+	for rel, b := range map[string][]byte{
+		"routines/" + name + "/routine.md": doc,
+		"skills/" + name + ".routine.md":   []byte("---\nsource: routine-skill\ndescription: sample\n---\nfirst body"),
+	} {
+		path := filepath.Join(legacy, rel)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, b, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := newRoutineRigInWorkdir(t, data, wt)
+	dir := filepath.Join(main, ".magi", "routines", name)
+	if b, e := os.ReadFile(filepath.Join(dir, "routine.md")); e != nil || string(b) != string(doc) {
+		t.Fatal(string(b), e)
+	}
+	if body, ok := r.a.skillBody(wt, name+".routine"); !ok || body != "first body" {
+		t.Fatal(body, ok)
+	}
+	manual := "---\nsource: routine-skill\ndescription: custom\n---\nmy edited body"
+	if err := os.WriteFile(filepath.Join(dir, "skill.md"), []byte(manual), 0600); err != nil {
+		t.Fatal(err)
+	}
+	r.fire("user_message", "text", "catalog refresh")
+	if body, ok := r.a.skillBody(wt, name+".routine"); !ok || body != "my edited body" {
+		t.Fatal(body, ok)
+	}
+	override := filepath.Join(wt, ".magi", "routines", name, "routine.md")
+	if err := os.MkdirAll(filepath.Dir(override), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(override, routineDoc("worktree only"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := r.a.skillBody(wt, name+".routine"); ok {
+		t.Fatal("shadowed skill still visible")
+	}
+	if err := os.Remove(override); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := r.a.skillBody(wt, name+".routine"); !ok {
+		t.Fatal("shared skill not restored")
+	}
+	if err := os.Remove(filepath.Join(dir, "routine.md")); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := r.a.skillBody(wt, name+".routine"); ok {
+		t.Fatal("orphan skill still visible")
+	}
+	restarted := newRoutineRigInWorkdir(t, data, main)
+	if containsStr(catalogNames(t, restarted, ""), name) {
+		t.Fatal("deleted routine resurrected")
+	}
+}

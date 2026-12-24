@@ -10,6 +10,7 @@ import (
 	"unicode"
 
 	"github.com/sayaya1090/magi/internal/port"
+	"github.com/sayaya1090/magi/internal/routinefiles"
 )
 
 // loadSkills reads markdown skills for a workdir from the global
@@ -41,14 +42,22 @@ func (a *App) loadSkills(workdir string) []port.Skill {
 	dirs = append(dirs, filepath.Join(workdir, ".magi", "skills"))
 	repoSkillsDir := ""
 	if repoDir := port.RoutineRepoDir(a.routineDataDir(), workdir); repoDir != "" {
-		repoSkillsDir = filepath.Join(repoDir, "skills")
+		repoSkillsDir = filepath.Join(repoDir, "routines")
 		dirs = append(dirs, repoSkillsDir)
 	}
 	claudeDir := filepath.Join(workdir, ".claude", "skills")
 	experienceDir := filepath.Join(workdir, ".magi", "experience", "skills")
 	learnedDir := filepath.Join(workdir, ".magi", "skills", "learned")
 
-	sig := dirSignature(append(dirs, claudeDir, learnedDir, experienceDir))
+	signatureDirs := append(dirs, claudeDir, learnedDir, experienceDir)
+	var localRoutines string
+	if repoSkillsDir != "" {
+		if wd, err := filepath.EvalSymlinks(workdir); err == nil && filepath.Join(wd, ".magi", "routines") != repoSkillsDir {
+			localRoutines = filepath.Join(wd, ".magi", "routines")
+			signatureDirs = append(signatureDirs, localRoutines)
+		}
+	}
+	sig := dirSignature(signatureDirs)
 	a.memMu.Lock()
 	if a.skillCache == nil {
 		a.skillCache = map[string][]port.Skill{}
@@ -67,17 +76,35 @@ func (a *App) loadSkills(workdir string) []port.Skill {
 			continue
 		}
 		for _, e := range entries {
-			if e.IsDir() || !strings.HasSuffix(e.Name(), ".md") {
-				continue
-			}
+			var data []byte
+			var err error
 			name := strings.TrimSuffix(e.Name(), ".md")
+			if dir == repoSkillsDir {
+				if !e.IsDir() {
+					continue
+				}
+				// A local override must never advertise the shared definition's contract.
+				if localRoutines != "" {
+					if _, err := os.Lstat(filepath.Join(localRoutines, e.Name(), "routine.md")); !os.IsNotExist(err) {
+						continue
+					}
+				}
+				store := routinefiles.Store{Project: filepath.Dir(dir)}
+				rel := "routines/" + e.Name() + "/"
+				if fi, err := os.Lstat(store.Path(rel + "routine.md")); err != nil || !fi.Mode().IsRegular() {
+					continue
+				}
+				name = e.Name() + ".routine"
+				data, err = store.Read(rel + "skill.md")
+			} else {
+				if e.IsDir() || !strings.HasSuffix(e.Name(), ".md") {
+					continue
+				}
+				data, err = os.ReadFile(filepath.Join(dir, e.Name()))
+			}
 			if seen[name] {
 				continue
 			}
-			if repoSkillsDir != "" && dir == repoSkillsDir && !strings.HasSuffix(name, ".routine") {
-				continue
-			}
-			data, err := os.ReadFile(filepath.Join(dir, e.Name()))
 			if err != nil {
 				continue
 			}
@@ -225,8 +252,14 @@ func dirSignature(dirs []string) string {
 						}
 						// An in-place SKILL.md edit bumps the FILE's mtime, not its
 						// directory's — stat it too so edits invalidate the cache.
-						if mfi, err := os.Stat(filepath.Join(d, e.Name(), "SKILL.md")); err == nil {
-							fmt.Fprintf(&b, "m%d;", mfi.ModTime().UnixNano())
+						files := []string{"SKILL.md"}
+						if filepath.Base(d) == "routines" {
+							files = []string{"skill.md", "routine.md"}
+						}
+						for _, file := range files {
+							if mfi, err := os.Lstat(filepath.Join(d, e.Name(), file)); err == nil {
+								fmt.Fprintf(&b, "m%d;", mfi.ModTime().UnixNano())
+							}
 						}
 					} else if strings.HasSuffix(e.Name(), ".md") {
 						// A FLAT skill is one file, and editing it in place bumps the file's mtime,

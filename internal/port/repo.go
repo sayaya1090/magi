@@ -14,6 +14,14 @@ import (
 // reusable across temporary worktrees. Forged .git pointers without a matching
 // reverse gitdir backlink are rejected.
 func RepositoryID(wd string) string {
+	git := repositoryGitDir(wd)
+	if git == "" {
+		return ""
+	}
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(git)))
+}
+
+func repositoryGitDir(wd string) string {
 	if strings.TrimSpace(wd) == "" {
 		return ""
 	}
@@ -68,13 +76,27 @@ func RepositoryID(wd string) string {
 	if _, err := os.Stat(filepath.Join(git, "HEAD")); err != nil {
 		return ""
 	}
-	return fmt.Sprintf("%x", sha256.Sum256([]byte(git)))
+	return git
 }
 
-// RoutineRepoDir returns the plugin-managed directory storing repository-shared
-// dummy-plug routine definitions and generated routine skills for wd, or ""
-// when dataDir is empty or wd is not a verified git repository.
+// RoutineRepoDir locates project assets in the main checkout, even when
+// called from a linked worktree. Never infer a parent for a bare repository.
 func RoutineRepoDir(dataDir, wd string) string {
+	git := repositoryGitDir(wd)
+	if dataDir == "" || filepath.Base(git) != ".git" {
+		return ""
+	}
+	root := filepath.Dir(git)
+	for _, path := range []string{git, filepath.Join(root, ".magi"), filepath.Join(root, ".magi", "routines")} {
+		if fi, err := os.Lstat(path); err == nil && !fi.IsDir() || err != nil && !os.IsNotExist(err) {
+			return ""
+		}
+	}
+	return filepath.Join(root, ".magi")
+}
+
+// RoutineStateDir holds private state and pre-migration copies, never project files.
+func RoutineStateDir(dataDir, wd string) string {
 	if dataDir == "" {
 		return ""
 	}

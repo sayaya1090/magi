@@ -100,6 +100,7 @@ func installBridge(p *plugin) {
 	L.SetField(t, "scoped_line_exists", L.NewFunction(p.bridgeScopedLineExists))
 	L.SetField(t, "with_explore_comparison", L.NewFunction(p.bridgeExploreComparison))
 	L.SetField(t, "write_file", L.NewFunction(p.bridgeWriteFile))
+	L.SetField(t, "routine_root", L.NewFunction(p.bridgeRoutineRoot))
 	L.SetField(t, "repo_read_file", L.NewFunction(p.bridgeRepoReadFile))
 	L.SetField(t, "repo_write_file", L.NewFunction(p.bridgeRepoWriteFile))
 	L.SetField(t, "repo_list_files", L.NewFunction(p.bridgeRepoListFiles))

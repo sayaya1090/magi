@@ -245,8 +245,19 @@ local function scoped_session_id(sid)
   return workdir_id():sub(1, 12) .. ":" .. tostring(sid)
 end
 
+local assets = {}
+function assets.root()
+  local wd = magi.workdir()
+  if assets.wd ~= wd or (not assets.path and repo_id()) then
+    assets.wd, assets.path, assets.main = wd, nil, false
+    if magi.routine_root then assets.path, assets.main = magi.routine_root() end
+  end
+  return assets.path
+end
+assets.root()
+
 local function can_repo_fs()
-  return repo_id() ~= nil
+  return repo_id() ~= nil and (not magi.routine_root or assets.root())
     and type(magi.repo_read_file) == "function"
     and type(magi.repo_write_file) == "function"
     and type(magi.repo_list_files) == "function"
@@ -328,9 +339,13 @@ local function load_routine(name)
   end
   local candidates = {}
   for _, path in ipairs(routine_paths(name)) do
-    candidates[#candidates + 1] = { path = path, shared = false }
+    if assets.root() and assets.main and path == rdir(name) .. "routine.md" then
+      candidates[#candidates + 1] = { path = repo_routine_path(name), shared = true }
+    else
+      candidates[#candidates + 1] = { path = path, shared = false }
+    end
   end
-  if can_repo_fs() then
+  if can_repo_fs() and not assets.main then
     candidates[#candidates + 1] = { path = repo_routine_path(name), shared = true }
   end
   for _, item in ipairs(candidates) do
@@ -1297,6 +1312,9 @@ local function save_routine(name, description, d, source, dry, draft, automatic,
     return nil, repo_routine_path(name) .. " already exists; pick another name"
   end
   local path = use_repo_store(automatic, learned_write, source) and repo_routine_path(name) or paths[1]
+  if magi.routine_root and repo_id() and not assets.root() and (automatic or learned_write or source:match("^verified ")) then
+    return nil, "repository routine directory unavailable"
+  end
   local fm = { "---", "kind: routine" }
   if draft then fm[#fm + 1] = "status: draft" end
   if automatic then fm[#fm + 1] = "status: auto-review" end
@@ -1316,13 +1334,14 @@ local function save_routine(name, description, d, source, dry, draft, automatic,
     note = usage_markdown(routine_usage(description,magi.json_decode(d.inputs),source)) .. "\n" .. note
   end
   local body = table.concat(fm, "\n") .. "\n" .. note .. "\n```lua\n" .. d.script .. "\n```\n"
-  local ok, err = write_routine_path(path, body)
+  local ok, err = write_routine_path(path, body, true)
   if not ok then return nil, "could not write " .. path .. ": " .. tostring(err) end
   local digest = magi.sha256(body)
   if automatic or learned_write or source:match("^verified ") then
     local case = {digest=digest, context=d.context, preceding=d.preceding, terms=d.terms}
     magi.store_set(context_key(name), case)
   end
+  if path:sub(1,5) == "repo:" and assets.root() then path = assets.root() .. "/" .. path:sub(6) end
   return path, nil, digest
 end
 
@@ -5493,7 +5512,7 @@ local function sync_routine_skills(listed)
   end
   if can_repo_fs() then
     for name, text in pairs(want_shared) do
-      local rel = "skills/" .. name .. ".routine.md"
+      local rel = assets.root() and ("routines/" .. name .. "/skill.md") or ("skills/" .. name .. ".routine.md")
       local previous = magi.repo_read_file(rel)
       if previous == nil then
         magi.repo_write_file(rel, text, true)
@@ -5501,12 +5520,17 @@ local function sync_routine_skills(listed)
         magi.repo_write_file(rel, text)
       end
     end
-    for _, entry in ipairs(magi.repo_list_files("skills") or {}) do
-      local name = entry:match("^([%w_%-]+)%.routine%.md$")
-      if name and not want_shared[name] then
-        local rel = "skills/" .. entry
+    -- A linked checkout can shadow a shared routine. Never let that
+    -- checkout prune the original skill based on its own local catalog.
+    for _, entry in ipairs(magi.repo_list_files("routines") or {}) do
+      local name = entry:match("^([%w_%-]+)/$")
+      if name and not want_shared[name] and not want_local[name] then
+        local rel = assets.root() and ("routines/" .. name .. "/skill.md") or ("skills/" .. name .. ".routine.md")
         local text = magi.repo_read_file(rel)
-        if is_routine_skill(text) then magi.repo_remove_file(rel, true) end
+        if is_routine_skill(text) then
+          local ok, r = pcall(load_routine, name)
+          if ok and r and r.shared then magi.repo_remove_file(rel, true) end
+        end
       end
     end
   end
@@ -6866,7 +6890,7 @@ end
           if task.protected and outcome == "regressed" then report.protected_regressions = report.protected_regressions + 1 end
           report.rows[#report.rows + 1] = { id = task.id, protected = task.protected, active = base, candidate = candidate, transition = outcome }
         end
-        local active = magi.read_file(r.path)
+        local active = read_routine_path(r.path)
         if magi.read_file(dir .. "contract.json") ~= ctext or magi.read_file(dir .. "tasks.json") ~= ttext
           or type(active) ~= "string" or magi.sha256(active) ~= r.file_sha256 then
           return "evaluation inputs or active routine changed during live comparison", true

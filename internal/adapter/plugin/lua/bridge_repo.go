@@ -1,14 +1,42 @@
 package lua
 
 import (
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/sayaya1090/magi/internal/atomicfile"
 	"github.com/sayaya1090/magi/internal/port"
+	"github.com/sayaya1090/magi/internal/routinefiles"
 	lua "github.com/yuin/gopher-lua"
 )
+
+// Only the routine plugin can publish the two known project assets. Other
+// plugin data and auxiliary files remain scoped to the private data directory.
+func (p *plugin) routineStore() routinefiles.Store {
+	if p.name != "dummy-plug" || p.host == nil {
+		return routinefiles.Store{}
+	}
+	return routinefiles.Store{Project: port.RoutineRepoDir(p.host.dataDir, p.env.Workdir), State: port.RoutineStateDir(p.host.dataDir, p.env.Workdir)}
+}
+
+func (p *plugin) bridgeRoutineRoot(L *lua.LState) int {
+	p.requireCap(L, "history")
+	s := p.routineStore()
+	if s.Project == "" || !p.perms.allowFSRead("routines") || !p.perms.allowFSRead(".magi/routines") {
+		return 0
+	}
+	if p.perms.allowFSWrite("routines") && p.perms.allowFSWrite(".magi/routines") {
+		if err := s.Migrate(); err != nil {
+			log.Printf("routine migration: %v", err)
+		}
+	}
+	L.Push(lua.LString(s.Project))
+	main, _ := filepath.EvalSymlinks(p.env.Workdir)
+	L.Push(lua.LBool(main == filepath.Dir(s.Project)))
+	return 2
+}
 
 // resolveRepo maps a relative path under routines/ or skills/ into the
 // plugin's repository-shared directory inside dataDir. It never escapes that
@@ -65,7 +93,16 @@ func (p *plugin) bridgeRepoReadFile(L *lua.LState) int {
 	if !p.perms.allowFSRead(rel) {
 		return fail(L, "permission denied: fs:read "+rel)
 	}
-	b, err := atomicfile.ReadFile(abs)
+	var b []byte
+	var err error
+	if s := p.routineStore(); s.Path(rel) != "" {
+		if !p.perms.allowFSRead(".magi/" + rel) {
+			return failPath(L, rel)
+		}
+		b, err = s.Read(rel)
+	} else {
+		b, err = atomicfile.ReadFile(abs)
+	}
 	if err != nil {
 		return fail(L, err.Error())
 	}
@@ -82,6 +119,12 @@ func (p *plugin) bridgeRepoListFiles(L *lua.LState) int {
 	}
 	if !p.perms.allowFSRead(rel) {
 		return fail(L, "permission denied: fs:read "+rel)
+	}
+	if s := p.routineStore(); s.Project != "" && rel == "routines" {
+		if !p.perms.allowFSRead(".magi/" + rel) {
+			return failPath(L, rel)
+		}
+		abs = filepath.Join(s.Project, rel)
 	}
 	ents, err := os.ReadDir(abs)
 	if err != nil {
@@ -110,6 +153,23 @@ func (p *plugin) bridgeRepoWriteFile(L *lua.LState) int {
 	if !p.perms.allowFSWrite(rel) {
 		return fail(L, "permission denied: fs:write "+rel)
 	}
+	if s := p.routineStore(); s.Path(rel) != "" {
+		if !p.perms.allowFSWrite(".magi/" + rel) {
+			return failPath(L, rel)
+		}
+		// A linked checkout may publish a new definition, never replace
+		// a main-checkout definition or a concurrent creator's changes.
+		createOnly := L.OptBool(3, false)
+		if strings.HasSuffix(rel, "/routine.md") {
+			wd, _ := filepath.EvalSymlinks(p.env.Workdir)
+			createOnly = createOnly || wd != filepath.Dir(s.Project)
+		}
+		if err := s.Write(rel, []byte(content), createOnly); err != nil {
+			return fail(L, err.Error())
+		}
+		L.Push(lua.LTrue)
+		return 1
+	}
 	if err := os.MkdirAll(filepath.Dir(abs), 0o700); err != nil {
 		return fail(L, err.Error())
 	}
@@ -135,7 +195,12 @@ func (p *plugin) bridgeRepoRemoveFile(L *lua.LState) int {
 		return fail(L, "permission denied: fs:write "+rel)
 	}
 	var err error
-	if L.OptBool(2, false) {
+	if s := p.routineStore(); s.Path(rel) != "" {
+		if !p.perms.allowFSWrite(".magi/"+rel) || !strings.HasSuffix(rel, "/skill.md") {
+			return failPath(L, rel)
+		}
+		err = s.Write(rel, nil, false)
+	} else if L.OptBool(2, false) {
 		err = os.Remove(abs)
 	} else {
 		err = os.RemoveAll(abs)
