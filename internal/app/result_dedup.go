@@ -182,11 +182,14 @@ func isFullComparableResult(r *session.ToolResult) bool {
 		if strings.HasPrefix(text, dedupRefPrefix) {
 			return false
 		}
+		if strings.HasPrefix(text, foldedStubPrefix) || strings.HasPrefix(text, "[JSON Preview:") {
+			return false
+		}
 		if strings.Contains(text, "\n[Preview ") && strings.Contains(text, "recall_context topic ") {
 			return false
 		}
 		if r.ContentSHA256 == "" {
-			if strings.Contains(text, capTruncMarker) {
+			if isCappedToolResult(r.Content) || strings.Contains(text, capTruncMarker) {
 				return false
 			}
 			if strings.HasPrefix(text, capOmitPrefix) && strings.Contains(text, capOmitCapSuffix) {

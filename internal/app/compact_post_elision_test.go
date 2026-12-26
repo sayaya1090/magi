@@ -365,14 +365,46 @@ func previewCapableRegistry() *builtin.Registry {
 }
 
 func TestMaybeCompactPostElisionPreviewedResults(t *testing.T) {
-	makePreviewBashOutput := func(n int) string {
-		return "exit 0\noutput: /tmp/run.log (120000 bytes — all of it is above)\n" + strings.Repeat("ok line\n", n)
+	makeLargeMCPJSON := func(n int) json.RawMessage {
+		items := make([]map[string]any, 0, n)
+		for i := 0; i < n; i++ {
+			items = append(items, map[string]any{
+				"seq":     i,
+				"code":    fmt.Sprintf("ITEM-%04d", i),
+				"summary": "ok payload line with steady diagnostics data",
+			})
+		}
+		b, _ := json.Marshal(map[string]any{
+			"status": "ok",
+			"items":  items,
+		})
+		return b
+	}
+	// Each digested read is between elideMinBytes (2048) and previewThreshold (4096),
+	// so used-result folding leaves them verbatim and budget-driven elision reclaims them.
+	seedElidableReads := func(t *testing.T, a *App, sid session.SessionID, ts time.Time, count int) {
+		t.Helper()
+		for i := 0; i < count; i++ {
+			id := fmt.Sprintf("old_%d", i)
+			appendTimedPart(t, a, sid, ts, "tc_"+id, session.RoleAssistant, session.Part{
+				Kind:     session.PartToolCall,
+				ToolCall: &session.ToolCall{CallID: id, Name: "read", Args: json.RawMessage(fmt.Sprintf(`{"path":"a%d.txt"}`, i))},
+			})
+			oldRaw, _ := json.Marshal(strings.Repeat("r", 3_600))
+			appendTimedPart(t, a, sid, ts, "tr_"+id, session.RoleTool, session.Part{
+				Kind:       session.PartToolResult,
+				ToolResult: &session.ToolResult{CallID: id, Content: oldRaw},
+			})
+			appendTimedPart(t, a, sid, ts, "td_"+id, session.RoleAssistant, session.Part{
+				Kind: session.PartText,
+				Text: fmt.Sprintf("read old file %d", i),
+			})
+		}
 	}
 
-	t.Run("unelided_previewed_bash_result_does_not_reinflate_post_elision", func(t *testing.T) {
+	t.Run("unelided_previewed_mcp_result_does_not_reinflate_post_elision", func(t *testing.T) {
 		llm := &usageLLM{text: "SUMMARY"}
 		reg := previewCapableRegistry()
-		// Register dummy_plug and recall_context-compatible specs by using a normal app with builtin registry.
 		// Soft budget = 12_000 on 15_000 window.
 		a, sid := postElisionApp(t, llm, 15_000, Config{CompactRatio: 0.8}, reg)
 		coldTS := time.Now().Add(-10 * time.Minute)
@@ -383,30 +415,17 @@ func TestMaybeCompactPostElisionPreviewedResults(t *testing.T) {
 				Text: strings.Repeat("k", 400),
 			})
 		}
-		// Older digested read result (~32 KB = 8000 tokens) that will be elided.
-		appendTimedPart(t, a, sid, coldTS, "tc_old", session.RoleAssistant, session.Part{
-			Kind:     session.PartToolCall,
-			ToolCall: &session.ToolCall{CallID: "old", Name: "read", Args: json.RawMessage(`{"path":"a.txt"}`)},
-		})
-		oldRaw, _ := json.Marshal(strings.Repeat("r", 40_000))
-		appendTimedPart(t, a, sid, coldTS, "tr_old", session.RoleTool, session.Part{
-			Kind:       session.PartToolResult,
-			ToolResult: &session.ToolResult{CallID: "old", Content: oldRaw},
-		})
-		appendTimedPart(t, a, sid, coldTS, "td_old", session.RoleAssistant, session.Part{
-			Kind: session.PartText,
-			Text: "read old file",
-		})
+		// Older digested read results (~36 KB = ~9000 tokens) that will be elided.
+		seedElidableReads(t, a, sid, coldTS, 10)
 
-		// Newest bash result (exempt from elision): ~80 KB raw (20K tokens raw!), but ~2.3 KB (~600 tokens) previewed.
-		appendTimedPart(t, a, sid, coldTS, "tc_bash", session.RoleAssistant, session.Part{
+		// Newest MCP JSON result (exempt from elision): ~55 KB raw (~14K tokens raw!), but ~2.5 KB (~650 tokens) previewed.
+		appendTimedPart(t, a, sid, coldTS, "tc_mcp", session.RoleAssistant, session.Part{
 			Kind:     session.PartToolCall,
-			ToolCall: &session.ToolCall{CallID: "bash_latest", Name: "bash", Args: json.RawMessage(`{"command":"go test"}`)},
+			ToolCall: &session.ToolCall{CallID: "mcp_latest", Name: "mcp__srv__inspect", Args: json.RawMessage(`{}`)},
 		})
-		bashRaw, _ := json.Marshal(makePreviewBashOutput(10_000))
-		appendTimedPart(t, a, sid, coldTS, "tr_bash", session.RoleTool, session.Part{
+		appendTimedPart(t, a, sid, coldTS, "tr_mcp", session.RoleTool, session.Part{
 			Kind:       session.PartToolResult,
-			ToolResult: &session.ToolResult{CallID: "bash_latest", Content: bashRaw},
+			ToolResult: &session.ToolResult{CallID: "mcp_latest", Content: makeLargeMCPJSON(600)},
 		})
 
 		ctx := context.Background()
@@ -418,43 +437,43 @@ func TestMaybeCompactPostElisionPreviewedResults(t *testing.T) {
 			t.Fatal("test setup: expected canPreview to be true for default toolset")
 		}
 
-		// Pre-elision with preview: fixed (~specs + sys) + kept + old (8000) + preview(bash_latest ~600) > 12_000.
-		// Post-elision with preview: old becomes stub -> total fits comfortably under 12_000.
-		// Without applying previews on postMsgs, bash_latest would count as ~20K raw tokens and trigger compaction!
+		// Pre-elision with preview: fixed (~specs + sys) + kept + old (~9000) + preview(mcp_latest ~650) > 12_000.
+		// Post-elision with preview: old becomes stubs -> total fits comfortably under 12_000.
+		// Without applying previews on postMsgs, mcp_latest would count as ~14K raw tokens and trigger compaction!
 		sys := strings.Repeat("s", 8_000)
 		if !a.maybeCompact(ctx, s, agent, event.Actor{Kind: event.ActorSystem, ID: "compact"}, evs, reconstruct(evs), sys) {
 			t.Fatal("expected elision to run")
 		}
 		after, _ := a.store.Read(ctx, sid, 0)
-		if countEventType(after, event.TypeResultElided) != 1 {
-			t.Fatalf("expected 1 elision event, got %d", countEventType(after, event.TypeResultElided))
+		if countEventType(after, event.TypeResultElided) == 0 {
+			t.Fatalf("expected elision events, got 0")
 		}
 		if countEventType(after, event.TypeCompaction) != 0 {
-			t.Fatalf("expected previewed bash result to stay compact post-elision and skip full compaction, got %d compaction(s)", countEventType(after, event.TypeCompaction))
+			t.Fatalf("expected previewed MCP result to stay compact post-elision and skip full compaction, got %d compaction(s)", countEventType(after, event.TypeCompaction))
 		}
 	})
 
-	t.Run("eliding_already_previewed_bash_result_credits_only_preview_minus_stub", func(t *testing.T) {
+	t.Run("already_folded_used_bash_result_does_not_falsely_credit_raw_bytes", func(t *testing.T) {
 		llm := &usageLLM{text: "SUMMARY"}
 		reg := previewCapableRegistry()
 		// Soft budget = 12_000 on 15_000 window.
 		a, sid := postElisionApp(t, llm, 15_000, Config{CompactRatio: 0.8}, reg)
 		coldTS := time.Now().Add(-10 * time.Minute)
 		appendTimedUserPrompt(t, a, sid, coldTS, "u0", "inspect")
-		// Kept messages + specs already > 12_000 even after eliding the ~2.3KB preview.
+		// Kept messages + specs already > 12_000 even after folding bash_old.
 		for i := 0; i < 8; i++ {
 			appendTimedPart(t, a, sid, coldTS, fmt.Sprintf("k%d", i), session.RoleAssistant, session.Part{
 				Kind: session.PartText,
 				Text: strings.Repeat("k", 6_500),
 			})
 		}
-		// Digested bash result: 80 KB raw (20K tokens), but previewed down to ~2.3 KB (~575 tokens).
-		// Eliding it only reclaims ~530 net tokens (not 20K!), so remaining context is still > 12_000.
+		// Digested bash result: 80 KB raw (20K tokens), already folded after use to ~150 bytes.
+		// Post-elision accounting must measure the folded view (not credit 20K raw tokens) and run full compaction.
 		appendTimedPart(t, a, sid, coldTS, "tc_bash", session.RoleAssistant, session.Part{
 			Kind:     session.PartToolCall,
 			ToolCall: &session.ToolCall{CallID: "bash_old", Name: "bash", Args: json.RawMessage(`{"command":"go test"}`)},
 		})
-		bashRaw, _ := json.Marshal(makePreviewBashOutput(10_000))
+		bashRaw, _ := json.Marshal("exit 0\noutput: /tmp/run.log\n" + strings.Repeat("ok line\n", 10_000))
 		appendTimedPart(t, a, sid, coldTS, "tr_bash", session.RoleTool, session.Part{
 			Kind:       session.PartToolResult,
 			ToolResult: &session.ToolResult{CallID: "bash_old", Content: bashRaw},
@@ -481,11 +500,8 @@ func TestMaybeCompactPostElisionPreviewedResults(t *testing.T) {
 			t.Fatal("expected maybeCompact to return true")
 		}
 		after, _ := a.store.Read(ctx, sid, 0)
-		if countEventType(after, event.TypeResultElided) != 1 {
-			t.Fatalf("expected 1 elision event for previewed bash output, got %d", countEventType(after, event.TypeResultElided))
-		}
 		if countEventType(after, event.TypeCompaction) != 1 {
-			t.Fatalf("eliding a previewed result only saves ~530 tokens, so full compaction must still run, got %d", countEventType(after, event.TypeCompaction))
+			t.Fatalf("used-folded result saves ~0 further tokens on elision, so full compaction must still run, got %d", countEventType(after, event.TypeCompaction))
 		}
 	})
 
@@ -501,27 +517,14 @@ func TestMaybeCompactPostElisionPreviewedResults(t *testing.T) {
 				Text: strings.Repeat("k", 400),
 			})
 		}
-		appendTimedPart(t, a, sid, coldTS, "tc_old", session.RoleAssistant, session.Part{
+		seedElidableReads(t, a, sid, coldTS, 12)
+		appendTimedPart(t, a, sid, coldTS, "tc_mcp", session.RoleAssistant, session.Part{
 			Kind:     session.PartToolCall,
-			ToolCall: &session.ToolCall{CallID: "old", Name: "read", Args: json.RawMessage(`{"path":"a.txt"}`)},
+			ToolCall: &session.ToolCall{CallID: "mcp_latest", Name: "mcp__srv__inspect", Args: json.RawMessage(`{}`)},
 		})
-		oldRaw, _ := json.Marshal(strings.Repeat("r", 44_000))
-		appendTimedPart(t, a, sid, coldTS, "tr_old", session.RoleTool, session.Part{
+		appendTimedPart(t, a, sid, coldTS, "tr_mcp", session.RoleTool, session.Part{
 			Kind:       session.PartToolResult,
-			ToolResult: &session.ToolResult{CallID: "old", Content: oldRaw},
-		})
-		appendTimedPart(t, a, sid, coldTS, "td_old", session.RoleAssistant, session.Part{
-			Kind: session.PartText,
-			Text: "read old file",
-		})
-		appendTimedPart(t, a, sid, coldTS, "tc_bash", session.RoleAssistant, session.Part{
-			Kind:     session.PartToolCall,
-			ToolCall: &session.ToolCall{CallID: "bash_latest", Name: "bash", Args: json.RawMessage(`{"command":"go test"}`)},
-		})
-		bashRaw, _ := json.Marshal(makePreviewBashOutput(10_000))
-		appendTimedPart(t, a, sid, coldTS, "tr_bash", session.RoleTool, session.Part{
-			Kind:       session.PartToolResult,
-			ToolResult: &session.ToolResult{CallID: "bash_latest", Content: bashRaw},
+			ToolResult: &session.ToolResult{CallID: "mcp_latest", Content: makeLargeMCPJSON(600)},
 		})
 
 		ctx := context.Background()
@@ -530,13 +533,13 @@ func TestMaybeCompactPostElisionPreviewedResults(t *testing.T) {
 		tc := turnCtx{s: s, agent: a.agentFor(s), actor: event.Actor{Kind: event.ActorAgent, ID: "default"}, runStart: time.Now(), guard: newRunGuard(nil)}
 		req, _ := a.buildStepRequest(ctx, tc, evs, 1, 0)
 		after, _ := a.store.Read(ctx, sid, 0)
-		if countEventType(after, event.TypeResultElided) != 1 {
-			t.Fatalf("expected 1 elision event via buildStepRequest, got %d", countEventType(after, event.TypeResultElided))
+		if countEventType(after, event.TypeResultElided) == 0 {
+			t.Fatalf("expected elision events via buildStepRequest, got 0")
 		}
 		if countEventType(after, event.TypeCompaction) != 0 {
-			t.Fatalf("expected buildStepRequest to skip full compaction when previewed bash fits post-elision, got %d", countEventType(after, event.TypeCompaction))
+			t.Fatalf("expected buildStepRequest to skip full compaction when previewed MCP fits post-elision, got %d", countEventType(after, event.TypeCompaction))
 		}
-		// Verify the assembled request carries both the elision stub and the bash preview.
+		// Verify the assembled request carries both the elision stub and the MCP JSON preview.
 		var sawStub, sawPreview bool
 		for _, m := range req.Messages {
 			for _, part := range m.Parts {
@@ -544,10 +547,10 @@ func TestMaybeCompactPostElisionPreviewedResults(t *testing.T) {
 					continue
 				}
 				content := string(part.ToolResult.Content)
-				if part.ToolResult.CallID == "old" && strings.Contains(content, "tool result elided") {
+				if strings.HasPrefix(part.ToolResult.CallID, "old_") && strings.Contains(content, "tool result elided") {
 					sawStub = true
 				}
-				if part.ToolResult.CallID == "bash_latest" && strings.Contains(content, "[Preview ") {
+				if part.ToolResult.CallID == "mcp_latest" && strings.Contains(content, "[JSON Preview:") {
 					sawPreview = true
 				}
 			}

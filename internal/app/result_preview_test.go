@@ -28,7 +28,23 @@ func TestResultPreviewAndRecall(t *testing.T) {
 	r.a.appendPart(ctx, r.sid, actor, "two", session.RoleTool, result)
 	evs, _ := r.a.store.Read(ctx, r.sid, 0)
 	tc := turnCtx{s: r.s, agent: AgentSpec{Name: "main"}, runStart: time.Now(), guard: newRunGuard(nil)}
-	req, _ := r.a.buildStepRequest(ctx, tc, evs, 1, 0)
+	// Before used (no following assistant message), the model sees the full output.
+	reqBefore, _ := r.a.buildStepRequest(ctx, tc, evs, 1, 0)
+	var unread string
+	for _, m := range reqBefore.Messages {
+		for _, p := range m.Parts {
+			if x := p.ToolResult; x != nil {
+				json.Unmarshal(x.Content, &unread)
+			}
+		}
+	}
+	if unread != body {
+		t.Fatalf("unread result should not be folded before use: got %d bytes, want %d", len(unread), len(body))
+	}
+	// Once an assistant response consumes the result, main-model projection folds it into a short stub + recall link.
+	r.a.appendPart(ctx, r.sid, actor, "three", session.RoleAssistant, session.Part{Kind: session.PartText, Text: "saw the failure"})
+	evs, _ = r.a.store.Read(ctx, r.sid, 0)
+	req, _ := r.a.buildStepRequest(ctx, tc, evs, 2, 0)
 	topic := outputTopic(result.ToolResult)
 	var preview string
 	for _, m := range req.Messages {
@@ -41,8 +57,8 @@ func TestResultPreviewAndRecall(t *testing.T) {
 			}
 		}
 	}
-	if !utf8.ValidString(preview) || strings.Contains(preview, "important hidden text") || !strings.Contains(preview, "line before\nFAIL sample\nline after") || !strings.Contains(preview, topic) || !strings.HasSuffix(preview, "end") || len(preview) > 4000 {
-		t.Fatalf("preview %d bytes: %.250s", len(preview), preview)
+	if !utf8.ValidString(preview) || strings.Contains(preview, "important hidden text") || !strings.Contains(preview, topic) || !strings.Contains(preview, "recall_context") || len(preview) > 512 {
+		t.Fatalf("folded stub %d bytes: %.250s", len(preview), preview)
 	}
 	got, err := r.a.recallContext(ctx, r.sid, topic, tc.guard)
 	if err != nil || got != body {
@@ -210,19 +226,19 @@ func TestResultPreviewReplayLocal(t *testing.T) {
 func TestPreviewScope(t *testing.T) {
 	text := strings.Repeat("x", previewThreshold+1)
 	for _, tc := range []struct {
-		name, body                 string
-		background, inner, preview bool
+		name, body                      string
+		background, inner, used, folded bool
 	}{
-		{"bash", text, false, false, false},
-		{"bash", text + "\n@@ -1 +2 @@\n+change\noutput: path", false, false, false},
-		{"bash", "diff --git a/a b/a\n" + text + "\noutput: path", false, false, false},
-		{"bash", text + "\noutput: path", true, false, false},
-		{"read", text, false, false, false},
-		{"dummy_plug", text, false, true, false},
-		{"dummy_plug", "short", false, false, false},
-		{"dummy_plug", text, false, false, true},
-		{"run_routine", `{"data":"` + text + `"}`, false, false, false},
-		{"run_routine", text, false, false, true},
+		{"bash", text, false, false, false, false},
+		{"bash", text, false, false, true, true},
+		{"bash", text + "\noutput: path", true, false, true, false},
+		{"read", text, false, false, false, false},
+		{"read", text, false, false, true, true},
+		{"dummy_plug", text, false, true, true, false},
+		{"dummy_plug", "short", false, false, true, false},
+		{"dummy_plug", text, false, false, true, true},
+		{"run_routine", `{"data":"` + text + `"}`, false, false, true, true},
+		{"run_routine", text, false, false, true, true},
 	} {
 		c := callPart("call", tc.name, "")
 		if tc.inner {
@@ -231,9 +247,12 @@ func TestPreviewScope(t *testing.T) {
 		p := resultPart("call", tc.body)
 		p.ToolResult.Background = tc.background
 		msgs := []session.Message{{Role: session.RoleAssistant, Parts: []session.Part{c}}, {Role: session.RoleTool, Parts: []session.Part{p}}}
+		if tc.used {
+			msgs = append(msgs, session.Message{Role: session.RoleAssistant, Parts: []session.Part{{Kind: session.PartText, Text: "noted"}}})
+		}
 		resultPreviews{}.apply(msgs)
-		if (msgs[1].Parts[0].ToolResult != p.ToolResult) != tc.preview {
-			t.Errorf("unexpected preview for %s", tc.name)
+		if (msgs[1].Parts[0].ToolResult != p.ToolResult) != tc.folded {
+			t.Errorf("unexpected fold=%v (want %v) for %s used=%v", msgs[1].Parts[0].ToolResult != p.ToolResult, tc.folded, tc.name, tc.used)
 		}
 	}
 }
@@ -253,7 +272,7 @@ func TestPreviewRestoresElidedOutputThroughTool(t *testing.T) {
 	}
 	msgs := reconstruct(evs)
 	var topic string
-	for p := range previewCandidates(msgs) {
+	for p := range allRecallCandidates(msgs) {
 		topic = outputTopic(p.ToolResult)
 	}
 	if topic == "" {

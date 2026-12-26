@@ -3434,14 +3434,14 @@ func resolveBackend(explicit map[string]bool, f backendFlags, cfg config.Config,
 // to match one consumer's.
 const maxJSONLine = 32 << 10
 
-// boundedForLine clips the one field that can make a fact too long to read.
+// boundedForLine clips unbounded reasoning fields that can make a fact too long to read as one line.
 //
 // The headless contract is a line-delimited JSON fact per line, and until now nothing bounded a
-// line. A reasoning part is the field with no natural ceiling: measured 2026-08-18, a run at the
-// model's own default reasoning depth emitted a single `part.appended` of 142,410 bytes, and the
-// reader on the other end — asyncio's readline, which is what anything driving a container through
-// a pipe tends to use — raised "Separator is not found, and chunk exceed the limit" and took the
-// whole run with it. Nothing was wrong with the JSON. It was one line too long to be read as a line.
+// line. Reasoning fields have no natural ceiling: measured 2026-08-18 on `part.appended` reasoning
+// (142,410 bytes) and 2026-12-15 on `council.verdict` thought (133–151 KB). The reader on the
+// other end — asyncio's readline, which is what anything driving a container through a pipe tends
+// to use — raised "Separator is not found, and chunk exceed the limit" and took the whole run with
+// it. Nothing was wrong with the JSON. It was one line too long to be read as a line.
 //
 // Only the STREAM is clipped. The event is already in the log by the time it reaches here, whole,
 // and the log is what a transcript, a resume and a council read. This bounds what crosses a pipe,
@@ -3450,26 +3450,68 @@ const maxJSONLine = 32 << 10
 // The cut is announced in the text itself rather than in a flag beside it: a consumer that shows
 // the field would otherwise present a truncation as the model's own words trailing off.
 func boundedForLine(e event.Event) event.Event {
-	if len(e.Data) <= maxJSONLine {
+	// Fast path: Data plus generous envelope headroom already fits under maxJSONLine.
+	if len(e.Data) <= maxJSONLine-512 {
 		return e
 	}
-	var d event.PartAppendedData
-	if json.Unmarshal(e.Data, &d) != nil || d.Part.Kind != session.PartReasoning {
-		return e // not the shape this knows how to shorten; better whole than mangled
+	if b, err := json.Marshal(e); err == nil && len(b) <= maxJSONLine {
+		return e
 	}
+	switch e.Type {
+	case event.TypePartAppended:
+		var d event.PartAppendedData
+		if json.Unmarshal(e.Data, &d) != nil || d.Part.Kind != session.PartReasoning || d.Part.Text == "" {
+			return e // not the shape this knows how to shorten; better whole than mangled
+		}
+		return clipReasoningForEvent(e, d.Part.Text, func(clipped string) ([]byte, error) {
+			d.Part.Text = clipped
+			return json.Marshal(d)
+		})
+	case event.TypeCouncilVerdict:
+		var d event.CouncilVerdictData
+		if json.Unmarshal(e.Data, &d) != nil || d.Thought == "" {
+			return e
+		}
+		return clipReasoningForEvent(e, d.Thought, func(clipped string) ([]byte, error) {
+			d.Thought = clipped
+			return json.Marshal(d)
+		})
+	default:
+		return e
+	}
+}
+
+// clipReasoningForEvent cuts a reasoning string on a valid UTF-8 rune boundary and shrinks the
+// kept prefix until the marshaled event line fits under maxJSONLine (accounting for JSON escaping
+// expansion such as `<` -> `\u003c`).
+func clipReasoningForEvent(e event.Event, orig string, marshal func(string) ([]byte, error)) event.Event {
 	keep := maxJSONLine / 2
-	if len(d.Part.Text) <= keep {
-		return e
+	if keep >= len(orig) {
+		keep = len(orig) / 2
 	}
-	d.Part.Text = d.Part.Text[:keep] +
-		fmt.Sprintf("\n… (%d more bytes of reasoning, cut so this stays one readable line; "+
-			"the log has all of it)", len(d.Part.Text)-keep)
-	nd, err := json.Marshal(d)
-	if err != nil {
-		return e
+	for {
+		kept := text.Cut(orig, keep)
+		clipped := kept +
+			fmt.Sprintf("\n… (%d more bytes of reasoning, cut so this stays one readable line; "+
+				"the log has all of it)", len(orig)-len(kept))
+		nd, err := marshal(clipped)
+		if err != nil {
+			return e
+		}
+		candidate := e
+		candidate.Data = nd
+		b, err := json.Marshal(candidate)
+		if err != nil {
+			return e
+		}
+		if len(b) <= maxJSONLine || keep == 0 {
+			if len(nd) < len(e.Data) {
+				return candidate
+			}
+			return e
+		}
+		keep /= 2
 	}
-	e.Data = nd
-	return e
 }
 
 // serveMCP answers an MCP client that started this process as a subprocess, on behalf of one

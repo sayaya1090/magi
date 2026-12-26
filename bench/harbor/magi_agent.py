@@ -36,7 +36,10 @@ The model id is passed to magi verbatim after stripping an optional leading
 magi hands the id straight to the OpenAI-compatible endpoint.
 """
 
+import asyncio
+import codecs
 import contextlib
+import inspect
 import os
 import re
 import shlex
@@ -44,7 +47,7 @@ import time
 from pathlib import Path
 
 from harbor.agents.installed.base import BaseInstalledAgent
-from harbor.environments.base import BaseEnvironment
+from harbor.environments.base import BaseEnvironment, ExecResult
 from harbor.models.agent.context import AgentContext
 
 from bench.harbor.eventsink import EventSink, usage_from_logs
@@ -105,6 +108,143 @@ def _claimed_backend_port(ports: list[str]):
         if held is not None:
             with contextlib.suppress(OSError):
                 held.unlink()
+
+
+_STREAM_READ_CHUNK = 64 * 1024
+
+
+async def _terminate_subprocess(process: asyncio.subprocess.Process) -> None:
+    if process.returncode is not None:
+        return
+    process.terminate()
+    try:
+        await asyncio.wait_for(process.wait(), timeout=5)
+    except asyncio.TimeoutError:
+        process.kill()
+        await process.wait()
+
+
+async def _collect_chunked_output(
+    process: asyncio.subprocess.Process,
+    *,
+    timeout_sec: int | None,
+    stdin_data: bytes | None = None,
+    on_output,
+    terminate=_terminate_subprocess,
+) -> ExecResult:
+    stdout_stream = process.stdout
+    if stdout_stream is None:
+        raise RuntimeError("Streaming requires a captured stdout pipe")
+    chunks: list[str] = []
+
+    async def _write_stdin() -> None:
+        if stdin_data is None:
+            return
+        stdin = process.stdin
+        if stdin is None:
+            raise RuntimeError("stdin_data requires a stdin pipe")
+        stdin.write(stdin_data)
+        await stdin.drain()
+        stdin.close()
+        await stdin.wait_closed()
+
+    async def _read_stdout_and_wait() -> None:
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        while True:
+            raw = await stdout_stream.read(_STREAM_READ_CHUNK)
+            if not raw:
+                break
+            text = decoder.decode(raw)
+            if text:
+                chunks.append(text)
+                await on_output(text, "stdout")
+        tail = decoder.decode(b"", final=True)
+        if tail:
+            chunks.append(tail)
+            await on_output(tail, "stdout")
+        await process.wait()
+
+    async def _read_and_wait() -> None:
+        if stdin_data is not None:
+            await asyncio.gather(_write_stdin(), _read_stdout_and_wait())
+        else:
+            await _read_stdout_and_wait()
+
+    try:
+        if timeout_sec:
+            await asyncio.wait_for(_read_and_wait(), timeout=timeout_sec)
+        else:
+            await _read_and_wait()
+    except asyncio.TimeoutError:
+        await terminate(process)
+        raise RuntimeError(f"Command timed out after {timeout_sec} seconds")
+    except BaseException:
+        if process.returncode is None:
+            await terminate(process)
+        raise
+
+    return ExecResult(
+        stdout="".join(chunks) or None,
+        stderr=None,
+        return_code=process.returncode or 0,
+    )
+
+
+@contextlib.contextmanager
+def _chunked_streamed_output(environment: object):
+    """Stream stdout in fixed chunks instead of Harbor's 64 KiB readline() loop.
+
+    Harbor's DockerEnvironment._collect_streamed_output iterates `async for raw_line in
+    process.stdout`, which calls StreamReader.readline() with asyncio's 64 KiB default limit.
+    A single JSONL line over 64 KiB (from an older binary's council.verdict thought or a large
+    non-reasoning event) raises LimitOverrunError -> ValueError and deadlocks inside
+    _terminate_process until the trial timeout. EventSink.feed already buffers arbitrary
+    mid-line chunks to newlines, so chunked reads keep live streaming and timeout traces
+    intact with no line-length cap.
+    """
+    orig = getattr(environment, "_collect_streamed_output", None)
+    if not callable(orig):
+        yield
+        return
+    try:
+        params = inspect.signature(orig).parameters
+    except (TypeError, ValueError):
+        yield
+        return
+    if not {"process", "timeout_sec", "stdin_data", "on_output"}.issubset(params):
+        yield
+        return
+
+    terminate = getattr(type(environment), "_terminate_process", None)
+    if not callable(terminate):
+        terminate = _terminate_subprocess
+
+    async def _bound_collect(
+        process: asyncio.subprocess.Process,
+        *,
+        timeout_sec: int | None,
+        stdin_data: bytes | None = None,
+        on_output,
+    ) -> ExecResult:
+        return await _collect_chunked_output(
+            process,
+            timeout_sec=timeout_sec,
+            stdin_data=stdin_data,
+            on_output=on_output,
+            terminate=terminate,
+        )
+
+    had_own = "_collect_streamed_output" in getattr(environment, "__dict__", {})
+    prev_own = environment.__dict__.get("_collect_streamed_output") if had_own else None
+    setattr(environment, "_collect_streamed_output", _bound_collect)
+    try:
+        yield
+    finally:
+        if had_own:
+            setattr(environment, "_collect_streamed_output", prev_own)
+        else:
+            with contextlib.suppress(AttributeError):
+                delattr(environment, "_collect_streamed_output")
 
 
 class MagiAgent(BaseInstalledAgent):
@@ -321,7 +461,9 @@ class MagiAgent(BaseInstalledAgent):
                 sink.feed(text)
 
             try:
-                with environment.scoped_output_callback(_on_output):
+                with environment.scoped_output_callback(_on_output), _chunked_streamed_output(
+                    environment
+                ):
                     result = await environment.exec(command=command, env=env or None)
             finally:
                 sink.close()

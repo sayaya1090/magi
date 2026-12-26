@@ -1364,7 +1364,7 @@ reporting work it never did.
 | Tool | Description | Permission |
 |---|---|---|
 | `todowrite` | record/update a plan (checklist). magi marks the first pending step in-progress itself and resolves whatever is still open when the turn ends; everything between those two is this call | — |
-| `recall_context` | re-hydrate detail an earlier compaction shed, **verbatim**, by topic (a file path works well) | — |
+| `recall_context` | re-hydrate detail an earlier compaction shed, or a folded/capped tool result (`output-…`, optionally with `#/json/pointer`, `#Lstart-end`, or `#find=literal`), **verbatim**, by topic | — |
 
 ### Memory
 | Tool | Description | Permission |
@@ -1377,7 +1377,7 @@ reporting work it never did.
 | `search_sessions` | search **this workspace's earlier sessions** by keyword — chats from other days, with the matching turns restorable verbatim | — |
 
 The three recall tools are deliberately different questions: `recall_context` is detail compaction
-shed from **this** chat, `recall_memory` is the **curated** experience store, and
+or post-use output folding shed from **this** chat, `recall_memory` is the **curated** experience store, and
 `search_sessions` is **another day's raw session**.
 
 ### Other companions

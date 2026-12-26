@@ -892,10 +892,11 @@ To keep the opening prompt light, `internal/app` also trims what is advertised o
 removing capabilities: (1) environment-gated built-ins (`ask_user`, `route_interjection`,
 `coding_task`, `recall_memory`, `council`) are omitted when their backing feature is inactive;
 (2) non-core built-ins (`bash_output`, `bash_kill`, `bash_input`, `wait_for`, `port_owner`, `label`,
-`remember`, `recall_context`, `search_sessions`, `schedule`, `webfetch`, `websearch`) are deferred
-behind `load_tool` (office roles keep `webfetch` eager; `Config.EagerTools` disables deferral) and
-auto-activate when their context triggers (e.g., background `bash`, compaction, memory arrivals),
-while direct calls remain permitted; (3) the opening `# Available skills` list is capped at top-k
+`remember`, `search_sessions`, `schedule`, `webfetch`, `websearch`) are deferred behind `load_tool`
+(while `recall_context` stays eager in the opening catalog so folded or capped `output-…` tool links
+can be recalled without `load_tool` or catalog churn; office roles also keep `webfetch` eager, and
+`Config.EagerTools` disables deferral) and auto-activate when their context triggers (e.g.,
+background `bash`, memory arrivals), while direct calls remain permitted; (3) the opening `# Available skills` list is capped at top-k
 (default 20 via `Config.MaxPromptSkills`, prioritizing query matches and authored skills over
 auto-generated engram skills) with omitted skills reachable through `skill{query}` and direct
 `skill{name}`; and (4) `companionpolicy.Guide` renders a compact summary of the companion contract.

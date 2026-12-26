@@ -135,20 +135,19 @@ func TestOfficeRoleKeepsWebFetchEagerAndEagerConfigDisablesDeferral(t *testing.T
 	}
 }
 
-func TestCompactionAutoActivatesRecallContext(t *testing.T) {
+func TestRecallContextIsEagerInOpeningCatalog(t *testing.T) {
 	a, wd := newApp(t, &fakeLLM{}, Config{Permission: "allow"})
 	sid, err := a.CreateSession(context.Background(), command.CreateSession{Workdir: wd})
 	if err != nil {
 		t.Fatal(err)
 	}
-	before := contextToolNames(a.sessionToolSpecs(sid, AgentSpec{}))
-	if before["recall_context"] {
-		t.Fatal("recall_context should be deferred before compaction")
+	opening := contextToolNames(a.sessionToolSpecs(sid, AgentSpec{}))
+	if !opening["recall_context"] {
+		t.Fatal("recall_context should be eagerly available in the opening catalog so folded/capped output links work without load_tool or catalog mutation")
 	}
-	a.activateTools(sid, []string{"recall_context"})
-	after := contextToolNames(a.sessionToolSpecs(sid, AgentSpec{}))
-	if !after["recall_context"] {
-		t.Fatal("recall_context should be active after activation")
+	restricted := contextToolNames(a.sessionToolSpecs(sid, AgentSpec{Name: "restricted", Tools: []string{"bash", "read"}}))
+	if restricted["recall_context"] {
+		t.Fatal("explicit allowlist without recall_context must not advertise recall_context")
 	}
 }
 

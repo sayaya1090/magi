@@ -790,6 +790,7 @@ func (a *App) finishCheckpoints(ctx context.Context, sid session.SessionID) erro
 			if err := a.appendFact(ctx, sid, event.TypeCheckpointContext, event.Actor{Kind: event.ActorSystem, ID: "checkpoint"}, body); err != nil {
 				return err
 			}
+			a.gcOutputDict(sid, messages)
 		}
 	}
 	if err := w.publish(ctx); err != nil {

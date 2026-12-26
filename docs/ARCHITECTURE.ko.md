@@ -811,9 +811,10 @@ build" > clean.sh`도 걸리고, 따옴표 친 경로는 공백에서 쪼개지�
 초기 프롬프트 부담을 줄이기 위해 `internal/app`은 기능을 없애지 않고 첫 스텝 광고 범위를 경량화합니다:
 (1) 환경 조건 툴(`ask_user`, `route_interjection`, `coding_task`, `recall_memory`, `council`)은 해당 기능이
 비활성일 때 생략하고, (2) 비핵심 내장 툴(`bash_output`, `bash_kill`, `bash_input`, `wait_for`, `port_owner`,
-`label`, `remember`, `recall_context`, `search_sessions`, `schedule`, `webfetch`, `websearch`)은 기본적으로
-`load_tool` 뒤로 지연 로딩하며(오피스 역할은 `webfetch`를 기본 노출, `Config.EagerTools`로 비활성화 가능)
-백그라운드 `bash`·컴팩션·메모리 도착 시 자동 활성화됩니다(직접 호출도 허용 유지). (3) 초기 `# Available skills`
+`label`, `remember`, `search_sessions`, `schedule`, `webfetch`, `websearch`)은 기본적으로
+`load_tool` 뒤로 지연 로딩하며(`recall_context`는 접히거나 절단된 `output-…` 도구 결과 링크를 `load_tool`이나
+카탈로그 변경 없이 바로 회상할 수 있도록 초기 카탈로그에 기본 노출하고, 오피스 역할은 `webfetch`도 기본 노출,
+`Config.EagerTools`로 지연 로딩 비활성화 가능) 백그라운드 `bash`·메모리 도착 시 자동 활성화됩니다(직접 호출도 허용 유지). (3) 초기 `# Available skills`
 목록은 상위 k개(기본 20개, `Config.MaxPromptSkills`, 질의 일치 및 작성 스킬 우선)로 제한하되 생략된 스킬도
 `skill{query}` 검색과 `skill{name}` 직접 호출로 접근할 수 있고, (4) `companionpolicy.Guide`는 컴패니언
 목적·책임·제약을 압축 요약해 주입합니다.

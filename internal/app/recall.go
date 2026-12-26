@@ -29,7 +29,7 @@ func (a *App) recallContext(ctx context.Context, sid session.SessionID, query st
 		return "", err
 	}
 	if base, _, _ := strings.Cut(query, "#"); outputTopicPattern.MatchString(base) {
-		return recallOutput(evs, query, guard)
+		return a.recallOutput(sid, evs, query, guard)
 	}
 	var shards []event.ContextShard
 	for _, e := range evs {
